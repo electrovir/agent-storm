@@ -1,10 +1,13 @@
 import {
     activityBarSaveEndpoint,
+    getMemberAccess,
+    hiddenPullRequestSaveEndpoint,
     parsePaneGroupKey,
     rememberedSelectionSaveEndpoint,
     tabLayoutSaveEndpoint,
     uiLayoutEndpoint,
     type SharedTabLayout,
+    type TabLayoutSaveResponse,
     type TabSelection,
     type UiLayout,
 } from '@agent-storm/common';
@@ -14,6 +17,7 @@ import {
     getOrSetFromMap,
     omitObjectKeys,
     PromiseQueue,
+    removeDuplicates,
     type PartialWithUndefined,
     type SelectFrom,
 } from '@augment-vir/common';
@@ -73,9 +77,10 @@ export function createUiLayout(
     /** Selections read from local storage, so rendering doesn't parse it again each time. */
     const storedSelections = new Map<string, Readonly<TabSelection> | undefined>();
     const tracking: {
-        lastLoadRequest:
+        latestLayoutRead:
             | Readonly<{
                   revision: number;
+                  isFromSave?: boolean | undefined;
               }>
             | undefined;
         pendingWrites: number;
@@ -86,7 +91,7 @@ export function createUiLayout(
          */
         showRequests: Readonly<Record<string, ReadonlyArray<string>>>;
     } = {
-        lastLoadRequest: undefined,
+        latestLayoutRead: undefined,
         pendingWrites: 0,
         writeGeneration: 0,
         showRequests: {},
@@ -94,7 +99,7 @@ export function createUiLayout(
 
     /** Traces tab selections that revert, while debug logging is on. */
     function describeChangedFolders(
-        previous: Readonly<UiLayout> | undefined,
+        {layout: previous, selections}: Readonly<typeof observable.value>,
         next: Readonly<UiLayout>,
     ) {
         const folders = new Set(previous && getObjectTypedKeys(previous.tabLayouts));
@@ -122,48 +127,39 @@ export function createUiLayout(
                 groupIds: getObjectTypedKeys(next.tabLayouts[folder]?.groups || {}),
                 previousServerSelection: previous?.tabSelections[folder],
                 serverSelection: next.tabSelections[folder],
-                windowSelection: observable.value.selections[folder],
+                windowSelection: selections[folder],
             });
         }
         return changedFolders;
     }
 
     function setLayout(layout: Readonly<UiLayout>, source: string) {
-        if (!check.deepEquals(observable.value.layout, layout)) {
+        const previous = observable.value;
+        if (!check.deepEquals(previous.layout, layout)) {
             if (isDebugLogEnabled()) {
                 logDebug('uiLayout.setLayout', {
                     source,
-                    changedFolders: describeChangedFolders(observable.value.layout, layout),
+                    changedFolders: describeChangedFolders(previous, layout),
                 });
             }
             observable.setValue({
-                ...observable.value,
+                ...previous,
                 layout,
             });
         }
-    }
-
-    function readSelection(folder: string) {
-        const selection = observable.value.selections[folder];
-        if (selection) {
-            return selection;
-        }
-        return getOrSetFromMap(storedSelections, folder, () => {
-            return localStorageClient.tabSelectionByFolder.readFolder(folder);
-        });
     }
 
     async function load(revision: number) {
         const request = {
             revision,
         };
-        tracking.lastLoadRequest = request;
+        tracking.latestLayoutRead = request;
         const generation = tracking.writeGeneration;
         try {
             const layout = await fetchApi(uiLayoutEndpoint, HttpMethod.Get);
             /** A save started since this load asked is newer than its answer. */
             const isApplied =
-                tracking.lastLoadRequest === request &&
+                tracking.latestLayoutRead === request &&
                 generation === tracking.writeGeneration &&
                 !tracking.pendingWrites;
             logDebug('uiLayout.load', {
@@ -180,10 +176,10 @@ export function createUiLayout(
                 revision,
                 error: String(error),
             });
-            if (tracking.lastLoadRequest !== request) {
+            if (tracking.latestLayoutRead !== request) {
                 return;
             }
-            tracking.lastLoadRequest = undefined;
+            tracking.latestLayoutRead = undefined;
             if (!observable.value.layout) {
                 /** Leaves the panes usable with default layouts while the server can't answer. */
                 setLayout(
@@ -193,6 +189,7 @@ export function createUiLayout(
                         mainTabOrder: [],
                         enabledActivities: {},
                         rememberedSelections: {},
+                        hiddenPullRequests: [],
                     },
                     'load fallback',
                 );
@@ -200,7 +197,7 @@ export function createUiLayout(
         }
     }
 
-    async function save(request: () => Promise<Readonly<UiLayout>>) {
+    async function save(request: () => Promise<Readonly<TabLayoutSaveResponse>>) {
         tracking.pendingWrites++;
         tracking.writeGeneration++;
         try {
@@ -211,7 +208,14 @@ export function createUiLayout(
                 pendingWrites: tracking.pendingWrites,
             });
             if (!tracking.pendingWrites) {
-                setLayout(saved, 'save');
+                const {uiLayoutRevision, ...layout} = saved;
+                if (uiLayoutRevision != undefined) {
+                    tracking.latestLayoutRead = {
+                        revision: uiLayoutRevision,
+                        isFromSave: true,
+                    };
+                }
+                setLayout(layout, 'save');
             }
         } catch (error) {
             logDebug('uiLayout.save failed', {
@@ -219,16 +223,20 @@ export function createUiLayout(
             });
             tracking.pendingWrites--;
             /** Reloads on the next poll, putting back whatever the server kept. */
-            tracking.lastLoadRequest = undefined;
+            tracking.latestLayoutRead = undefined;
         }
     }
 
     const removeListener = folderData.listen(true, ({live}) => {
         const revision = live?.listing.uiLayoutRevision;
+        /** The layout GET filters folders for restricted accounts. */
+        const needsFolderFilter =
+            tracking.latestLayoutRead?.isFromSave &&
+            getMemberAccess(live?.listing.user) != undefined;
         if (
             revision != undefined &&
             !tracking.pendingWrites &&
-            revision !== tracking.lastLoadRequest?.revision
+            (revision !== tracking.latestLayoutRead?.revision || needsFolderFilter)
         ) {
             void load(revision);
         }
@@ -236,12 +244,16 @@ export function createUiLayout(
 
     /** `folder`'s layout with this window's selection. Undefined until the folder has one. */
     function getTabLayout(folder: string) {
-        const layout = observable.value.layout;
+        const {layout, selections} = observable.value;
         const shared = layout?.tabLayouts[folder];
         if (!shared) {
             return undefined;
         }
-        const windowSelection = readSelection(folder);
+        const windowSelection =
+            selections[folder] ||
+            getOrSetFromMap(storedSelections, folder, () => {
+                return localStorageClient.tabSelectionByFolder.readFolder(folder);
+            });
         const serverSelection = layout.tabSelections[folder];
         const cached = joinedLayouts.get(shared);
         if (
@@ -477,6 +489,38 @@ export function createUiLayout(
                     requestData: {
                         key: memory.key,
                         value: value || '',
+                    },
+                });
+            });
+        },
+        setPullRequestHidden({
+            key,
+            isHidden,
+        }: Readonly<{
+            /** An entry of `UiLayout`'s `hiddenPullRequests`. */
+            key: string;
+            isHidden: boolean;
+        }>) {
+            const current = observable.value.layout;
+            if (current) {
+                setLayout(
+                    {
+                        ...current,
+                        hiddenPullRequests: isHidden
+                            ? removeDuplicates([
+                                  ...current.hiddenPullRequests,
+                                  key,
+                              ])
+                            : current.hiddenPullRequests.filter((hiddenKey) => hiddenKey !== key),
+                    },
+                    'setPullRequestHidden',
+                );
+            }
+            void save(() => {
+                return fetchApi(hiddenPullRequestSaveEndpoint, HttpMethod.Put, {
+                    requestData: {
+                        key,
+                        isHidden,
                     },
                 });
             });

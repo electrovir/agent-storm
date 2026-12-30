@@ -21,6 +21,7 @@ const {
     loadUiLayout,
     pruneFolderStates,
     readUiLayoutRevision,
+    saveHiddenPullRequest,
     saveTabLayout,
 } = await import('./ui-layout.js');
 
@@ -86,6 +87,46 @@ describe(loadUiLayout.name, () => {
     });
 });
 
+describe(saveHiddenPullRequest.name, () => {
+    it('keeps PRs other windows hid at the same time, and shows only the given one again', async () => {
+        const userId = 'hiding-member' satisfies string as PublicUser['id'];
+        await Promise.all(
+            [
+                'owner/first/1',
+                'owner/second/2',
+                'owner/first/1',
+            ].map((key) => {
+                return saveHiddenPullRequest({
+                    userId,
+                    key,
+                    isHidden: true,
+                });
+            }),
+        );
+        const {hiddenPullRequests} = await loadUiLayout(userId);
+        const afterUnhide = await saveHiddenPullRequest({
+            userId,
+            key: 'owner/first/1',
+            isHidden: false,
+        });
+        assert.deepEquals(
+            {
+                hiddenPullRequests,
+                afterUnhide: afterUnhide.hiddenPullRequests,
+            },
+            {
+                hiddenPullRequests: [
+                    'owner/first/1',
+                    'owner/second/2',
+                ],
+                afterUnhide: [
+                    'owner/second/2',
+                ],
+            },
+        );
+    });
+});
+
 const layout = {
     rootId: 'main',
     nextNodeId: 1,
@@ -110,6 +151,19 @@ const selection = {
         main: 'visible',
     },
 };
+
+describe(saveTabLayout.name, () => {
+    it('returns the revision of the saved layout snapshot', async () => {
+        const userId = 'layout-revision-member' satisfies string as PublicUser['id'];
+        const saved = await saveTabLayout({
+            userId,
+            scope: 'page',
+            layout,
+            selection,
+        });
+        assert.strictEquals(saved.uiLayoutRevision, readUiLayoutRevision());
+    });
+});
 
 describe(pruneFolderStates.name, () => {
     it("keeps a page's layout, which has no folder", async () => {

@@ -14,6 +14,7 @@ import {
 import {reviewMemory} from '../../util/review-memory.js';
 import {subPathsForPullRequest} from '../../util/review-route.js';
 import {findReviewState} from '../../util/review-state.js';
+import {VirReviewSidebarRow} from './vir-review-sidebar-row.element.js';
 import {VirReviewSidebar} from './vir-review-sidebar.element.js';
 
 /** The review lists, wired to the app: picking a pull request routes to it. */
@@ -49,6 +50,7 @@ export const VirReviewQueueSidebar = defineAppElement<{
     `,
     render({inputs}) {
         const isMobile = inputs.context.screenSize === ScreenSize.Mobile;
+        const hiddenPullRequests = inputs.context.uiLayout.value.layout?.hiddenPullRequests;
 
         function selectQueue(queue: PrQueueKind) {
             inputs.queue.setValue(queue);
@@ -58,10 +60,14 @@ export const VirReviewQueueSidebar = defineAppElement<{
         return html`
             <${VirReviewSidebar.assign({
                 activePullRequest: inputs.activePullRequest,
-                queues: getShownPrQueues({
-                    prQueues: inputs.prQueues.value,
-                    prReviews: findReviewState(inputs.context).prReviews.value,
-                }),
+                /** Waits for the hidden PRs so they don't show in the list until the layout loads. */
+                queues:
+                    hiddenPullRequests &&
+                    getShownPrQueues({
+                        prQueues: inputs.prQueues.value,
+                        prReviews: findReviewState(inputs.context).prReviews.value,
+                    }),
+                hiddenPullRequests: hiddenPullRequests || [],
                 selectedQueue: inputs.queue.value || reviewMemory.selectedQueue.read(),
                 fixedQueue: inputs.fixedQueue,
                 hideBorder: isMobile,
@@ -76,6 +82,13 @@ export const VirReviewQueueSidebar = defineAppElement<{
                 })}
                 ${listen(VirReviewSidebar.events.queueSelected, (event) => {
                     selectQueue(event.detail);
+                })}
+                ${listen(VirReviewSidebarRow.events.hiddenToggled, (event) => {
+                    const key = pullRequestRouteKey(event.detail);
+                    inputs.context.uiLayout.setPullRequestHidden({
+                        key,
+                        isHidden: !hiddenPullRequests?.includes(key),
+                    });
                 })}
                 ${listen(VirReviewSidebar.events.pullRequestActivated, (event) => {
                     inputs.route.navigate(subPathsForPullRequest(event.detail));

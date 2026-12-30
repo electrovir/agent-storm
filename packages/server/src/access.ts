@@ -57,6 +57,7 @@ export const routeAccess: Readonly<
     '/ui-layout': EndpointAccess.AnyUser,
     '/ui-layout/tab-layout': EndpointAccess.AnyUser,
     '/ui-layout/remembered-selection': EndpointAccess.AnyUser,
+    '/ui-layout/hidden-pull-request': EndpointAccess.AnyUser,
     '/ui-layout/activity-bar': EndpointAccess.AnyUser,
     '/folders': EndpointAccess.AnyUser,
     '/folders/trust': EndpointAccess.Admin,

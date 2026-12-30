@@ -62,12 +62,16 @@ export const reviewActivity = defineActivity({
     findShownPaneAttentions(scope) {
         return scope ? noPaneAttentions : questionPaneAttentions;
     },
-    findCount({state}) {
-        return countPendingReviewPrs({
-            prQueues: state.prQueues.value,
-            prReviews: state.prReviews.value,
-            hiddenPullRequests: state.hiddenPullRequests.value,
-        });
+    findCount({context, state}) {
+        const layout = context.uiLayout.value.layout;
+        return (
+            layout &&
+            countPendingReviewPrs({
+                prQueues: state.prQueues.value,
+                prReviews: state.prReviews.value,
+                hiddenPullRequests: layout.hiddenPullRequests,
+            })
+        );
     },
     findRestoredSubPaths({context, state}) {
         const reviewablePrs = getReviewablePrsByRouteKey(state.prQueues.value);

@@ -1,10 +1,14 @@
+import {hiddenPullRequestSaveEndpoint} from '@agent-storm/common';
 import {
     defineNumberSetting,
     defineRememberedSelection,
     defineSetting,
+    fetchApi,
     sidebarWidth,
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
+import {awaitedForEach} from '@augment-vir/common';
+import {HttpMethod} from '@rest-vir/api';
 import {PrQueueKind} from './pr-queues.js';
 
 /** The order the Review pane lists a PR's previous conversations in. */
@@ -33,21 +37,6 @@ export const reviewMemory = {
             return value;
         },
     }),
-    /**
-     * `pullRequestRouteKey`s of the PRs the user hid, which the sidebar moves under "Already
-     * reviewed".
-     */
-    hiddenPullRequests: defineSetting<ReadonlyArray<string>>({
-        key: 'agent-storm:review:hidden-pull-requests',
-        defaultValue: [],
-        parse(raw) {
-            const parsed: unknown = JSON.parse(raw);
-            return check.isArray(parsed) ? parsed.filter((entry) => check.isString(entry)) : [];
-        },
-        serialize(value) {
-            return value.length ? JSON.stringify(value) : undefined;
-        },
-    }),
     /** Shared by every PR's Review pane. */
     conversationSortOrder: defineSetting<ConversationSortOrder>({
         key: 'agent-storm:review:conversation-sort-order',
@@ -62,3 +51,28 @@ export const reviewMemory = {
         },
     }),
 };
+
+/** Sends the hidden PRs that this browser still holds to the server, which now owns them. */
+async function migrateHiddenPullRequests() {
+    const storageKey = 'agent-storm:review:hidden-pull-requests';
+    try {
+        const parsed: unknown = JSON.parse(globalThis.localStorage.getItem(storageKey) || '[]');
+        const keys = check.isArray(parsed) ? parsed.filter((entry) => check.isString(entry)) : [];
+        if (!keys.length) {
+            return;
+        }
+        await awaitedForEach(keys, async (key) => {
+            await fetchApi(hiddenPullRequestSaveEndpoint, HttpMethod.Put, {
+                requestData: {
+                    key,
+                    isHidden: true,
+                },
+            });
+        });
+        globalThis.localStorage.removeItem(storageKey);
+    } catch {
+        /** Keeps the entry so the next page load retries. */
+    }
+}
+
+void migrateHiddenPullRequests();

@@ -42,7 +42,7 @@ export const reviewExtension: PaneGroupExtension<ReviewExtensionInputs, PaneRevi
                         reviewState.queue.value ||
                         reviewMemory.selectedQueue.read() ||
                         PrQueueKind.Review,
-                    hiddenPullRequests: reviewState.hiddenPullRequests.value,
+                    hiddenPullRequests: context.uiLayout.value.layout?.hiddenPullRequests || [],
                 });
                 if (nextPullRequest) {
                     context.navigate([

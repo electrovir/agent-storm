@@ -44,6 +44,9 @@ const appLayoutShape = defineShape({
             alsoUndefined: true,
         },
     ),
+    hiddenPullRequests: optionalShape([''], {
+        alsoUndefined: true,
+    }),
 });
 
 const folderStateShape = defineShape({
@@ -166,6 +169,7 @@ export async function readAppLayout(userId: PublicUser['id'] | undefined) {
         mainTabOrder: appLayout?.mainTabOrder || [],
         enabledActivities: appLayout?.enabledActivities || {},
         rememberedSelections: appLayout?.rememberedSelections || {},
+        hiddenPullRequests: appLayout?.hiddenPullRequests || [],
     };
 }
 
@@ -173,10 +177,11 @@ export async function readAppLayout(userId: PublicUser['id'] | undefined) {
 const uiLayoutWriteQueue = new PromiseQueue();
 
 /**
- * Each account's in-flight read. Concurrent loads share one read, and a write discards them all so
- * no load started before the write returns the layout from before it.
+ * Concurrent loads share each account's in-flight read. Clearing the shared reads when a write
+ * starts limits revision stamps to snapshots read between writes.
  */
 const pendingUiLayoutReads = new Map<PublicUser['id'], Promise<UiLayout>>();
+const layoutReadRevisions = new WeakMap<UiLayout, number>();
 
 /** An account's layout. A missing app layout file is the default layout. A malformed one throws. */
 export async function loadUiLayout(userId: PublicUser['id']): Promise<UiLayout> {
@@ -186,10 +191,15 @@ export async function loadUiLayout(userId: PublicUser['id']): Promise<UiLayout> 
     } else if (pending) {
         return await pending;
     }
+    const readRevision = revision.value;
     const reading = readUiLayout(userId);
     pendingUiLayoutReads.set(userId, reading);
     try {
-        return await reading;
+        const layout = await reading;
+        if (pendingUiLayoutReads.get(userId) === reading) {
+            layoutReadRevisions.set(layout, readRevision);
+        }
+        return layout;
     } finally {
         if (pendingUiLayoutReads.get(userId) === reading) {
             pendingUiLayoutReads.delete(userId);
@@ -205,33 +215,33 @@ async function readUiLayout(userId: PublicUser['id']) {
         readAppLayout(userId),
         readFolderStates(getUiLayoutPaths(userId).folderStatesDir),
     ]);
+    const layoutEntries: [
+        string,
+        SharedTabLayout,
+    ][] = [];
+    const selectionEntries: [
+        string,
+        TabSelection,
+    ][] = [];
+    folderStates.forEach(({folder, scope, tabLayout, tabSelection}) => {
+        const key = toPaneGroupKey({
+            folder,
+            scope,
+        });
+        layoutEntries.push([
+            key,
+            tabLayout,
+        ]);
+        if (tabSelection) {
+            selectionEntries.push([
+                key,
+                tabSelection,
+            ]);
+        }
+    });
     return {
-        tabLayouts: typedObjectFromEntries(
-            folderStates.map((state) => {
-                return [
-                    toPaneGroupKey({
-                        folder: state.folder,
-                        scope: state.scope,
-                    }),
-                    state.tabLayout,
-                ];
-            }),
-        ),
-        tabSelections: typedObjectFromEntries(
-            folderStates.flatMap((state) => {
-                return state.tabSelection
-                    ? [
-                          [
-                              toPaneGroupKey({
-                                  folder: state.folder,
-                                  scope: state.scope,
-                              }),
-                              state.tabSelection,
-                          ],
-                      ]
-                    : [];
-            }),
-        ),
+        tabLayouts: typedObjectFromEntries(layoutEntries),
+        tabSelections: typedObjectFromEntries(selectionEntries),
         ...appLayout,
     };
 }
@@ -294,7 +304,14 @@ export async function saveTabLayout({
             },
         });
     });
-    return await loadUiLayout(userId);
+    const savedLayout = await loadUiLayout(userId);
+    const uiLayoutRevision = layoutReadRevisions.get(savedLayout);
+    return {
+        ...savedLayout,
+        ...(uiLayoutRevision != undefined && {
+            uiLayoutRevision,
+        }),
+    };
 }
 
 /**
@@ -369,6 +386,28 @@ export async function saveRememberedSelection({
                 : omitObjectKeys(existing.rememberedSelections, [
                       key,
                   ]),
+        };
+    });
+    return await loadUiLayout(userId);
+}
+
+export async function saveHiddenPullRequest({
+    userId,
+    key,
+    isHidden,
+}: Readonly<{
+    userId: PublicUser['id'];
+    key: string;
+    isHidden: boolean;
+}>) {
+    await changeAppLayout(userId, ({hiddenPullRequests}) => {
+        return {
+            hiddenPullRequests: isHidden
+                ? removeDuplicates([
+                      ...hiddenPullRequests,
+                      key,
+                  ])
+                : hiddenPullRequests.filter((hiddenKey) => hiddenKey !== key),
         };
     });
     return await loadUiLayout(userId);

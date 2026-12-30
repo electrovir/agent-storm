@@ -1995,6 +1995,8 @@ export const uiLayoutShape = defineShape({
         keys: '',
         values: '',
     }),
+    /** `owner/repoName/number` of each PR the user hid in the Review sidebar. */
+    hiddenPullRequests: [''],
 });
 
 export type UiLayout = typeof uiLayoutShape.runtimeType;
@@ -2011,6 +2013,15 @@ export const uiLayoutEndpoint = defineEndpoint({
         },
     },
 });
+
+const tabLayoutSaveResponseShape = intersectShape(uiLayoutShape, {
+    /** The revision of the returned snapshot, when no write overlapped its read. */
+    uiLayoutRevision: optionalShape(0, {
+        alsoUndefined: true,
+    }),
+});
+
+export type TabLayoutSaveResponse = typeof tabLayoutSaveResponseShape.runtimeType;
 
 export const tabLayoutSaveEndpoint = defineEndpoint({
     path: '/ui-layout/tab-layout',
@@ -2036,7 +2047,7 @@ export const tabLayoutSaveEndpoint = defineEndpoint({
             }),
             responses: {
                 [HttpStatus.Ok]: {
-                    responseData: uiLayoutShape,
+                    responseData: tabLayoutSaveResponseShape,
                 },
             },
         },
@@ -2051,6 +2062,28 @@ export const rememberedSelectionSaveEndpoint = defineEndpoint({
             requestData: defineShape({
                 key: '',
                 value: '',
+            }),
+            responses: {
+                [HttpStatus.Ok]: {
+                    responseData: uiLayoutShape,
+                },
+            },
+        },
+    },
+});
+
+/**
+ * Hides one PR or shows it again, so windows hiding different PRs at once keep each other's
+ * changes.
+ */
+export const hiddenPullRequestSaveEndpoint = defineEndpoint({
+    path: '/ui-layout/hidden-pull-request',
+    requests: {
+        [HttpMethod.Put]: {
+            requestData: defineShape({
+                /** An entry of {@link uiLayoutShape}'s `hiddenPullRequests`. */
+                key: '',
+                isHidden: false,
             }),
             responses: {
                 [HttpStatus.Ok]: {
@@ -2751,6 +2784,7 @@ export const agentStormService = defineApi({
         tabLayoutSaveEndpoint,
         activityBarSaveEndpoint,
         rememberedSelectionSaveEndpoint,
+        hiddenPullRequestSaveEndpoint,
         foldersEndpoint,
         folderTrustEndpoint,
         updateCheckEndpoint,

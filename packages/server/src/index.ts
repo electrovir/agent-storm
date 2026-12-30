@@ -29,6 +29,7 @@ import {
     folderTrustEndpoint,
     getMemberAccess,
     githubLoginEndpoint,
+    hiddenPullRequestSaveEndpoint,
     hideRepoEndpoint,
     installUpdateEndpoint,
     isInAudience,
@@ -233,6 +234,7 @@ import {
     pruneFolderStates,
     readUiLayoutRevision,
     saveActivityBar,
+    saveHiddenPullRequest,
     saveRememberedSelection,
     saveTabLayout,
 } from './ui-layout.js';
@@ -1160,6 +1162,22 @@ const rememberedSelectionSaveImplementation = implementor.implementEndpoint(
     },
 );
 
+const hiddenPullRequestSaveImplementation = implementor.implementEndpoint(
+    hiddenPullRequestSaveEndpoint,
+    {
+        async [HttpMethod.Put]({requestData, context}) {
+            return {
+                [HttpStatus.Ok]: {
+                    responseData: await saveHiddenPullRequest({
+                        ...requestData,
+                        userId: requireUser(context).id,
+                    }),
+                },
+            };
+        },
+    },
+);
+
 const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
     async [HttpMethod.Get]({context}) {
         const foldersRead = runAsUser(context.user, getCachedFolders);
@@ -1991,6 +2009,7 @@ const implementation = implementApi<HostContext>()(agentStormService, {
         tabLayoutSaveImplementation,
         activityBarSaveImplementation,
         rememberedSelectionSaveImplementation,
+        hiddenPullRequestSaveImplementation,
         foldersImplementation,
         updateCheckImplementation,
         installUpdateImplementation,

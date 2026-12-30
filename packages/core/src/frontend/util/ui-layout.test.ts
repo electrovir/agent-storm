@@ -1,11 +1,16 @@
 import {
     activityBarSaveEndpoint,
     foldersEndpoint,
+    hiddenPullRequestSaveEndpoint,
+    publicUserShape,
     settingsShape,
+    tabLayoutSaveEndpoint,
     uiLayoutEndpoint,
     uiLayoutShape,
+    UserRole,
+    type PublicUser,
 } from '@agent-storm/common';
-import {assert} from '@augment-vir/assert';
+import {assert, assertWrap} from '@augment-vir/assert';
 import {DeferredPromise, HttpStatus, wait} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {HttpMethod} from '@rest-vir/api';
@@ -13,6 +18,7 @@ import {Observable} from 'element-vir';
 import {client} from './api-client.js';
 import {type FolderData} from './folder-data.js';
 import {defineRememberedSelection} from './local-storage-client.js';
+import {createTabLayout, splitTabLayout} from './tab-layout.js';
 import {createUiLayout} from './ui-layout.js';
 
 const newestLayout = {
@@ -23,7 +29,10 @@ const newestLayout = {
     ],
 };
 
-function folderDataWithLayoutRevision(uiLayoutRevision: number): FolderData {
+function folderDataWithLayoutRevision(
+    uiLayoutRevision: number,
+    user?: PublicUser | undefined,
+): FolderData {
     return {
         folderInfo: new Map(),
         live: {
@@ -31,6 +40,7 @@ function folderDataWithLayoutRevision(uiLayoutRevision: number): FolderData {
                 ...foldersEndpoint.requests[HttpMethod.Get].responses[HttpStatus.Ok].responseData
                     .default,
                 uiLayoutRevision,
+                user,
             },
             settings: settingsShape.default,
             updateStatus: undefined,
@@ -191,6 +201,110 @@ describe(createUiLayout.name, () => {
         }
     });
 
+    [
+        {
+            reason: 'a newer revision',
+            nextPoll: folderDataWithLayoutRevision(3),
+        },
+        {
+            reason: 'restricted folder access',
+            nextPoll: folderDataWithLayoutRevision(2, {
+                ...publicUserShape.default,
+                role: UserRole.Restricted,
+            }),
+        },
+    ].forEach(({reason, nextPoll}) => {
+        it(`reuses a tab save response and fetches again for ${reason}`, async () => {
+            const originalFetch = client.fetchOverride;
+            const folder = '/fixture';
+            const {shared, selection} = splitTabLayout(createTabLayout([]));
+            const initial = {
+                ...newestLayout,
+                tabLayouts: {
+                    [folder]: shared,
+                },
+                tabSelections: {
+                    [folder]: selection,
+                },
+            };
+            const saved = {
+                ...initial,
+                mainTabOrder: ['saved-tab'],
+                tabLayouts: {
+                    [folder]: {
+                        ...shared,
+                        nextNodeId: shared.nextNodeId + 1,
+                    },
+                },
+            };
+            const remote = {
+                ...saved,
+                mainTabOrder: ['remote-tab'],
+            };
+            let layoutReads = 0;
+            client.fetchOverride = (_url, _request, {path}) => {
+                if (path === tabLayoutSaveEndpoint.path) {
+                    return Response.json({
+                        ...saved,
+                        uiLayoutRevision: 2,
+                    });
+                }
+                assert.strictEquals(path, uiLayoutEndpoint.path);
+                return Response.json(++layoutReads === 1 ? initial : remote);
+            };
+            const folderData = new Observable<FolderData>({
+                equalityCheck: undefined,
+                defaultValue: folderDataWithLayoutRevision(1),
+            });
+            const layout = createUiLayout(folderData);
+            function waitForFirstTab(tab: string) {
+                const loaded = new DeferredPromise<undefined>();
+                const stop = layout.listen(true, ({layout}) => {
+                    if (layout?.mainTabOrder[0] === tab) {
+                        loaded.resolve(undefined);
+                    }
+                });
+                return loaded.promise.finally(stop);
+            }
+            try {
+                await waitForFirstTab(assertWrap.isDefined(initial.mainTabOrder[0]));
+                layout.updateTabLayout({
+                    folder,
+                    update(current) {
+                        return {
+                            ...assertWrap.isDefined(current),
+                            nextNodeId: saved.tabLayouts[folder].nextNodeId,
+                        };
+                    },
+                });
+                await waitForFirstTab('saved-tab');
+                folderData.setValue(folderDataWithLayoutRevision(2));
+                await wait({
+                    milliseconds: 1,
+                });
+                const readsAfterMatchingPoll = layoutReads;
+                assert.deepEquals(layout.value.layout, saved);
+
+                folderData.setValue(nextPoll);
+                await waitForFirstTab('remote-tab');
+                assert.deepEquals(
+                    {
+                        readsAfterMatchingPoll,
+                        layoutReads,
+                    },
+                    {
+                        readsAfterMatchingPoll: 1,
+                        layoutReads: 2,
+                    },
+                );
+            } finally {
+                layout.destroy();
+                folderData.destroy();
+                client.fetchOverride = originalFetch;
+            }
+        });
+    });
+
     it('saves the activity bar values applied before a queued write starts', async () => {
         const originalFetch = client.fetchOverride;
         const layoutLoaded = new DeferredPromise<undefined>();
@@ -246,6 +360,77 @@ describe(createUiLayout.name, () => {
             });
         } finally {
             firstSaveResponse.resolve(Response.json(newestLayout));
+            layout.destroy();
+            folderData.destroy();
+            client.fetchOverride = originalFetch;
+        }
+    });
+
+    it('hides a PR right away, then shows the PRs another window hid too', async () => {
+        const originalFetch = client.fetchOverride;
+        const layoutLoaded = new DeferredPromise<undefined>();
+        const saveBody = new DeferredPromise<unknown>();
+        const saveResponse = new DeferredPromise<Response>();
+        client.fetchOverride = (_url, request, {path}) => {
+            if (path === uiLayoutEndpoint.path) {
+                return Response.json(newestLayout);
+            }
+            assert.strictEquals(path, hiddenPullRequestSaveEndpoint.path);
+            assert.isString(request.body);
+            saveBody.resolve(JSON.parse(request.body));
+            return saveResponse.promise;
+        };
+        const folderData = new Observable<FolderData>({
+            equalityCheck: undefined,
+            defaultValue: folderDataWithLayoutRevision(1),
+        });
+        const layout = createUiLayout(folderData);
+        const stopListening = layout.listen(false, () => {
+            layoutLoaded.resolve(undefined);
+        });
+        try {
+            await layoutLoaded.promise;
+            stopListening();
+            layout.setPullRequestHidden({
+                key: 'owner/repo/1',
+                isHidden: true,
+            });
+            const hiddenBeforeSave = layout.value.layout?.hiddenPullRequests;
+            const savedBody = await saveBody.promise;
+
+            const saveApplied = new DeferredPromise<undefined>();
+            const stopWaiting = layout.listen(false, () => {
+                saveApplied.resolve(undefined);
+            });
+            const savedHidden = [
+                'owner/other-window/2',
+                'owner/repo/1',
+            ];
+            saveResponse.resolve(
+                Response.json({
+                    ...newestLayout,
+                    hiddenPullRequests: savedHidden,
+                }),
+            );
+            await saveApplied.promise;
+            stopWaiting();
+
+            assert.deepEquals(
+                {
+                    hiddenBeforeSave,
+                    savedBody,
+                    hiddenAfterSave: layout.value.layout?.hiddenPullRequests,
+                },
+                {
+                    hiddenBeforeSave: ['owner/repo/1'],
+                    savedBody: {
+                        key: 'owner/repo/1',
+                        isHidden: true,
+                    },
+                    hiddenAfterSave: savedHidden,
+                },
+            );
+        } finally {
             layout.destroy();
             folderData.destroy();
             client.fetchOverride = originalFetch;

@@ -21,7 +21,6 @@ import {
 } from '../../util/pr-queues.js';
 import {type ReviewedRepo} from '../../util/pr-reviews.js';
 import {reviewClient} from '../../util/review-client.js';
-import {reviewMemory} from '../../util/review-memory.js';
 import {reviewSettingsSection} from './review-settings-section.js';
 import {
     combineReviewedPullRequests,
@@ -32,6 +31,18 @@ import {
 } from './review-sidebar-display.js';
 import {VirReviewSidebarHeader} from './vir-review-sidebar-header.element.js';
 import {VirReviewSidebarRow} from './vir-review-sidebar-row.element.js';
+
+const sidebarRouteKeysByPullRequest = new WeakMap<Readonly<ReviewQueuePr>, string>();
+
+function readSidebarRouteKey(pullRequest: Readonly<ReviewQueuePr>) {
+    const cachedKey = sidebarRouteKeysByPullRequest.get(pullRequest);
+    if (cachedKey) {
+        return cachedKey;
+    }
+    const routeKey = pullRequestRouteKey(pullRequest);
+    sidebarRouteKeysByPullRequest.set(pullRequest, routeKey);
+    return routeKey;
+}
 
 /** Spares each render from rebuilding the branch name set while the shown PR list is unchanged. */
 const shownBranchNamesByPullRequests = new WeakMap<
@@ -49,6 +60,8 @@ export const VirReviewSidebar = defineAppElement<{
     activePullRequest: string | undefined;
     /** Undefined until the frontend state loads. */
     queues: ReviewSidebarQueues | undefined;
+    /** {@link pullRequestRouteKey}s of the PRs to list under "Already reviewed". */
+    hiddenPullRequests: ReadonlyArray<string>;
     /** Picking a list tab only emits `queueSelected`; the parent feeds the pick back in here. */
     selectedQueue?: PrQueueKind | undefined;
     /** Shows only this list, with its label in place of the list tabs. */
@@ -72,23 +85,7 @@ export const VirReviewSidebar = defineAppElement<{
             actionError: undefined as string | undefined,
             searchQuery: '',
             openMenuRepo: undefined as string | undefined,
-            hiddenPullRequests: reviewMemory.hiddenPullRequests.read(),
-            removeHiddenListener: undefined as (() => void) | undefined,
         };
-    },
-    init({updateState}) {
-        updateState({
-            removeHiddenListener: reviewMemory.hiddenPullRequests.subscribe(
-                (hiddenPullRequests) => {
-                    updateState({
-                        hiddenPullRequests,
-                    });
-                },
-            ),
-        });
-    },
-    cleanup({state}) {
-        state.removeHiddenListener?.();
     },
     styles: css`
         :host {
@@ -175,18 +172,7 @@ export const VirReviewSidebar = defineAppElement<{
             );
         }
         const isSearching = !!state.searchQuery.trim();
-        const hiddenKeys = getHiddenPullRequestKeys(state.hiddenPullRequests);
-        function toggleHidden(pr: Readonly<ReviewQueuePr>) {
-            const key = pullRequestRouteKey(pr);
-            reviewMemory.hiddenPullRequests.write(
-                state.hiddenPullRequests.includes(key)
-                    ? state.hiddenPullRequests.filter((hiddenKey) => hiddenKey !== key)
-                    : [
-                          ...state.hiddenPullRequests,
-                          key,
-                      ],
-            );
-        }
+        const hiddenKeys = getHiddenPullRequestKeys(inputs.hiddenPullRequests);
         const queuedPullRequests = shownQueue?.queue?.pullRequests || [];
         const queuedByHidden = hiddenKeys
             ? groupPullRequestsByHidden(queuedPullRequests, hiddenKeys)
@@ -307,11 +293,11 @@ export const VirReviewSidebar = defineAppElement<{
                                 });
                             })}
                         ></${VirSidebarRepoHeader}>
-                        ${repeat(group.pullRequests, pullRequestRouteKey, (pr) => {
-                            const routeKey = pullRequestRouteKey(pr);
+                        ${repeat(group.pullRequests, readSidebarRouteKey, (pr) => {
+                            const routeKey = readSidebarRouteKey(pr);
                             /**
-                             * The server stacks PRs across the whole queue, so a parent can be
-                             * filtered out of the shown list.
+                             * The server stacks PRs across the whole queue, so a parent can be filtered out
+                             * of the shown list.
                              */
                             return html`
                                 <${VirReviewSidebarRow.assign({
@@ -334,9 +320,6 @@ export const VirReviewSidebar = defineAppElement<{
                                             await restartPullRequestPanes(event.detail);
                                         },
                                     )}
-                                    ${listen(VirReviewSidebarRow.events.hiddenToggled, (event) => {
-                                        toggleHidden(event.detail);
-                                    })}
                                 ></${VirReviewSidebarRow}>
                             `;
                         })}
