@@ -47,6 +47,8 @@ export const VirPaneDiff = defineAppElement<{
     sourcePicker?: HtmlInterpolation | undefined;
     /** The branch the folder's PR merges into, which mounts the pull request diff. */
     pullRequestBaseBranch: string | undefined;
+    /** The PR's own branch when `HEAD` isn't on it, such as in a review folder. */
+    pullRequestHeadBranch?: string | undefined;
 }>()({
     tagName: 'vir-pane-diff',
     events: {
@@ -183,6 +185,7 @@ export const VirPaneDiff = defineAppElement<{
                       JSON.stringify([
                           inputs.folder,
                           inputs.pullRequestBaseBranch,
+                          inputs.pullRequestHeadBranch,
                       ]),
                       html`
                           <div class="diff-pane" ?data-hidden=${!isPullRequestShown}>
@@ -191,9 +194,12 @@ export const VirPaneDiff = defineAppElement<{
                                   active: isPullRequestShown,
                                   screenSize: inputs.screenSize,
                                   renderCodeView: inputs.renderCodeView,
+                                  sidebarHeader: inputs.isReviewFolder ? verdictButtons : undefined,
                                   toolbarTrailing: inputs.sourcePicker,
+                                  enableComments: inputs.isReviewFolder,
                                   savedSelection: inputs.diffSelections[DiffView.PullRequest],
                                   pullRequestBaseBranch: inputs.pullRequestBaseBranch,
+                                  pullRequestHeadBranch: inputs.pullRequestHeadBranch,
                               })}
                                   ${listen(VirDiffPane.events.selectionChange, (event) => {
                                       dispatch(

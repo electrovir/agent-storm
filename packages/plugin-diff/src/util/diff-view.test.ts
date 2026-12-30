@@ -43,4 +43,25 @@ describe(resolveDiffView.name, () => {
             ],
         );
     });
+
+    it('keeps source or pull request when both are available', () => {
+        assert.deepEquals(
+            [
+                resolveDiffView({
+                    ...baseParams,
+                    chosen: DiffView.Source,
+                    hasPullRequest: true,
+                }).diffView,
+                resolveDiffView({
+                    ...baseParams,
+                    chosen: DiffView.PullRequest,
+                    hasPullRequest: true,
+                }).diffView,
+            ],
+            [
+                DiffView.Source,
+                DiffView.PullRequest,
+            ],
+        );
+    });
 });

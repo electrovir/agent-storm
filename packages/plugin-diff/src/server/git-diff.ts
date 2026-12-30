@@ -500,47 +500,65 @@ function rememberPullRequestStatus(
 export async function getPullRequestStatus({
     folder,
     baseBranch,
-}: Readonly<{folder: string; baseBranch: string}>): Promise<GitDiffStatus> {
-    const refOutput =
-        /[\r\n]/.test(baseBranch) || baseBranch.includes('\0')
-            ? ''
-            : (await runGitText(
-                  folder,
-                  [
-                      'cat-file',
-                      '--batch-check=%(objectname)',
-                  ],
-                  {
-                      stdin: [
-                          'HEAD',
-                          `refs/remotes/origin/${baseBranch}`,
-                          `refs/heads/${baseBranch}`,
-                      ]
-                          .map((ref) => `${ref}^{commit}\n`)
-                          .join(''),
-                  },
-              )) || '';
+    headBranch,
+}: Readonly<{
+    folder: string;
+    baseBranch: string;
+    /** Defaults to `HEAD`. Set for a review folder, whose `HEAD` is the review branch. */
+    headBranch?: string | undefined;
+}>): Promise<GitDiffStatus> {
+    const hasInvalidBranch = [
+        baseBranch,
+        headBranch,
+    ].some((branch) => branch != undefined && (/[\r\n]/.test(branch) || branch.includes('\0')));
+    const headRefs = headBranch
+        ? [
+              `refs/remotes/origin/${headBranch}`,
+              `refs/heads/${headBranch}`,
+          ]
+        : [
+              'HEAD',
+          ];
+    const refOutput = hasInvalidBranch
+        ? ''
+        : (await runGitText(
+              folder,
+              [
+                  'cat-file',
+                  '--batch-check=%(objectname)',
+              ],
+              {
+                  stdin: [
+                      ...headRefs,
+                      `refs/remotes/origin/${baseBranch}`,
+                      `refs/heads/${baseBranch}`,
+                  ]
+                      .map((ref) => `${ref}^{commit}\n`)
+                      .join(''),
+              },
+          )) || '';
     /** A missing ref gets its own line ending in ` missing`, keeping the next result in place. */
-    const [
-        headCommit,
-        remoteBaseCommit,
-        localBaseCommit,
-    ] = refOutput.split(/\r?\n/).map((line) => {
+    const resolvedCommits = refOutput.split(/\r?\n/).map((line) => {
         return gitCommitPattern.test(line) ? line : undefined;
     });
-    const baseCommit = remoteBaseCommit || localBaseCommit;
+    const headCommit = headBranch ? resolvedCommits[0] || resolvedCommits[1] : resolvedCommits[0];
+    const baseCommit = resolvedCommits[headRefs.length] || resolvedCommits[headRefs.length + 1];
     if (!baseCommit) {
         throw new Error(
             `Branch '${baseBranch}' isn't in this repo. Fetch it to see the PR's diff.`,
         );
     } else if (!headCommit) {
-        throw new Error(`This branch shares no history with '${baseBranch}'.`);
+        throw new Error(
+            headBranch
+                ? `Branch '${headBranch}' isn't in this repo. Fetch it to see the PR's diff.`
+                : `This branch shares no history with '${baseBranch}'.`,
+        );
     }
     /**
      * A complete comparison only depends on the two commits, so the diff pane can poll it without
      * re-running `merge-base` and diff (seconds in a big repo).
      */
-    const key = `${folder}\0${baseBranch}`;
+    const key = `${folder}\0${baseBranch}\0${headBranch || ''}`;
     const cached = pullRequestStatuses.get(key);
     const matching = cached || pendingPullRequestStatuses.get(key);
     if (matching?.headCommit === headCommit && matching.baseCommit === baseCommit) {

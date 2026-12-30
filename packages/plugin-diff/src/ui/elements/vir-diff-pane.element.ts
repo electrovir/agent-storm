@@ -87,6 +87,8 @@ export const VirDiffPane = defineAppElement<{
     savedSelection?: Readonly<DiffSelection> | undefined;
     /** Lists the files a PR into this branch changes, read-only, instead of uncommitted changes. */
     pullRequestBaseBranch?: string | undefined;
+    /** The PR's own branch when `HEAD` isn't on it, such as in a review folder. */
+    pullRequestHeadBranch?: string | undefined;
 }>()({
     tagName: 'vir-diff-pane',
     events: {

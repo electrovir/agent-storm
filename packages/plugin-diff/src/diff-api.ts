@@ -44,6 +44,13 @@ const gitPullRequestStatusRequestShape = defineShape({
     folder: '',
     /** The branch the PR merges into. Its remote-tracking branch wins over a local one. */
     baseBranch: '',
+    /**
+     * The PR's own branch, whose remote-tracking branch wins over a local one. Omitted for a
+     * checkout that already has the PR's branch at `HEAD`.
+     */
+    headBranch: optionalShape('', {
+        alsoUndefined: true,
+    }),
 });
 
 const gitDiffFileRequestShape = defineShape({

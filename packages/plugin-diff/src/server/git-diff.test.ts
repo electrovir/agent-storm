@@ -2188,7 +2188,107 @@ describe(getPullRequestStatus.name, () => {
         }
     });
 
-    it('rejects a missing or invalid base branch', async () => {
+    it('diffs a given head branch against the base branch even when HEAD is elsewhere', async () => {
+        const {folder, filePath} = await createRepo();
+        try {
+            await exec('git', [
+                '-C',
+                folder,
+                'switch',
+                '--create',
+                'feature',
+            ]);
+            await writeFile(filePath, `${committedLines.join('\n')}\nfrom-feature\n`);
+            await exec('git', [
+                '-C',
+                folder,
+                'commit',
+                '--all',
+                '-m',
+                'feature commit',
+            ]);
+            const localFeatureHead = (
+                await exec('git', [
+                    '-C',
+                    folder,
+                    'rev-parse',
+                    'HEAD',
+                ])
+            ).stdout.trim();
+            await writeFile(filePath, `${committedLines.join('\n')}\nfrom-origin-feature\n`);
+            await exec('git', [
+                '-C',
+                folder,
+                'commit',
+                '--all',
+                '-m',
+                'origin feature commit',
+            ]);
+            const remoteFeatureHead = (
+                await exec('git', [
+                    '-C',
+                    folder,
+                    'rev-parse',
+                    'HEAD',
+                ])
+            ).stdout.trim();
+            await exec('git', [
+                '-C',
+                folder,
+                'update-ref',
+                'refs/remotes/origin/feature',
+                remoteFeatureHead,
+            ]);
+            /** Put HEAD back on main, as a review branch sits at the base commit. */
+            await exec('git', [
+                '-C',
+                folder,
+                'switch',
+                'main',
+            ]);
+            await exec('git', [
+                '-C',
+                folder,
+                'branch',
+                '--force',
+                'feature',
+                localFeatureHead,
+            ]);
+
+            const status = await getPullRequestStatus({
+                folder,
+                baseBranch: 'main',
+                headBranch: 'feature',
+            });
+            const [file] = status.pullRequest;
+            assert.isDefined(file);
+            const content = await getDiffFileContents({
+                folder,
+                path: file.path,
+                side: GitDiffSide.PullRequest,
+                baseCommit: status.pullRequestBase,
+                headCommit: status.pullRequestHead,
+                allowLarge: false,
+            });
+            assert.deepEquals(
+                {
+                    headCommit: status.pullRequestHead,
+                    newContent: content.newContent,
+                },
+                {
+                    headCommit: remoteFeatureHead,
+                    newContent: `${committedLines.join('\n')}\nfrom-origin-feature\n`,
+                },
+            );
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+
+    it('rejects a missing or invalid base or head branch', async () => {
         const {folder} = await createRepo();
         try {
             await assert.throws(
@@ -2201,6 +2301,20 @@ describe(getPullRequestStatus.name, () => {
                 getPullRequestStatus({
                     folder,
                     baseBranch: 'missing\nHEAD',
+                }),
+            );
+            await assert.throws(
+                getPullRequestStatus({
+                    folder,
+                    baseBranch: 'main',
+                    headBranch: 'missing',
+                }),
+            );
+            await assert.throws(
+                getPullRequestStatus({
+                    folder,
+                    baseBranch: 'main',
+                    headBranch: 'missing\nHEAD',
                 }),
             );
         } finally {

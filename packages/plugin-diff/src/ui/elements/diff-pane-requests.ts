@@ -43,13 +43,19 @@ export type HunkMenu = Readonly<{
 export async function readStatus({
     folder,
     pullRequestBaseBranch,
-}: Readonly<{folder: string; pullRequestBaseBranch: string | undefined}>) {
+    pullRequestHeadBranch,
+}: Readonly<{
+    folder: string;
+    pullRequestBaseBranch: string | undefined;
+    pullRequestHeadBranch?: string | undefined;
+}>) {
     try {
         return {
             status: pullRequestBaseBranch
                 ? await diffClient.call('readPullRequestStatus', {
                       folder,
                       baseBranch: pullRequestBaseBranch,
+                      headBranch: pullRequestHeadBranch,
                   })
                 : await diffClient.call('readStatus', {
                       folder,

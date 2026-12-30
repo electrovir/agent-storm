@@ -52,6 +52,7 @@ export function createDiffPaneState() {
         status: undefined as GitDiffStatus | undefined,
         statusFolder: undefined as string | undefined,
         statusBaseBranch: undefined as string | undefined,
+        statusHeadBranch: undefined as string | undefined,
         statusError: undefined as string | undefined,
         selectedValue: undefined as string | undefined,
         /**
@@ -186,6 +187,7 @@ export type DiffPaneContext = Readonly<{
         /** What this list's tab last had open, which wins over the folder's last value. */
         savedSelection?: Readonly<DiffSelection> | undefined;
         pullRequestBaseBranch?: string | undefined;
+        pullRequestHeadBranch?: string | undefined;
     }>;
     state: Readonly<DiffPaneState>;
     updateState: (newState: Partial<DiffPaneState>) => void;
@@ -262,6 +264,7 @@ export function createDiffPaneController({
     async function refresh(displayedStatus?: Readonly<GitDiffStatus>) {
         const folder = inputs.folder;
         const pullRequestBaseBranch = inputs.pullRequestBaseBranch;
+        const pullRequestHeadBranch = inputs.pullRequestHeadBranch;
         const readNumber = state.readsStarted + 1;
         updateState({
             readsStarted: readNumber,
@@ -270,6 +273,7 @@ export function createDiffPaneController({
             return (
                 state.armedFolder !== folder ||
                 inputs.pullRequestBaseBranch !== pullRequestBaseBranch ||
+                inputs.pullRequestHeadBranch !== pullRequestHeadBranch ||
                 readNumber < state.firstCurrentRead
             );
         }
@@ -282,6 +286,7 @@ export function createDiffPaneController({
                 : await readStatus({
                       folder,
                       pullRequestBaseBranch,
+                      pullRequestHeadBranch,
                   });
             if (isOutdated()) {
                 return;
@@ -296,6 +301,7 @@ export function createDiffPaneController({
                 firstCurrentRead: readNumber,
                 statusFolder: folder,
                 statusBaseBranch: pullRequestBaseBranch,
+                statusHeadBranch: pullRequestHeadBranch,
             });
             const pendingTargets = displayedStatus
                 ? undefined
@@ -499,6 +505,7 @@ export function createDiffPaneController({
         const status =
             state.statusFolder === inputs.folder &&
             state.statusBaseBranch === inputs.pullRequestBaseBranch &&
+            state.statusHeadBranch === inputs.pullRequestHeadBranch &&
             !state.statusError &&
             !state.busy
                 ? state.status

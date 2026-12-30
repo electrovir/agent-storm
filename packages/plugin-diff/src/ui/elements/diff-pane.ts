@@ -41,6 +41,26 @@ const diffViewLabels: Readonly<Record<DiffView, string>> = {
 };
 
 /**
+ * A review folder's own working tree is the manual review, so its picker drops the separate
+ * Build-folder ManualReview copy and labels its working tree accordingly.
+ */
+const reviewDiffViewOptions: ReadonlyArray<
+    Readonly<{
+        view: DiffView;
+        label: string;
+    }>
+> = [
+    {
+        view: DiffView.Source,
+        label: diffViewLabels[DiffView.ManualReview],
+    },
+    {
+        view: DiffView.PullRequest,
+        label: diffViewLabels[DiffView.PullRequest],
+    },
+];
+
+/**
  * Opens `path` in the Files tab `filesTabId`, expanding its folders in the tree, or in a new Files
  * tab in `groupId` when the layout doesn't hold that tab.
  */
@@ -95,13 +115,19 @@ function renderDiff(
 ) {
     const paneReview = findExtensionRun(params, reviewExtension);
     const info = params.context.folderData.value.folderInfo.get(params.folder);
+    const isReview = isReviewFolder(params);
+    const pullRequestBaseBranch =
+        (isReview ? paneReview.value.pullRequest?.baseBranchName : info?.prBaseBranch) || undefined;
+    const pullRequestHeadBranch = isReview
+        ? paneReview.value.pullRequest?.branchName || undefined
+        : undefined;
     const diff = resolveDiffView({
         chosen: params.tabState.diffView,
-        hasChanges: !!info?.git.dirty,
+        hasChanges: isReview || !!info?.git.dirty,
         reviewCopyFolder: paneReview.value.reviewCopyFolder,
         review: paneReview.value.review,
         isManualReviewStarting: paneReview.value.isManualReviewStarting,
-        hasPullRequest: !!info?.prBaseBranch,
+        hasPullRequest: !!pullRequestBaseBranch,
     });
     if (paneReview.value.isManualReviewStarting && diff.isAvailable[DiffView.ManualReview]) {
         paneReview.setManualReviewStarting(false);
@@ -111,7 +137,22 @@ function renderDiff(
         [DiffView.ManualReview]: diff.isManualReviewSelectable,
         [DiffView.PullRequest]: diff.isAvailable[DiffView.PullRequest],
     };
-    const isReview = isReviewFolder(params);
+    const pickerOptions = (
+        isReview
+            ? reviewDiffViewOptions
+            : getEnumValues(DiffView).map((view) => {
+                  return {
+                      view,
+                      label: diffViewLabels[view],
+                  };
+              })
+    ).map(({view, label}) => {
+        return {
+            value: view,
+            label,
+            disabled: !isViewSelectable[view],
+        };
+    });
 
     return html`
         <${VirPaneDiff.assign({
@@ -124,39 +165,31 @@ function renderDiff(
             isReviewFolder: isReview,
             screenSize: params.context.screenSize,
             renderCodeView,
-            pullRequestBaseBranch: info?.prBaseBranch || undefined,
-            /** A review folder's own checkout is the manual review, with no other diff to pick. */
-            sourcePicker: isReview
-                ? undefined
-                : html`
-                      <${ViraDropdown.assign({
-                          options: getEnumValues(DiffView).map((view) => {
-                              return {
-                                  value: view,
-                                  label: diffViewLabels[view],
-                                  disabled: !isViewSelectable[view],
-                              };
-                          }),
-                          selected: [
-                              diff.diffView,
-                          ],
-                      })}
-                          ${listen(ViraDropdown.events.selectedValuesChange, (event) => {
-                              const view = event.detail[0];
-                              if (check.isEnumValue(view, DiffView)) {
-                                  params.writeLayout((current) => {
-                                      return updateTabState(current, {
-                                          tabId: params.tabId,
-                                          state: {
-                                              diffView: view,
-                                          } satisfies Partial<DiffTabState>,
-                                      });
-                                  });
-                                  paneReview.setManualReviewStarting(false);
-                              }
-                          })}
-                      ></${ViraDropdown}>
-                  `,
+            pullRequestBaseBranch,
+            pullRequestHeadBranch,
+            sourcePicker: html`
+                <${ViraDropdown.assign({
+                    options: pickerOptions,
+                    selected: [
+                        diff.diffView,
+                    ],
+                })}
+                    ${listen(ViraDropdown.events.selectedValuesChange, (event) => {
+                        const view = event.detail[0];
+                        if (check.isEnumValue(view, DiffView)) {
+                            params.writeLayout((current) => {
+                                return updateTabState(current, {
+                                    tabId: params.tabId,
+                                    state: {
+                                        diffView: view,
+                                    } satisfies Partial<DiffTabState>,
+                                });
+                            });
+                            paneReview.setManualReviewStarting(false);
+                        }
+                    })}
+                ></${ViraDropdown}>
+            `,
         })}
             ${listen(VirDiffFileHeader.events.openFile, (event) => {
                 const filesPane = params.context.panes.find((pane) => pane.id === filesPaneId);
