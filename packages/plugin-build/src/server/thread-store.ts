@@ -1579,6 +1579,27 @@ export function createThreadStore({
             });
             return toThreadAuthDetails(details);
         },
+        /** The thread's active AI Chat tabs that work in `cwd`. */
+        async listSideChatIds({
+            parentThreadId,
+            cwd,
+        }: Readonly<{
+            parentThreadId: string;
+            cwd: string;
+        }>) {
+            const sideChats = await prismaClient.thread.findMany({
+                where: {
+                    parentThreadId,
+                    cwd,
+                    origin: ThreadOrigin.SideChat,
+                    deactivatedAt: null,
+                },
+                select: {
+                    id: true,
+                },
+            });
+            return sideChats.map(({id}) => id);
+        },
         async findWorktreeDetails(threadId: string) {
             return await prismaClient.thread.findUniqueOrThrow({
                 where: {

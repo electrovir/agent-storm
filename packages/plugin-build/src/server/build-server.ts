@@ -43,6 +43,7 @@ import {
     type MaybePromise,
     omitObjectKeys,
     type PartialWithUndefined,
+    PromiseQueue,
     removeDuplicates,
     retry,
     type SelectFrom,
@@ -243,6 +244,24 @@ function readPrefixedThreadIds({
     return processIds
         .filter((processId) => processId.startsWith(prefix))
         .map((processId) => processId.slice(prefix.length));
+}
+
+type ThreadProvider = Readonly<{
+    provider: AiProvider;
+    customProviderId?: string | null | undefined;
+}>;
+
+function isSameProvider({
+    first,
+    second,
+}: Readonly<{
+    first: ThreadProvider;
+    second: ThreadProvider;
+}>) {
+    return (
+        first.provider === second.provider &&
+        (first.customProviderId || undefined) === (second.customProviderId || undefined)
+    );
 }
 
 /** Runs Agent Storm's skill that does a new worktree thread's work and opens a PR from it. */
@@ -2312,15 +2331,20 @@ export default definePluginServer({
             });
         }
 
-        async function stopSession(threadId: string) {
-            const updatedAt = await store.readThreadUpdatedAt(threadId);
-            afterTurnActions.delete(threadId);
+        /** Stops the thread's provider mid-turn, leaving the turn itself open. */
+        async function haltTurn(threadId: string) {
             await declineThreadRequests({
                 threadId,
                 isAskUser: false,
             });
             await releaseSession(threadId);
             await store.failUnfinishedItems(threadId);
+        }
+
+        async function stopSession(threadId: string) {
+            const updatedAt = await store.readThreadUpdatedAt(threadId);
+            afterTurnActions.delete(threadId);
+            await haltTurn(threadId);
             /**
              * Declining the last pending request above marks the thread running again. Stopping
              * isn't activity: passing `updatedAt` keeps Prisma's `@updatedAt` from bumping it,
@@ -2331,6 +2355,18 @@ export default definePluginServer({
                 backgroundTaskCount: 0,
                 updatedAt,
             });
+        }
+
+        /** A process keeps its old folder until it restarts, and stopping it mid-turn ends the turn. */
+        async function stopSessionAfterTurn(threadId: string) {
+            if (busyThreadStatuses[await store.readThreadStatus(threadId)]) {
+                afterTurnActions.set(threadId, [
+                    ...(afterTurnActions.get(threadId) || []),
+                    () => stopSession(threadId),
+                ]);
+            } else {
+                await stopSession(threadId);
+            }
         }
 
         async function recoverStalledThread(threadId: string) {
@@ -2452,6 +2488,88 @@ export default definePluginServer({
             inProgress: 0,
             startCount: 0,
         };
+
+        /** As `AgentToolContext.readCheckoutState`. */
+        async function readCheckoutState(folder: string) {
+            async function readGit(args: ReadonlyArray<string>) {
+                const {stdout} = await runCommand('git', args, {
+                    cwd: folder,
+                    timeout: gitTimeout,
+                });
+                return stdout.trim();
+            }
+            /** A bare repo's folder prints `false` here rather than failing. */
+            if (
+                (await readGit([
+                    'rev-parse',
+                    '--is-inside-work-tree',
+                ]).catch(() => '')) !== 'true'
+            ) {
+                return undefined;
+            }
+            const [
+                gitDirs,
+                branch,
+                originHead,
+                status,
+            ] = await Promise.all([
+                readGit([
+                    'rev-parse',
+                    '--path-format=absolute',
+                    '--git-dir',
+                    '--git-common-dir',
+                ]),
+                readGit([
+                    'branch',
+                    '--show-current',
+                ]),
+                readGit([
+                    'symbolic-ref',
+                    '--short',
+                    'refs/remotes/origin/HEAD',
+                ]).catch(() => ''),
+                readGit([
+                    'status',
+                    '--porcelain',
+                ]),
+            ]);
+            const [
+                gitDir,
+                commonDir,
+            ] = gitDirs.split('\n');
+            /**
+             * A repo without a remote, or a bare clone that never fetched one, has no
+             * `origin/HEAD`.
+             */
+            const defaultBranch =
+                originHead ||
+                (await readGit([
+                    `--git-dir=${commonDir}`,
+                    'symbolic-ref',
+                    '--short',
+                    'HEAD',
+                ]).catch(() => ''));
+            const commitCount = defaultBranch
+                ? await readGit([
+                      'rev-list',
+                      '--count',
+                      `${defaultBranch}..HEAD`,
+                      '--',
+                  ]).then(Number, () => undefined)
+                : undefined;
+            return {
+                isLinkedWorktree: gitDir !== commonDir,
+                branch,
+                isOnDefaultBranch:
+                    !!branch &&
+                    [
+                        `origin/${branch}`,
+                        branch,
+                    ].includes(defaultBranch),
+                hasUncommittedChanges: !!status,
+                commitsPastDefaultBranch: commitCount,
+            };
+        }
 
         async function moveThreadToNewWorktree({
             threadId,
@@ -2698,6 +2816,23 @@ export default definePluginServer({
          */
         const withdrawnMessageOrders = new Map<string, number>();
 
+        /** Each thread's queue for {@link queueProviderChange}. */
+        const providerChanges = new Map<string, PromiseQueue>();
+
+        /**
+         * Runs a thread's message deliveries and model changes one at a time. A model change during
+         * a delivery would otherwise leave the previous provider's session running, since the
+         * delivery reads the thread's provider before its session exists to be stopped.
+         */
+        async function queueProviderChange<Result>(
+            threadId: string,
+            change: () => Promise<Result>,
+        ) {
+            return await getOrSetFromMap(providerChanges, threadId, () => new PromiseQueue()).add(
+                change,
+            );
+        }
+
         function trackStart(threadId: string, start: Promise<void>) {
             const tracked = start.finally(() => {
                 if (pendingStarts.get(threadId) === tracked) {
@@ -2735,8 +2870,7 @@ export default definePluginServer({
             };
         }
 
-        /** Sends a message {@link recordMessage} already recorded to the thread's provider. */
-        async function deliverMessage({
+        async function sendToProvider({
             threadId,
             text,
             itemId,
@@ -2818,6 +2952,11 @@ export default definePluginServer({
                     status: ThreadStatus.Failed,
                 });
             }
+        }
+
+        /** Sends a message {@link recordMessage} already recorded to the thread's provider. */
+        async function deliverMessage(message: Parameters<typeof sendToProvider>[0]) {
+            await queueProviderChange(message.threadId, () => sendToProvider(message));
         }
 
         /**
@@ -3136,19 +3275,24 @@ export default definePluginServer({
         }>) {
             const thread = await store.findModelDetails(threadId);
             const isSameModel =
-                thread.provider === originDefault.provider &&
+                isSameProvider({
+                    first: thread,
+                    second: originDefault,
+                }) &&
                 thread.model === originDefault.model &&
                 (thread.effort || undefined) === (originDefault.effort || undefined) &&
                 (thread.speedTier || undefined) === (originDefault.speedTier || undefined) &&
-                thread.isUltracodeEnabled === !!originDefault.isUltracodeEnabled &&
-                (thread.customProviderId || undefined) ===
-                    (originDefault.customProviderId || undefined);
+                thread.isUltracodeEnabled === !!originDefault.isUltracodeEnabled;
             /**
-             * `setThreadModel` refuses a provider switch mid-turn, so that waits for the next
-             * message.
+             * `setThreadModel` would stop the running turn to switch providers, so that waits for
+             * the next message.
              */
             const isProviderSwitchMidTurn =
-                busyThreadStatuses[thread.status] && thread.provider !== originDefault.provider;
+                busyThreadStatuses[thread.status] &&
+                !isSameProvider({
+                    first: thread,
+                    second: originDefault,
+                });
             if (isSameModel || isProviderSwitchMidTurn) {
                 return;
             }
@@ -3805,7 +3949,11 @@ export default definePluginServer({
                 if (thread.worktreeBranch) {
                     throw new Error('This thread is already in its own worktree.');
                 }
-                await tracePerfSpan('stop session', () => stopSession(threadId));
+                /** An AI Chat tab works in its thread's folder, so the thread's tabs move with it. */
+                const sideChatIds = await store.listSideChatIds({
+                    parentThreadId: threadId,
+                    cwd: thread.cwd,
+                });
                 /**
                  * The current title may still be the first message's raw text. Without a generated
                  * title, the branch gets a placeholder name that a later title replaces.
@@ -3826,6 +3974,78 @@ export default definePluginServer({
                         name,
                     });
                 });
+                const movedThread = await store.findThread(threadId);
+                await Promise.all(
+                    sideChatIds.map((id) => {
+                        return store.updateThread(id, {
+                            cwd: movedThread.cwd,
+                            worktreeBranch: name,
+                        });
+                    }),
+                );
+                await tracePerfSpan('stop session', () => {
+                    return Promise.all(
+                        [
+                            threadId,
+                            ...sideChatIds,
+                        ].map((id) => stopSessionAfterTurn(id)),
+                    );
+                });
+                return {
+                    thread: await store.findThread(threadId),
+                };
+            },
+            async moveToExistingWorktree({threadId, folder}) {
+                const thread = await store.findThread(threadId);
+                const worktreePath = normalizePath(folder);
+                const [
+                    currentCheckout,
+                    worktree,
+                ] = await Promise.all([
+                    readCheckoutState(thread.cwd).catch(() => undefined),
+                    readCheckoutState(worktreePath).catch(() => undefined),
+                ]);
+                if (thread.parentThreadId) {
+                    throw new Error(
+                        "An AI Chat tab works in its thread's folder, so move that thread instead.",
+                    );
+                } else if (thread.worktreeBranch || currentCheckout?.isLinkedWorktree) {
+                    /** `createWorktreeThreads` could give the worktree it left a new, empty thread. */
+                    throw new Error(`This thread is already in a worktree, at ${thread.cwd}.`);
+                } else if (
+                    dirname(worktreePath) !== thread.repoPath ||
+                    !worktree?.isLinkedWorktree ||
+                    !worktree.branch
+                ) {
+                    throw new Error(
+                        `${folder} isn't a git worktree on a branch directly inside ${thread.repoPath}.`,
+                    );
+                }
+                const sideChatIds = await store.listSideChatIds({
+                    parentThreadId: threadId,
+                    cwd: thread.cwd,
+                });
+                await awaitedForEach(
+                    [
+                        threadId,
+                        ...sideChatIds,
+                    ],
+                    async (id) => {
+                        /**
+                         * Saved before the process restarts, so `createWorktreeThreads` never sees the
+                         * worktree without a thread.
+                         */
+                        await store.updateThread(id, {
+                            cwd: worktreePath,
+                            worktreeBranch: worktree.branch,
+                        });
+                        await stopSessionAfterTurn(id);
+                    },
+                );
+                await addNotice({
+                    threadId,
+                    text: `Moved to the worktree at ${worktreePath}.`,
+                });
                 return {
                     thread: await store.findThread(threadId),
                 };
@@ -3839,42 +4059,54 @@ export default definePluginServer({
                 isUltracodeEnabled,
                 customProviderId,
             }) {
-                const previous = await store.findModelDetails(threadId);
-                const isNewProvider =
-                    provider !== previous.provider ||
-                    (customProviderId || undefined) !== (previous.customProviderId || undefined);
-                const isRunning = busyThreadStatuses[previous.status];
-                if (isRunning && isNewProvider) {
-                    throw new Error('Wait for the thread to finish before switching providers.');
-                }
-                if (isRunning) {
-                    /** Releasing the session would end the turn, so the live session switches. */
-                    await (
-                        await sessions.get(threadId)?.catch(() => undefined)
-                    )?.setModel({
-                        model,
-                        effort: effort || undefined,
-                        speedTier: speedTier || undefined,
-                        isUltracodeEnabled: !!isUltracodeEnabled,
+                /** The provider whose turn the new one has to continue, if any. */
+                const interruptedLabel = await queueProviderChange(threadId, async () => {
+                    const previous = await store.findModelDetails(threadId);
+                    const isNewProvider = !isSameProvider({
+                        first: previous,
+                        second: {
+                            provider,
+                            customProviderId,
+                        },
                     });
-                } else {
-                    /** The next message starts the provider again, resuming on the new model. */
-                    await releaseSession(threadId);
-                }
-                const thread = await store.updateThread(threadId, {
-                    provider,
-                    model,
-                    effort: effort || null,
-                    speedTier: speedTier || null,
-                    isUltracodeEnabled: !!isUltracodeEnabled,
-                    customProviderId: customProviderId || null,
-                    ...(isNewProvider
-                        ? {
-                              providerSessionId: null,
-                          }
-                        : {}),
-                });
-                if (isNewProvider) {
+                    const isRunning = busyThreadStatuses[previous.status];
+                    /** A thread still making its worktree has yet to send its first message. */
+                    const hadSession = sessions.has(threadId);
+                    if (isRunning && isNewProvider) {
+                        await haltTurn(threadId);
+                    } else if (isRunning) {
+                        /** Releasing the session would end the turn, so the live session switches. */
+                        await (
+                            await sessions.get(threadId)?.catch(() => undefined)
+                        )?.setModel({
+                            model,
+                            effort: effort || undefined,
+                            speedTier: speedTier || undefined,
+                            isUltracodeEnabled: !!isUltracodeEnabled,
+                        });
+                    } else {
+                        /** The next message starts the provider again, resuming on the new model. */
+                        await releaseSession(threadId);
+                    }
+                    const {status} = await store.updateThread(threadId, {
+                        provider,
+                        model,
+                        effort: effort || null,
+                        speedTier: speedTier || null,
+                        isUltracodeEnabled: !!isUltracodeEnabled,
+                        customProviderId: customProviderId || null,
+                        ...(isNewProvider
+                            ? {
+                                  providerSessionId: null,
+                                  backgroundTaskCount: 0,
+                              }
+                            : {}),
+                    });
+                    if (!isNewProvider) {
+                        return undefined;
+                    }
+                    /** The turn can end on its own just before its provider is stopped. */
+                    const isTurnOpen = busyThreadStatuses[status];
                     const [
                         previousLabel,
                         label,
@@ -3890,11 +4122,21 @@ export default definePluginServer({
                     ]);
                     await addNotice({
                         threadId,
-                        text: `Switched from ${previousLabel} to ${label}. The next message gives ${label} this chat's earlier messages.`,
+                        text: isTurnOpen
+                            ? `Switched from ${previousLabel} to ${label} mid-turn. ${label} continues from this chat's messages.`
+                            : `Switched from ${previousLabel} to ${label}. The next message gives ${label} this chat's earlier messages.`,
+                    });
+                    return isTurnOpen && hadSession ? previousLabel : undefined;
+                });
+                if (interruptedLabel) {
+                    await sendMessage({
+                        threadId,
+                        text: `Agent Storm switched this thread from ${interruptedLabel} to you mid-turn, which stopped everything ${interruptedLabel} was still running. Its commands and file changes aren't in the earlier messages, so check the current state of the work, then pick up where it left off.`,
                     });
                 }
                 return {
-                    thread,
+                    /** Read again, since the new provider can fail to start. */
+                    thread: await store.findThread(threadId),
                 };
             },
             async setThreadAuthMethod({threadId, authMethodId}) {
@@ -4601,86 +4843,7 @@ export default definePluginServer({
                         },
                     );
                 },
-                async readCheckoutState(folder) {
-                    async function readGit(args: ReadonlyArray<string>) {
-                        const {stdout} = await runCommand('git', args, {
-                            cwd: folder,
-                            timeout: gitTimeout,
-                        });
-                        return stdout.trim();
-                    }
-                    /** A bare repo's folder prints `false` here rather than failing. */
-                    if (
-                        (await readGit([
-                            'rev-parse',
-                            '--is-inside-work-tree',
-                        ]).catch(() => '')) !== 'true'
-                    ) {
-                        return undefined;
-                    }
-                    const [
-                        gitDirs,
-                        branch,
-                        originHead,
-                        status,
-                    ] = await Promise.all([
-                        readGit([
-                            'rev-parse',
-                            '--path-format=absolute',
-                            '--git-dir',
-                            '--git-common-dir',
-                        ]),
-                        readGit([
-                            'branch',
-                            '--show-current',
-                        ]),
-                        readGit([
-                            'symbolic-ref',
-                            '--short',
-                            'refs/remotes/origin/HEAD',
-                        ]).catch(() => ''),
-                        readGit([
-                            'status',
-                            '--porcelain',
-                        ]),
-                    ]);
-                    const [
-                        gitDir,
-                        commonDir,
-                    ] = gitDirs.split('\n');
-                    /**
-                     * A repo without a remote, or a bare clone that never fetched one, has no
-                     * `origin/HEAD`.
-                     */
-                    const defaultBranch =
-                        originHead ||
-                        (await readGit([
-                            `--git-dir=${commonDir}`,
-                            'symbolic-ref',
-                            '--short',
-                            'HEAD',
-                        ]).catch(() => ''));
-                    const commitCount = defaultBranch
-                        ? await readGit([
-                              'rev-list',
-                              '--count',
-                              `${defaultBranch}..HEAD`,
-                              '--',
-                          ]).then(Number, () => undefined)
-                        : undefined;
-                    return {
-                        isLinkedWorktree: gitDir !== commonDir,
-                        branch,
-                        isOnDefaultBranch:
-                            !!branch &&
-                            [
-                                `origin/${branch}`,
-                                branch,
-                            ].includes(defaultBranch),
-                        hasUncommittedChanges: !!status,
-                        commitsPastDefaultBranch: commitCount,
-                    };
-                },
+                readCheckoutState,
                 async isBranchNameTaken({folder, name}) {
                     const [
                         hasBranch,

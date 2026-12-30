@@ -1215,11 +1215,23 @@ export const buildApi = definePluginApi({
             responseShape: threadResponseShape,
         },
         /**
+         * Moves a thread outside any worktree, with its AI Chat tabs, into a worktree that already
+         * exists directly inside its repo folder, such as one made outside Agent Storm. A thread
+         * mid-turn finishes that turn in its old folder.
+         */
+        moveToExistingWorktree: {
+            requestShape: defineShape({
+                threadId: '',
+                folder: '',
+            }),
+            responseShape: threadResponseShape,
+        },
+        /**
          * Uses `provider`, `customProviderId`, `model`, `effort`, `speedTier`, and
          * `isUltracodeEnabled` from the thread's next message on. A missing `effort` is the model's
          * default, a missing `speedTier` is standard speed, and a missing `isUltracodeEnabled` is
-         * off. A new provider gets the thread's earlier messages with that next message. Fails
-         * while the thread runs.
+         * off. A new provider gets the thread's earlier messages with that next message. While the
+         * thread runs, a new provider instead stops the current one and continues its turn.
          */
         setThreadModel: {
             requestShape: defineShape({

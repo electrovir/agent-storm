@@ -162,6 +162,18 @@ function createTestContext(
                 },
             };
         },
+        moveToExistingWorktree(request) {
+            requests.push({
+                call: 'moveToExistingWorktree',
+                request,
+            });
+            return {
+                thread: {
+                    ...baseThread,
+                    cwd: request.folder,
+                },
+            };
+        },
         sendMessage(request) {
             requests.push({
                 call: 'sendMessage',
@@ -769,6 +781,32 @@ describe('create_thread', () => {
 });
 
 describe('configure_thread', () => {
+    it("moves an AI Chat tab's thread into the folder", async () => {
+        const {context, requests} = createTestContext([
+            {
+                ...baseThread,
+                parentThreadId: otherThread.id,
+            },
+            otherThread,
+        ]);
+        await runTool({
+            name: 'configure_thread',
+            input: {
+                folder: '/repos/example/feature',
+            },
+            context,
+        });
+        assert.deepEquals(requests, [
+            {
+                call: 'moveToExistingWorktree',
+                request: {
+                    threadId: otherThread.id,
+                    folder: '/repos/example/feature',
+                },
+            },
+        ]);
+    });
+
     it('keeps ultracode while the model stays the same', async () => {
         const {context, requests} = createTestContext([
             baseThread,

@@ -859,6 +859,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
             `${MoveToWorktreeOutcome.StaysInWorktree}: a fresh thread already in a worktree stays there, keeping every change and commit in it, so keep working right here in this same turn. A worktree on the default branch first switches to a new branch that keeps its uncommitted changes. With baseFolder, this thread's branch first moves to baseFolder's commit.`,
             `${MoveToWorktreeOutcome.StartedNewThread}: for a thread that isn't fresh, from any folder, a new thread starts in a new worktree with continuationPrompt as its first message, which this case requires, and this thread stays where it is. Returns its threadId and folder. End your turn.`,
             `${MoveToWorktreeOutcome.StaysInCheckout}: a thread in a plain checkout, while Agent Storm's settings don't allow worktrees of plain checkouts, gets no worktree and does the work right there in this same turn.`,
+            "From an AI Chat tab, the move takes the thread whose tabs it's in, along with all its tabs. A tab or thread mid-turn finishes that turn in its old folder.",
             'Asks the user to approve making a worktree, unless they already asked for one, and fails if they decline.',
         ].join(' '),
         isReadOnly: false,
@@ -895,7 +896,11 @@ export const agentTools: ReadonlyArray<AgentTool> = [
             },
         },
         async run({callerId, input, context, signal}) {
-            const thread = await context.findThread(callerId);
+            const caller = await context.findThread(callerId);
+            /** An AI Chat tab works in its thread's folder, so the tab's thread moves with it. */
+            const thread = caller.parentThreadId
+                ? await context.findThread(caller.parentThreadId)
+                : caller;
             const folders = await context.listFolders();
             if (
                 input.baseFolder &&
@@ -952,7 +957,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 }
                 const isBranchRenamed = input.branchName
                     ? await context.renamePlaceholderBranch({
-                          threadId: callerId,
+                          threadId: thread.id,
                           branch: input.branchName,
                       })
                     : false;
@@ -963,7 +968,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                     });
                 }
                 const branch =
-                    (await context.findThread(callerId)).worktreeBranch ||
+                    (await context.findThread(thread.id)).worktreeBranch ||
                     checkout?.branch ||
                     undefined;
                 const baseCommitNote = input.baseFolder
@@ -1034,8 +1039,8 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                     throw new Error('The user declined making a new worktree.');
                 } else if (keepThread) {
                     context.runAfterTurn(callerId, async () => {
-                        const {thread} = await context.calls.moveToWorktree({
-                            threadId: callerId,
+                        const {thread: movedThread} = await context.calls.moveToWorktree({
+                            threadId: thread.id,
                             folder: input.baseFolder,
                             branchName: input.branchName,
                         });
@@ -1043,7 +1048,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                             await context.calls.sendMessage({
                                 threadId: callerId,
                                 text: [
-                                    `This thread moved to a new worktree at ${thread.cwd}. Work there, using paths under that folder.`,
+                                    `This thread moved to a new worktree at ${movedThread.cwd}. Work there, using paths under that folder.`,
                                     input.continuationPrompt,
                                 ].join('\n\n'),
                             });
@@ -1057,14 +1062,14 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 } else {
                     const {thread: newThread} = await context.calls.createThread({
                         folder: input.baseFolder || thread.repoPath,
-                        provider: thread.provider,
-                        customProviderId: thread.customProviderId,
-                        model: thread.model,
-                        effort: thread.effort,
+                        provider: caller.provider,
+                        customProviderId: caller.customProviderId,
+                        model: caller.model,
+                        effort: caller.effort,
                         /** Fast mode costs more, so it stays with the thread it was turned on in. */
                         speedTier: null,
                         isUltracodeEnabled: false,
-                        runtimeMode: thread.runtimeMode,
+                        runtimeMode: caller.runtimeMode,
                         text: input.continuationPrompt || '',
                         isInWorktree: true,
                         branchName: input.branchName,
@@ -1413,8 +1418,8 @@ export const agentTools: ReadonlyArray<AgentTool> = [
     defineAgentTool({
         name: 'configure_thread',
         description: [
-            "Changes a thread's provider, model, effort, speed tier, ultracode, or runtime mode. Unset settings stay as they are.",
-            "A new model applies from the thread's next message. For this thread it applies when your turn ends. A running thread can't switch provider.",
+            "Changes a thread's provider, model, effort, speed tier, ultracode, runtime mode, or folder. Unset settings stay as they are.",
+            "A new model applies from the thread's next message. For this thread it applies when your turn ends. Switching another thread's provider while it runs stops its agent, and the new provider continues the turn from the chat's messages.",
             'A new runtime mode applies right away.',
         ].join(' '),
         isReadOnly: false,
@@ -1429,11 +1434,23 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 speedTier: speedTierSchema,
                 isUltracodeEnabled: ultracodeSchema,
                 runtimeMode: runtimeModeSchema,
+                folder: {
+                    type: 'string',
+                    description:
+                        "A git worktree that already exists directly inside the thread's repo folder, such as one made outside Agent Storm, to move the thread into, along with its AI Chat tabs and their conversations. Only a thread outside any worktree moves, such as one left behind in a checkout converted into a worktree root. A thread mid-turn, this one included, finishes that turn in its old folder, so after moving this thread end your turn.",
+                },
             },
         },
         async run({callerId, input, context}) {
             const threadId = input.threadId || callerId;
             const target = await context.findThread(threadId);
+            if (input.folder) {
+                await context.calls.moveToExistingWorktree({
+                    /** An AI Chat tab works in its thread's folder, so the tab's thread moves. */
+                    threadId: target.parentThreadId || threadId,
+                    folder: input.folder,
+                });
+            }
             if (input.runtimeMode) {
                 assertWithinCallerMode({
                     caller: await context.findThread(callerId),
