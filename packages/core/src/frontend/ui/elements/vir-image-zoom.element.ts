@@ -84,8 +84,9 @@ function findMidpoint([
 export const VirImageZoom = defineAppElement<
     PartialWithUndefined<{
         /**
-         * For an image inside a scrolling page: a plain scroll, or a one-finger swipe over an image
-         * that isn't zoomed in, scrolls the page. Pinching and ctrl/cmd+scroll still zoom.
+         * For an image inside a scrolling page: a plain scroll or a one-finger swipe scrolls the page,
+         * or pans the image once it's zoomed in. A plain scroll that reaches the zoomed image's edge
+         * goes back to scrolling the page. Pinching and ctrl/cmd+scroll still zoom.
          */
         isInScrollingPage: boolean;
     }>
@@ -147,6 +148,12 @@ export const VirImageZoom = defineAppElement<
                 overflow: hidden;
                 touch-action: none;
                 user-select: none;
+                /*
+                 * WebKit gives a scaled image that overlaps a composited element its own layer,
+                 * painted at the unscaled size and then stretched, so it blurs. With a layer here,
+                 * the image is painted into it at screen resolution instead.
+                 */
+                will-change: transform;
 
                 &.page-scrolls {
                     touch-action: pan-x pan-y;
@@ -360,21 +367,44 @@ export const VirImageZoom = defineAppElement<
                 ${listen('pointerup', endPress)}
                 ${listen('pointercancel', endPress)}
                 ${listen('wheel', (event) => {
-                    if (inputs.isInScrollingPage && !event.ctrlKey && !event.metaKey) {
+                    const previousView = host.instanceState.view;
+                    const isPlainScroll =
+                        inputs.isInScrollingPage && !event.ctrlKey && !event.metaKey;
+                    if (isPlainScroll && previousView.zoom === fittedImageView.zoom) {
+                        return;
+                    }
+                    const {center, bounds} = readViewport(event);
+                    if (isPlainScroll) {
+                        const view = panImageView({
+                            ...bounds,
+                            view: previousView,
+                            delta: {
+                                x: -event.deltaX,
+                                y: -event.deltaY,
+                            },
+                        });
+                        /**
+                         * Laptop pad scrolls are rarely perfectly straight, so sideways drift alone must
+                         * not keep a vertical scroll from reaching the page.
+                         */
+                        const mainAxis =
+                            Math.abs(event.deltaX) > Math.abs(event.deltaY) ? 'x' : 'y';
+                        if (view[mainAxis] !== previousView[mainAxis]) {
+                            event.preventDefault();
+                            updateState({
+                                view,
+                            });
+                        }
                         return;
                     }
                     event.preventDefault();
-                    const {center, bounds} = readViewport(event);
                     updateState({
                         view: zoomImageView({
                             ...bounds,
-                            view: host.instanceState.view,
-                            /**
-                             * Pinches on a laptop pad arrive as ctrl+wheel with much smaller
-                             * deltas.
-                             */
+                            view: previousView,
+                            /** Pinches on a laptop pad arrive as ctrl+wheel with much smaller deltas. */
                             zoom:
-                                host.instanceState.view.zoom *
+                                previousView.zoom *
                                 Math.exp(-event.deltaY * (event.ctrlKey ? 0.01 : 0.002)),
                             anchor: subtractPoints({
                                 point: {
