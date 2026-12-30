@@ -120,7 +120,16 @@ function readQuoteSelection({
     const composedRange = selection?.rangeCount
         ? readComposedRanges(selection, host.shadowRoot)[0]
         : undefined;
-    if (!selection || !composedRange || composedRange.collapsed) {
+    if (
+        !selection ||
+        !composedRange ||
+        composedRange.collapsed ||
+        !isInQuotable({
+            node: composedRange.startContainer,
+            shadowRoot: host.shadowRoot,
+            quotableSelector,
+        })
+    ) {
         return undefined;
     }
     const end = readSelectionEnd({
@@ -128,18 +137,17 @@ function readQuoteSelection({
         shadowRoot: host.shadowRoot,
         quotableSelector,
     });
-    const areEndsQuotable = [
-        composedRange.startContainer,
-        end.node,
-    ].every((node) => {
-        return isInQuotable({
-            node,
+    if (
+        !isInQuotable({
+            node: end.node,
             shadowRoot: host.shadowRoot,
             quotableSelector,
-        });
-    });
+        })
+    ) {
+        return undefined;
+    }
     const text = selection.toString().trim();
-    if (!areEndsQuotable || !text) {
+    if (!text) {
         return undefined;
     }
     const range = document.createRange();
@@ -257,8 +265,8 @@ export function renderQuotePopover({
             })}
                 ${listen('pointerdown', (event) => {
                     /**
-                     * Acts on press: a tap on iOS clears the selection before `click`, which
-                     * removes this button first.
+                     * Acts on press: a tap on iOS clears the selection before `click`, which removes this
+                     * button first.
                      */
                     event.preventDefault();
                     getSelection()?.removeAllRanges();

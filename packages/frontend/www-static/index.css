@@ -10,6 +10,10 @@ body {
         sans-serif
     );
     font-size: var(--as-font-interface-size, 100%);
+    /* iOS Safari enlarges text when the phone turns landscape and keeps it enlarged after turning
+       back, which also left the chat composer's scrolling out of step with its text. */
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
     /* `--app-viewport-height` is set in pixels from `window.visualViewport.height` by vir-app's
        `init` hook. iOS Safari does not consistently shrink `100dvh` when the on-screen keyboard
        opens — relying on `dvh` alone meant the textarea xterm focuses ended up under the keyboard

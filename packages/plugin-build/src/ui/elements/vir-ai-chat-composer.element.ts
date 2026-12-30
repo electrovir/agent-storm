@@ -75,6 +75,7 @@ import {type composerShortcutActions} from '../../util/composer-shortcuts.js';
 import {collectDroppedFiles} from '../../util/file-drop.js';
 import {toMessageAttachment, type AttachmentGallery} from '../../util/message-attachments.js';
 import {attachmentCardStyles, renderAttachmentCardContent} from './attachment-card.js';
+import {probeComposerScroll} from './composer-scroll-probe.js';
 import {VirAiChatAuthPicker} from './vir-ai-chat-auth-picker.element.js';
 import {
     findCommandMentionColor,
@@ -1463,6 +1464,10 @@ export const VirAiChatComposer = defineAppElement<{
                             );
                         })}
                         ${listen('scroll', (event) => {
+                            probeComposerScroll(
+                                extractEventTarget(event, HTMLTextAreaElement),
+                                'scroll',
+                            );
                             const highlightsElement = host.shadowRoot.querySelector('.highlights');
                             if (highlightsElement) {
                                 highlightsElement.scrollTop = extractEventTarget(
@@ -1478,6 +1483,10 @@ export const VirAiChatComposer = defineAppElement<{
                             trackCaret(extractEventTarget(event, HTMLTextAreaElement), true);
                         })}
                         ${listen('focus', (event) => {
+                            probeComposerScroll(
+                                extractEventTarget(event, HTMLTextAreaElement),
+                                'focus',
+                            );
                             trackCaret(extractEventTarget(event, HTMLTextAreaElement), true);
                         })}
                         ${listen('blur', (event) => {
