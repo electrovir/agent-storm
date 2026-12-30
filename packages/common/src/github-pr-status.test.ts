@@ -2,9 +2,10 @@ import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {PrStatus} from './enums.js';
 import {
+    addAwaitedReviewRequests,
     addLatestCheckContexts,
-    countAwaitedReviewers,
     parseInsertedCodeOwners,
+    summarizeAwaitedReviewers,
     toOpenPrStatus,
 } from './github-pr-status.js';
 import {
@@ -366,7 +367,7 @@ describe(addLatestCheckContexts.name, () => {
     });
 });
 
-describe(countAwaitedReviewers.name, () => {
+describe(summarizeAwaitedReviewers.name, () => {
     it('skips the author and approved owners, and never drops below the request count', () => {
         const body = toCodeOwnerBody(['@pr-author @approved-owner @waiting-owner']);
         const latestOpinionatedReviews = {
@@ -385,18 +386,155 @@ describe(countAwaitedReviewers.name, () => {
                 1,
                 3,
             ].map((totalCount) => {
-                return countAwaitedReviewers({
+                return summarizeAwaitedReviewers({
                     body,
                     author: basePr.author,
                     latestOpinionatedReviews,
                     reviewRequests: {
                         totalCount,
                     },
-                });
+                }).count;
             }),
             [
                 1,
                 3,
+            ],
+        );
+    });
+
+    it('combines requested reviewers and unapproved code owners without duplicates', () => {
+        const body = toCodeOwnerBody(['@pr-author @approved-owner @Alice @code-owner']);
+        const latestOpinionatedReviews = {
+            nodes: [
+                {
+                    state: RawReviewState.Approved,
+                    viewerDidAuthor: false,
+                    author: {
+                        login: 'Approved-Owner',
+                    },
+                },
+            ],
+        };
+        assert.deepEquals(
+            summarizeAwaitedReviewers({
+                body,
+                author: basePr.author,
+                latestOpinionatedReviews,
+                reviewRequests: {
+                    totalCount: 3,
+                    nodes: [
+                        {
+                            requestedReviewer: {
+                                login: 'alice',
+                            },
+                        },
+                        {
+                            requestedReviewer: {
+                                name: 'Core Team',
+                            },
+                        },
+                        {
+                            requestedReviewer: null,
+                        },
+                    ],
+                },
+            }),
+            {
+                count: 3,
+                names: [
+                    'alice',
+                    'Core Team',
+                    'code-owner',
+                ],
+            },
+        );
+    });
+});
+
+describe(addAwaitedReviewRequests.name, () => {
+    it('looks up only PRs waiting on other reviews with unlisted review requests', async () => {
+        const awaitingPr = {
+            ...basePr,
+            url: 'https://github.com/owner/repo/pull/1',
+            latestOpinionatedReviews: {
+                nodes: [
+                    viewerApproval,
+                ],
+            },
+            reviewRequests: {
+                totalCount: 2,
+            },
+        };
+        const alreadyListedPr = {
+            ...awaitingPr,
+            url: 'https://github.com/owner/repo/pull/2',
+            reviewRequests: {
+                totalCount: 1,
+                nodes: [
+                    {
+                        requestedReviewer: {
+                            login: 'existing',
+                        },
+                    },
+                ],
+            },
+        };
+        const viewerRequestedPr = {
+            ...basePr,
+            url: 'https://github.com/owner/repo/pull/3',
+            viewerLatestReviewRequest: {
+                id: 'RR_1',
+            },
+            reviewRequests: {
+                totalCount: 1,
+            },
+        };
+        const queriedVariables: Readonly<Record<string, string>>[] = [];
+        const prs = await addAwaitedReviewRequests({
+            prs: [
+                awaitingPr,
+                alreadyListedPr,
+                viewerRequestedPr,
+            ],
+            runQuery(_query, variables) {
+                queriedVariables.push(variables);
+                return Promise.resolve({
+                    pr0: {
+                        reviewRequests: {
+                            totalCount: 2,
+                            nodes: [
+                                {
+                                    requestedReviewer: {
+                                        login: 'alice',
+                                    },
+                                },
+                                {
+                                    requestedReviewer: {
+                                        name: 'Design',
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                });
+            },
+        });
+        assert.deepEquals(queriedVariables, [
+            {
+                url0: awaitingPr.url,
+            },
+        ]);
+        assert.deepEquals(
+            prs.map((pr) => summarizeAwaitedReviewers(pr).names),
+            [
+                [
+                    'alice',
+                    'Design',
+                ],
+                [
+                    'existing',
+                ],
+                [],
             ],
         );
     });

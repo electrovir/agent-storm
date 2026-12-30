@@ -3,9 +3,9 @@
 import {
     checkContextFields,
     checkResultStates,
-    countAwaitedReviewers,
     GitHubCheckState,
     GitHubCommentTarget,
+    gitHubPrShape,
     GitHubPrState,
     GitHubReaction,
     GitHubReviewState,
@@ -17,7 +17,9 @@ import {
     RawCheckStatus,
     RawPrState,
     RawReviewState,
+    summarizeAwaitedReviewers,
     toOpenPrStatus,
+    type GitHubPr,
     type OpenPrNode,
 } from '@agent-storm/common';
 import {type PluginServerHost, type RepoSlug} from '@agent-storm/core/server';
@@ -52,6 +54,7 @@ import {
     unionShape,
     unknownShape,
 } from 'object-shape-tester';
+import {createPrCacheFile} from './pr-cache-file.js';
 import {readReviewHost} from './review-host.js';
 
 /**
@@ -221,7 +224,7 @@ const threadPrStatusFields = [
     '  baseRepository { name owner { login } }',
     `  commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { ${checkContextFields} } } } } }`,
     `  reviewThreads(first: ${maxThreads}) { nodes { isResolved } }`,
-    '  reviewRequests { totalCount }',
+    `  reviewRequests(first: ${maxReviews}) { totalCount nodes { ${reviewRequestFields} } }`,
     '} }',
 ].join('\n');
 
@@ -236,6 +239,15 @@ const unresolveThreadMutation = [
     `  result: unresolveReviewThread(input: {threadId: $threadId}) { ${threadPrStatusFields} }`,
     '}',
 ].join('\n');
+
+/** Null for a deleted account. Users, bots, and mannequins have a `login`; teams have a `name`. */
+export const rawReviewRequestShape = defineShape({
+    requestedReviewer: nullableShape({
+        login: optionalShape(''),
+        name: optionalShape(''),
+        avatarUrl: nullableShape(''),
+    }),
+});
 
 const threadMutationResponseShape = defineShape({
     result: {
@@ -279,6 +291,9 @@ const threadMutationResponseShape = defineShape({
                 },
                 reviewRequests: {
                     totalCount: 0,
+                    nodes: [
+                        rawReviewRequestShape,
+                    ],
                 },
             },
         },
@@ -590,15 +605,6 @@ export const rawReviewShape = defineShape({
     author: rawAuthorShape,
 });
 
-/** Null for a deleted account. Users, bots, and mannequins have a `login`; teams have a `name`. */
-export const rawReviewRequestShape = defineShape({
-    requestedReviewer: nullableShape({
-        login: optionalShape(''),
-        name: optionalShape(''),
-        avatarUrl: nullableShape(''),
-    }),
-});
-
 const rawCheckRunShape = defineShape({
     __typename: exactShape(RawCheckContextType.CheckRun),
     name: '',
@@ -906,7 +912,7 @@ const prCacheTtl: AnyDuration = {
     minutes: 5,
 };
 
-type FolderPrResult = Awaited<ReturnType<typeof queryFolderPr>>;
+type FolderPrResult = GitHubPr | null;
 
 export function createPrFetchFailureHandler<Entry extends object>(cache: Map<string, Entry>) {
     const failedFallbacks = new WeakMap<Entry, Entry | undefined>();
@@ -948,6 +954,53 @@ const prCacheByFolder = new Map<
     }
 >();
 const handleFolderPrFetchFailure = createPrFetchFailureHandler(prCacheByFolder);
+const folderPrCacheFile = createPrCacheFile({
+    fileName: 'folder-prs.json',
+    savedShape: defineShape({
+        startedAt: 0,
+        pr: nullableShape(gitHubPrShape),
+    }),
+    cache: prCacheByFolder,
+    toSaved(entry, pr) {
+        return {
+            startedAt: entry.startedAt,
+            pr,
+        };
+    },
+});
+
+/**
+ * Puts back the folder PRs saved before the server last stopped, for folders still on the PR's
+ * branch. Folders read before this finishes keep what they fetched.
+ */
+export async function restoreFolderPrCache(dataDir: string) {
+    await Promise.all(
+        (await folderPrCacheFile.load(dataDir)).map(
+            async ([
+                folder,
+                {startedAt, pr},
+            ]) => {
+                const branch = await readReviewHost()
+                    .getCurrentBranch(folder)
+                    .catch(() => null);
+                /**
+                 * A branch switched while the server was down would otherwise show, and post verdicts
+                 * to, the old branch's PR. The client already looks past a saved empty answer once the
+                 * folder list finds a PR.
+                 */
+                if (!branch || (pr && pr.headRefName !== branch) || prCacheByFolder.has(folder)) {
+                    return;
+                }
+                const fetching = new DeferredPromise<FolderPrResult>();
+                fetching.resolve(pr || null);
+                prCacheByFolder.set(folder, {
+                    fetching,
+                    startedAt,
+                });
+            },
+        ),
+    );
+}
 
 /**
  * How long a fetch also answers forced refreshes. Every open window polls the PR it shows on its
@@ -999,7 +1052,7 @@ export async function fetchFolderPr({
 }: Readonly<{
     folder: string;
     forceRefresh?: boolean | undefined;
-}>): ReturnType<typeof queryFolderPr> {
+}>): Promise<FolderPrResult> {
     const cacheKey = normalizePath(folder);
     const cached = prCacheByFolder.get(cacheKey);
     const isCacheFresh =
@@ -1067,14 +1120,20 @@ function startFolderPrFetch({
         startedAt: Date.now(),
     };
     prCacheByFolder.set(cacheKey, entry);
-    queryFolderPr(folder).then(entry.fetching.resolve, (error: unknown) => {
-        handleFolderPrFetchFailure({
-            cacheKey,
-            entry,
-            previous,
-        });
-        entry.fetching.reject(error);
-    });
+    queryFolderPr(folder).then(
+        (pr) => {
+            entry.fetching.resolve(pr);
+            void folderPrCacheFile.save();
+        },
+        (error: unknown) => {
+            handleFolderPrFetchFailure({
+                cacheKey,
+                entry,
+                previous,
+            });
+            entry.fetching.reject(error);
+        },
+    );
     return entry;
 }
 
@@ -1193,14 +1252,14 @@ export async function shareFolderPrStatus({
     folder: string;
     slug: Readonly<RepoSlug>;
     pr: StatusFieldsPr &
-        SelectFrom<Parameters<typeof countAwaitedReviewers>[0], {reviewRequests: true}>;
+        SelectFrom<Parameters<typeof summarizeAwaitedReviewers>[0], {reviewRequests: true}>;
 }>) {
     const status = toFetchedPrStatus(pr);
     const prFields = {
         url: pr.url,
         baseBranch: pr.baseRefName || undefined,
         ...(status === PrStatus.AwaitingOtherReviews && {
-            awaitedReviewerCount: countAwaitedReviewers(pr),
+            awaitedReviewers: summarizeAwaitedReviewers(pr),
         }),
     };
     if (
@@ -1285,14 +1344,18 @@ export async function setThreadResolved({
     gitHubWriteState.lastWriteAt = Date.now();
     const pr = response.result.thread.pullRequest;
     if (pr.baseRepository) {
+        const status = toFetchedPrStatus(pr);
         await readReviewHost().recordBranchPr({
             owner: pr.baseRepository.owner.login,
             name: pr.baseRepository.name,
             branchName: pr.headRefName,
             prInfo: {
                 url: pr.url,
-                status: toFetchedPrStatus(pr),
+                status,
                 baseBranch: pr.baseRefName,
+                ...(status === PrStatus.AwaitingOtherReviews && {
+                    awaitedReviewers: summarizeAwaitedReviewers(pr),
+                }),
             },
         });
     }

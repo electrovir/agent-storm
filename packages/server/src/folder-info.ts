@@ -603,7 +603,7 @@ function createFolderPrFields(pr: Readonly<PrInfo> | null) {
         prTitle: pr?.title || null,
         prBaseBranch: pr?.baseBranch || null,
         prStatus: pr?.status || PrStatus.None,
-        prAwaitedReviewerCount: pr?.awaitedReviewerCount,
+        prAwaitedReviewers: pr?.awaitedReviewers,
     };
 }
 
@@ -1422,7 +1422,8 @@ export async function recordFoldersBranchPr(
         branchPaths,
         (path) => {
             const info = cache.get(path);
-            return info && folderPrFieldKeys.some((field) => info[field] !== prFields[field])
+            return info &&
+                folderPrFieldKeys.some((field) => !check.deepEquals(info[field], prFields[field]))
                 ? info
                 : undefined;
         },

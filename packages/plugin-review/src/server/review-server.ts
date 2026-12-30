@@ -13,6 +13,7 @@ import {
     editThreadComment,
     fetchFolderPr,
     postComment,
+    restoreFolderPrCache,
     setReaction,
     setThreadResolved,
     startFolderPrCacheReset,
@@ -23,6 +24,7 @@ import {
     readPrQueuesIfChanged,
     readReviewPr,
     resolveReviewFolder,
+    restoreReviewPrCache,
     stopPrQueues,
 } from './github-review-queue.js';
 import {
@@ -62,11 +64,13 @@ assert.tsType<`${ReviewTrustKind}`>().equals<ReviewTrustKey>();
 
 export default definePluginServer({
     api: reviewApi,
-    async start({host, waitForPlugin}) {
+    async start({host, waitForPlugin, dataDir}) {
         setReviewHost(host);
         setReviewBuild(async () => await waitForPlugin(buildExportsKey));
 
         void sweepDeletingReviewFolders();
+        void restoreFolderPrCache(dataDir);
+        void restoreReviewPrCache(dataDir);
         const stops = [
             startFolderPrCacheReset(),
             startReviewNotifications(host),

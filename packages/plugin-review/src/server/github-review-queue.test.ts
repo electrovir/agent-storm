@@ -8,6 +8,7 @@ import {
     RawAuthorAssociation,
     RawMergeState,
     RawPrState,
+    reviewPrShape,
     reviewQueuePrShape,
     reviewQueueResponseShape,
 } from '@agent-storm/common';
@@ -37,6 +38,8 @@ const {
     organizeReviewQueue,
     readPrQueues,
     readPrQueuesIfChanged,
+    readReviewPr,
+    restoreReviewPrCache,
     stopPrQueues,
     toReviewers,
     toViewerReviewRequests,
@@ -923,5 +926,72 @@ describe(combineReviewerQueues.name, () => {
                 ],
             ],
         );
+    });
+});
+
+describe(restoreReviewPrCache.name, () => {
+    it('drops a saved PR no one has opened in a while', async () => {
+        const root = await mkdtemp(join(tmpdir(), 'agent-storm-review-prs-'));
+        const {PATH: previousPath} = process.env;
+        const owner = 'restore-owner';
+        const repoName = 'restore-repo';
+        const savedPr = {
+            ...reviewPrShape.default,
+            title: 'Saved',
+        };
+        try {
+            await writeFile(
+                join(root, 'review-prs.json'),
+                JSON.stringify({
+                    entries: Object.entries({
+                        recent: Date.now(),
+                        stale: 0,
+                    }).map(
+                        ([
+                            branchName,
+                            startedAt,
+                        ]) => {
+                            return [
+                                `${owner}/${repoName}>${branchName}`,
+                                {
+                                    number: 1,
+                                    startedAt,
+                                    fetched: {
+                                        reviewPr: savedPr,
+                                        updatedAt: '',
+                                        startedAt,
+                                    },
+                                },
+                            ];
+                        },
+                    ),
+                }),
+            );
+            /** A `gh` that fails, so a PR that wasn't restored can't be read at all. */
+            await writeFile(join(root, 'gh'), '#!/bin/sh\nexit 1\n', {
+                mode: 0o700,
+            });
+            process.env.PATH = root;
+
+            await restoreReviewPrCache(root);
+            async function read(branchName: string) {
+                return await readReviewPr({
+                    owner,
+                    repoName,
+                    number: 1,
+                    branchName,
+                    forceRefresh: false,
+                });
+            }
+
+            assert.deepEquals(await read('recent'), savedPr);
+            await assert.throws(() => read('stale'));
+        } finally {
+            process.env.PATH = previousPath;
+            await rm(root, {
+                recursive: true,
+                force: true,
+            });
+        }
     });
 });

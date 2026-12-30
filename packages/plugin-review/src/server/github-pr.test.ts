@@ -1,6 +1,7 @@
 // cspell:word unresolve
 import {
     GitHubCheckState,
+    gitHubPrShape,
     GitHubPrState,
     GitHubReaction,
     GitHubReviewState,
@@ -9,14 +10,25 @@ import {
     RawCheckStatus,
     RawPrState,
 } from '@agent-storm/common';
-import {assert} from '@augment-vir/assert';
-import {selectFrom} from '@augment-vir/common';
+import {assert, waitUntil} from '@augment-vir/assert';
+import {awaitedForEach, selectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
-import {mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {tryGit} from 'agent-storm-util';
+import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {checkValidShape} from 'object-shape-tester';
-import {createPrFetchFailureHandler, findOwnPr, rawPrShape, runGraphql, toPr} from './github-pr.js';
+import {
+    createPrFetchFailureHandler,
+    fetchFolderPr,
+    findOwnPr,
+    rawPrShape,
+    restoreFolderPrCache,
+    runGraphql,
+    toPr,
+} from './github-pr.js';
+import {setReviewHost} from './review-host.js';
+import {testReviewHost} from './review-host.mock.js';
 
 /** Minimal PR node; each test overrides only the fields it exercises. */
 const baseRawPr: typeof rawPrShape.runtimeType = {
@@ -573,5 +585,91 @@ describe(findOwnPr.name, () => {
                 'owner/name',
             ),
         );
+    });
+});
+
+describe(restoreFolderPrCache.name, () => {
+    it('restores only the folders still on the saved PR branch', async () => {
+        const root = await mkdtemp(join(tmpdir(), 'agent-storm-folder-prs-'));
+        const sameBranch = join(root, 'same');
+        const switchedBranch = join(root, 'switched');
+        const pr = {
+            ...gitHubPrShape.default,
+            headRefName: 'feature',
+        };
+        try {
+            await awaitedForEach(
+                [
+                    [
+                        sameBranch,
+                        'feature',
+                    ],
+                    [
+                        switchedBranch,
+                        'other',
+                    ],
+                ] as const,
+                async ([
+                    folder,
+                    branch,
+                ]) => {
+                    await tryGit(root, [
+                        'init',
+                        '--initial-branch',
+                        branch,
+                        folder,
+                    ]);
+                },
+            );
+            await writeFile(
+                join(root, 'folder-prs.json'),
+                JSON.stringify({
+                    entries: [
+                        sameBranch,
+                        switchedBranch,
+                    ].map((folder) => {
+                        return [
+                            folder,
+                            {
+                                startedAt: Date.now(),
+                                pr,
+                            },
+                        ];
+                    }),
+                }),
+            );
+            setReviewHost(testReviewHost);
+
+            await restoreFolderPrCache(root);
+
+            assert.deepEquals(
+                await Promise.all(
+                    [
+                        sameBranch,
+                        switchedBranch,
+                    ].map(async (folder) => {
+                        return await fetchFolderPr({
+                            folder,
+                        });
+                    }),
+                ),
+                [
+                    pr,
+                    null,
+                ],
+            );
+            /** The fetch for the dropped folder saves behind the read, into the dir removed below. */
+            await waitUntil.isTrue(async () => {
+                return (await readFile(join(root, 'folder-prs.json'), 'utf8')).includes(
+                    '"pr":null',
+                );
+            });
+        } finally {
+            setReviewHost(undefined);
+            await rm(root, {
+                recursive: true,
+                force: true,
+            });
+        }
     });
 });

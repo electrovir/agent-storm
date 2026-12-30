@@ -1,4 +1,4 @@
-import {createCuid2} from '@augment-vir/common';
+import {createCuid2, PromiseQueue, type MaybePromise} from '@augment-vir/common';
 import {mkdir, rename, rm, writeFile} from 'node:fs/promises';
 import {dirname} from 'node:path';
 
@@ -34,4 +34,46 @@ export async function writeFileAtomically({
         });
         throw error;
     }
+}
+
+/**
+ * Creates a function that writes the latest `readContents` result to `path` with
+ * {@link writeFileAtomically}, one write at a time so an older one can't land after a newer one.
+ * Calls made while a write is waiting share it, and unchanged contents aren't written again.
+ *
+ * @category Util
+ */
+export function createCoalescedFileWriter({
+    path,
+    readContents,
+    savedContents = '',
+}: Readonly<{
+    path: string;
+    readContents: () => MaybePromise<string>;
+    /** What `path` already holds. */
+    savedContents?: string | undefined;
+}>) {
+    const state = {
+        isQueued: false,
+        savedContents,
+    };
+    const queue = new PromiseQueue();
+
+    return async function write() {
+        if (state.isQueued) {
+            return;
+        }
+        state.isQueued = true;
+        await queue.add(async () => {
+            state.isQueued = false;
+            const contents = await readContents();
+            if (contents !== state.savedContents) {
+                await writeFileAtomically({
+                    path,
+                    contents,
+                });
+                state.savedContents = contents;
+            }
+        });
+    };
 }

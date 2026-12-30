@@ -1,4 +1,11 @@
-import {finishedPrStatuses, type FolderInfo, PrStatus, SidebarSorting} from '@agent-storm/common';
+import {
+    type AwaitedReviewers,
+    finishedPrStatuses,
+    type FolderInfo,
+    PrStatus,
+    SidebarSorting,
+} from '@agent-storm/common';
+import {joinWithFinalConjunction} from '@augment-vir/common';
 import {
     createColoredIcon,
     createSizedIcon,
@@ -78,14 +85,42 @@ function hasLocalPrChanges({prUrl, prStatus, git}: Readonly<FolderInfo>) {
 }
 
 /**
+ * Names the awaited reviewers in the `AwaitingOtherReviews` tooltip, counting any whose names are
+ * unknown as other reviewers. Returns `fallback` when there are no names and no count.
+ */
+export function formatAwaitedReviewersTooltip({
+    prefix,
+    fallback,
+    awaitedReviewers,
+}: Readonly<{
+    prefix: string;
+    fallback: string;
+    awaitedReviewers: Readonly<AwaitedReviewers> | undefined;
+}>) {
+    const names = awaitedReviewers?.names || [];
+    const hiddenCount = (awaitedReviewers?.count || 0) - names.length;
+    const parts = hiddenCount
+        ? [
+              ...names,
+              `${hiddenCount} other ${hiddenCount === 1 ? 'reviewer' : 'reviewers'}`,
+          ]
+        : names;
+    return parts.length ? `${prefix} ${joinWithFinalConjunction(parts)}.` : fallback;
+}
+
+/**
  * The PR status ring a folder's sidebar row shows. While an open PR's checkout has changes the PR
  * doesn't have yet, that's the local-changes ring instead, with both tooltips.
  */
 export function getPrRingDisplay(folder: Readonly<FolderInfo>) {
     const showsLocalChanges = hasLocalPrChanges(folder);
     const statusTooltip =
-        folder.prStatus === PrStatus.AwaitingOtherReviews && folder.prAwaitedReviewerCount
-            ? `PR is waiting on ${folder.prAwaitedReviewerCount} other ${folder.prAwaitedReviewerCount === 1 ? 'reviewer' : 'reviewers'}.`
+        folder.prStatus === PrStatus.AwaitingOtherReviews
+            ? formatAwaitedReviewersTooltip({
+                  prefix: 'PR is waiting on',
+                  fallback: prStatusTooltips[PrStatus.AwaitingOtherReviews],
+                  awaitedReviewers: folder.prAwaitedReviewers,
+              })
             : prStatusTooltips[folder.prStatus];
 
     return {

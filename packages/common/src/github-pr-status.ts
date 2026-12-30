@@ -36,6 +36,23 @@ import {
     RawReviewState,
 } from './github-raw-enums.js';
 
+/** One requested reviewer node from a PR's `reviewRequests` connection. */
+export const rawReviewRequestNodeShape = defineShape({
+    requestedReviewer: nullableShape({
+        login: nullableShape(''),
+        name: nullableShape(''),
+    }),
+});
+
+export const awaitedReviewersShape = defineShape({
+    /** Includes reviewers whose names weren't fetched, so it can exceed `names.length`. */
+    count: 0,
+    /** Logins or team names. */
+    names: [''],
+});
+
+export type AwaitedReviewers = typeof awaitedReviewersShape.runtimeType;
+
 /** One open PR as the server's repo PRs GraphQL query and the review queue's query fetch it. */
 export const openPrNodeShape = defineShape({
     url: '',
@@ -92,6 +109,18 @@ export const openPrNodeShape = defineShape({
     }),
     reviewRequests: {
         totalCount: 0,
+        /**
+         * The requested reviewers, which only {@link addAwaitedReviewRequests} or single-PR queries
+         * fill in.
+         */
+        nodes: optionalShape(
+            [
+                rawReviewRequestNodeShape,
+            ],
+            {
+                alsoUndefined: true,
+            },
+        ),
     },
     viewerDidAuthor: false,
     reviewThreads: {
@@ -165,47 +194,62 @@ type ReviewedPr = Readonly<
     >
 >;
 
+type ReviewRequestPr = Readonly<ReviewedPr & SelectFrom<OpenPrNode, {reviewRequests: true}>>;
+
 /** Pull-request-vir skips the author's own rules and counts only approvals. */
-function countUnapprovedCodeOwners({body, author, latestOpinionatedReviews}: ReviewedPr) {
+function listUnapprovedCodeOwners({body, author, latestOpinionatedReviews}: ReviewedPr) {
     const owners = parseInsertedCodeOwners(body);
     if (!owners?.length) {
-        return 0;
+        return [];
     }
     const authorLogin = author?.login.toLowerCase();
-    return owners.reduce((count, owner) => {
+    return owners.filter((owner) => {
         const login = owner.toLowerCase();
-        return login === authorLogin ||
-            latestOpinionatedReviews.nodes.some((review) => {
+        return (
+            login !== authorLogin &&
+            !latestOpinionatedReviews.nodes.some((review) => {
                 return (
                     review.state === RawReviewState.Approved &&
                     review.author?.login.toLowerCase() === login
                 );
             })
-            ? count
-            : count + 1;
-    }, 0);
+        );
+    });
 }
 
 /**
- * How many reviewers the PR still waits on: the larger of its open review requests, the viewer's
- * own included, and its code owners who haven't approved. Code owners usually have a review request
- * too, so the two mostly overlap, but only the request count is fetched, so code owners can't be
- * matched against the requests.
+ * The reviewers the PR still waits on. `names` is its open review requests plus any code owners who
+ * haven't approved yet, deduplicated case-insensitively. `count` is the larger of that list's
+ * length and the PR's open review requests, the viewer's own included, since not every requested
+ * reviewer's name gets fetched.
  */
-export function countAwaitedReviewers({
+export function summarizeAwaitedReviewers({
     body,
     author,
     latestOpinionatedReviews,
     reviewRequests,
-}: Readonly<ReviewedPr & SelectFrom<OpenPrNode, {reviewRequests: true}>>) {
-    return Math.max(
-        reviewRequests.totalCount,
-        countUnapprovedCodeOwners({
-            body,
-            author,
-            latestOpinionatedReviews,
-        }),
+}: ReviewRequestPr): AwaitedReviewers {
+    const names = removeDuplicates(
+        filterMap(
+            [
+                ...(reviewRequests.nodes || []).map(({requestedReviewer}) => {
+                    return requestedReviewer?.login || requestedReviewer?.name;
+                }),
+                ...listUnapprovedCodeOwners({
+                    body,
+                    author,
+                    latestOpinionatedReviews,
+                }),
+            ],
+            (name) => name?.trim(),
+            check.isTruthy,
+        ),
+        (name) => name.toLowerCase(),
     );
+    return {
+        count: Math.max(reviewRequests.totalCount, names.length),
+        names,
+    };
 }
 
 /**
@@ -298,11 +342,11 @@ export function toOpenPrStatus({
              * Pull-request-vir enforces code-owner review with a CI check rather than GitHub's own rule,
              * which leaves `reviewDecision` at `APPROVED` while a code owner still hasn't.
              */
-            countUnapprovedCodeOwners({
+            listUnapprovedCodeOwners({
                 body,
                 author,
                 latestOpinionatedReviews,
-            }) > 0)
+            }).length > 0)
     ) {
         return PrStatus.AwaitingOtherReviews;
     } else if (isViewerDone && hasFailingChecks(headRef?.target?.statusCheckRollup)) {
@@ -344,16 +388,58 @@ const latestChecksResponseShape = defineShape(
     }),
 );
 
-function buildLatestChecksQuery(count: number) {
-    const indexes = createArray(count, (index) => index);
-    const variables = indexes.map((index) => `$url${index}: URI!`).join(', ');
-    return [
-        `query(${variables}) {`,
-        ...indexes.map((index) => {
-            return `  pr${index}: resource(url: $url${index}) { ... on PullRequest { headRef { repository { name owner { login } } target { ... on Commit { oid statusCheckRollup { state contexts(first: 100) { ${checkContextFields} } } } } } } }`;
+/**
+ * Asks for `selection` on each PR in `urls`, a chunk of them per request. A PR's answer is
+ * undefined when GitHub has none for its URL.
+ */
+async function queryPrsByUrl<PrAnswer>({
+    urls,
+    chunkSize,
+    selection,
+    parseResponse,
+    runQuery,
+}: Readonly<{
+    urls: ReadonlyArray<string>;
+    chunkSize: number;
+    selection: string;
+    parseResponse: (response: unknown) => Readonly<Record<string, PrAnswer>>;
+    runQuery: GraphqlQueryRunner;
+}>) {
+    const answers = await awaitedBlockingMap(
+        chunkArray(urls, {
+            chunkSize,
         }),
-        '}',
-    ].join('\n');
+        async (chunk) => {
+            const indexes = createArray(chunk.length, (index) => index);
+            const variables = indexes.map((index) => `$url${index}: URI!`).join(', ');
+            const response = parseResponse(
+                await runQuery(
+                    [
+                        `query(${variables}) {`,
+                        ...indexes.map((index) => {
+                            return `  pr${index}: resource(url: $url${index}) { ... on PullRequest { ${selection} } }`;
+                        }),
+                        '}',
+                    ].join('\n'),
+                    typedObjectFromEntries(
+                        chunk.map((url, index) => {
+                            return [
+                                `url${index}`,
+                                url,
+                            ];
+                        }),
+                    ),
+                ),
+            );
+            return chunk.map((url, index) => {
+                return [
+                    url,
+                    response[`pr${index}`],
+                ] as const;
+            });
+        },
+    );
+    return answers.flat();
 }
 
 /**
@@ -384,53 +470,44 @@ export async function addLatestCheckContexts<
         return prs.slice();
     }
     const latestRollupByUrl = new Map(
-        (
-            await awaitedBlockingMap(
-                chunkArray(failedUrls, {
-                    chunkSize: latestChecksChunkSize,
-                }),
-                async (urls) => {
-                    const response = assertWrapValidShape(
-                        await runQuery(
-                            buildLatestChecksQuery(urls.length),
-                            typedObjectFromEntries(
-                                urls.map((url, index) => {
-                                    return [
-                                        `url${index}`,
-                                        url,
-                                    ];
-                                }),
-                            ),
-                        ),
-                        latestChecksResponseShape,
-                    );
-                    return await awaitedBlockingMap(urls, async (url, index) => {
-                        const headRef = response[`pr${index}`]?.headRef;
-                        const rollup = headRef?.target?.statusCheckRollup;
-                        return [
-                            url,
-                            headRef?.target && rollup?.contexts.pageInfo.hasNextPage
-                                ? {
-                                      ...rollup,
-                                      contexts: {
-                                          pageInfo: {
-                                              hasNextPage: false,
-                                          },
-                                          nodes: await fetchCheckContexts({
-                                              owner: headRef.repository.owner.login,
-                                              repoName: headRef.repository.name,
-                                              sha: headRef.target.oid,
-                                              page: rollup.contexts,
-                                              runQuery,
-                                          }),
-                                      },
-                                  }
-                                : rollup,
-                        ] as const;
-                    });
+        await awaitedBlockingMap(
+            await queryPrsByUrl({
+                urls: failedUrls,
+                chunkSize: latestChecksChunkSize,
+                selection: `headRef { repository { name owner { login } } target { ... on Commit { oid statusCheckRollup { state contexts(first: 100) { ${checkContextFields} } } } } }`,
+                parseResponse(response) {
+                    return assertWrapValidShape(response, latestChecksResponseShape);
                 },
-            )
-        ).flat(),
+                runQuery,
+            }),
+            async ([
+                url,
+                answer,
+            ]) => {
+                const headRef = answer?.headRef;
+                const rollup = headRef?.target?.statusCheckRollup;
+                return [
+                    url,
+                    headRef?.target && rollup?.contexts.pageInfo.hasNextPage
+                        ? {
+                              ...rollup,
+                              contexts: {
+                                  pageInfo: {
+                                      hasNextPage: false,
+                                  },
+                                  nodes: await fetchCheckContexts({
+                                      owner: headRef.repository.owner.login,
+                                      repoName: headRef.repository.name,
+                                      sha: headRef.target.oid,
+                                      page: rollup.contexts,
+                                      runQuery,
+                                  }),
+                              },
+                          }
+                        : rollup,
+                ] as const;
+            },
+        ),
     );
     return prs.map((pr) => {
         const rollup = latestRollupByUrl.get(pr.url);
@@ -446,5 +523,103 @@ export async function addLatestCheckContexts<
                   },
               }
             : pr;
+    });
+}
+
+const awaitedReviewRequestsChunkSize = 25;
+const maxAwaitedReviewRequests = 20;
+
+const awaitedReviewRequestsResponseShape = defineShape(
+    recordShape({
+        keys: '',
+        values: nullableShape({
+            reviewRequests: nullableShape({
+                totalCount: 0,
+                nodes: [
+                    rawReviewRequestNodeShape,
+                ],
+            }),
+        }),
+    }),
+);
+
+/**
+ * Adds the requested reviewer list to each PR that {@link toOpenPrStatus} reads as waiting on other
+ * reviews and has open review requests not yet listed. Only those PRs are looked up: listing
+ * requested reviewers in the main PR list query doubles its GraphQL cost.
+ */
+export async function addAwaitedReviewRequests<
+    const Pr extends Parameters<typeof toOpenPrStatus>[0] & SelectFrom<OpenPrNode, {url: true}>,
+>({
+    prs,
+    runQuery,
+}: Readonly<{
+    prs: ReadonlyArray<Pr>;
+    runQuery: GraphqlQueryRunner;
+}>) {
+    const awaitedUrls = filterMap(
+        prs,
+        (pr) => {
+            return pr.reviewRequests.totalCount > 0 &&
+                !pr.reviewRequests.nodes &&
+                toOpenPrStatus(pr) === PrStatus.AwaitingOtherReviews
+                ? pr.url
+                : undefined;
+        },
+        check.isDefined,
+    );
+    if (!awaitedUrls.length) {
+        return prs.slice();
+    }
+    const reviewRequestsByUrl = new Map(
+        await queryPrsByUrl({
+            urls: awaitedUrls,
+            chunkSize: awaitedReviewRequestsChunkSize,
+            selection: `reviewRequests(first: ${maxAwaitedReviewRequests}) { totalCount nodes { requestedReviewer { ... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Team { name } } } }`,
+            parseResponse(response) {
+                return assertWrapValidShape(response, awaitedReviewRequestsResponseShape);
+            },
+            runQuery,
+        }),
+    );
+    return prs.map((pr) => {
+        const reviewRequests = reviewRequestsByUrl.get(pr.url)?.reviewRequests;
+        return reviewRequests
+            ? {
+                  ...pr,
+                  reviewRequests,
+              }
+            : pr;
+    });
+}
+
+/**
+ * Runs {@link addLatestCheckContexts}, then {@link addAwaitedReviewRequests}. A lookup that fails
+ * leaves the PRs without its details, unless `onFailure` rethrows.
+ */
+export async function addOpenPrDetails<
+    const Pr extends Parameters<typeof toOpenPrStatus>[0] & SelectFrom<OpenPrNode, {url: true}>,
+>({
+    prs,
+    runQuery,
+    onFailure,
+}: Readonly<{
+    prs: ReadonlyArray<Pr>;
+    runQuery: GraphqlQueryRunner;
+    onFailure: (error: unknown, lookupName: string) => void;
+}>) {
+    const prsWithChecks = await addLatestCheckContexts({
+        prs,
+        runQuery,
+    }).catch((error: unknown) => {
+        onFailure(error, 'check lists');
+        return prs.slice();
+    });
+    return await addAwaitedReviewRequests({
+        prs: prsWithChecks,
+        runQuery,
+    }).catch((error: unknown) => {
+        onFailure(error, 'review requests');
+        return prsWithChecks;
     });
 }

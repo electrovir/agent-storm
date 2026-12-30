@@ -1,10 +1,11 @@
 import {
-    addLatestCheckContexts,
-    countAwaitedReviewers,
+    addOpenPrDetails,
+    awaitedReviewersShape,
     GitHubPollingDisableReason,
     openPrNodeShape,
     PrStatus,
     RawPrState,
+    summarizeAwaitedReviewers,
     toOpenPrStatus,
     type OpenPrNode,
 } from '@agent-storm/common';
@@ -19,7 +20,6 @@ import {
     log,
     mapObjectValuesSync,
     wait,
-    wrapInTry,
 } from '@augment-vir/common';
 import {
     deleteMovedFolder,
@@ -58,6 +58,7 @@ import {
     defineShape,
     enumShape,
     nullableShape,
+    optionalShape,
     parseJsonWithShape,
     recordShape,
     unknownShape,
@@ -679,7 +680,9 @@ export const prInfoShape = defineShape({
      */
     status: enumShape(PrStatus),
     /** Missing from PRs cached before it was fetched, until the next refresh. */
-    awaitedReviewerCount: nullableShape(0),
+    awaitedReviewers: optionalShape(awaitedReviewersShape, {
+        alsoUndefined: true,
+    }),
 });
 
 export type PrInfo = typeof prInfoShape.runtimeType;
@@ -1106,28 +1109,22 @@ export async function fetchRepoPrs(slugs: ReadonlyArray<Readonly<RepoSlug>>) {
             });
             if (openNodes) {
                 openPrCountByRepo.set(request.key, openNodes.length);
+                const openNodesWithDetails = await addOpenPrDetails({
+                    prs: openNodes,
+                    runQuery: runGraphqlQuery,
+                    onFailure(error, lookupName) {
+                        if (error instanceof GitHubPollingError) {
+                            throw error;
+                        }
+                        log.warning(
+                            `PR ${lookupName} for ${request.key} failed: ${extractErrorMessage(error)}`,
+                        );
+                    },
+                });
                 answers.set(
                     request.key,
                     buildPrsByBranch({
-                        openNodes: await wrapInTry(
-                            () => {
-                                return addLatestCheckContexts({
-                                    prs: openNodes,
-                                    runQuery: runGraphqlQuery,
-                                });
-                            },
-                            {
-                                handleError(error) {
-                                    if (error instanceof GitHubPollingError) {
-                                        throw error;
-                                    }
-                                    log.warning(
-                                        `PR check lists for ${request.key} failed: ${extractErrorMessage(error)}`,
-                                    );
-                                    return openNodes;
-                                },
-                            },
-                        ),
+                        openNodes: openNodesWithDetails,
                         terminalNodes: page.terminal.nodes,
                     }),
                 );
@@ -1332,7 +1329,7 @@ export function buildPrsByBranch({
             title: node.title,
             baseBranch: node.baseRefName,
             status: terminalPrStatuses[node.state] || toOpenPrStatus(node),
-            awaitedReviewerCount: countAwaitedReviewers(node),
+            awaitedReviewers: summarizeAwaitedReviewers(node),
         });
     });
     if (cutoff == undefined) {

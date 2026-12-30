@@ -99,7 +99,10 @@ describe(buildPrsByBranch.name, () => {
             title: '',
             status: PrStatus.AwaitingReview,
             baseBranch: '',
-            awaitedReviewerCount: 0,
+            awaitedReviewers: {
+                count: 0,
+                names: [],
+            },
         });
     });
 
@@ -471,12 +474,21 @@ describe(buildPrsByBranch.name, () => {
         });
         assert.deepEquals(
             [
-                prs.get('owners')?.awaitedReviewerCount,
-                prs.get('requests')?.awaitedReviewerCount,
+                prs.get('owners')?.awaitedReviewers,
+                prs.get('requests')?.awaitedReviewers,
             ],
             [
-                2,
-                3,
+                {
+                    count: 2,
+                    names: [
+                        'alice',
+                        'bob',
+                    ],
+                },
+                {
+                    count: 3,
+                    names: [],
+                },
             ],
         );
     });

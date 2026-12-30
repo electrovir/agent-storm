@@ -1,7 +1,7 @@
 // cspell:words unresolve
 
 import {
-    addLatestCheckContexts,
+    addOpenPrDetails,
     collaboratorAssociations,
     findNearestFolderSetting,
     finishedPrStatuses,
@@ -16,8 +16,11 @@ import {
     RawMergeState,
     RawPrState,
     RawReviewDecision,
+    rawReviewRequestNodeShape,
     RawReviewState,
     RawThreadSubjectType,
+    reviewPrShape,
+    summarizeAwaitedReviewers,
     toOpenPrStatus,
     type GitHubReview,
     type GitHubReviewRequest,
@@ -87,6 +90,7 @@ import {
     toReviewFolder,
     updateManualReviewEntry,
 } from './manual-review-state.js';
+import {createPrCacheFile} from './pr-cache-file.js';
 import {isWritingReviewExplanations} from './review-explanations.js';
 import {deleteReviewFolder} from './review-folders.js';
 import {readReviewHost} from './review-host.js';
@@ -151,6 +155,14 @@ const rawReviewPrShape = defineShape({
     }),
     reviewRequests: {
         totalCount: 0,
+        nodes: optionalShape(
+            [
+                rawReviewRequestNodeShape,
+            ],
+            {
+                alsoUndefined: true,
+            },
+        ),
     },
     /** Each reviewer's latest approval or change request. Comment-only reviews aren't listed. */
     latestOpinionatedReviews: {
@@ -557,23 +569,15 @@ function createPrQueue({
                 return total + page.rateLimit.cost;
             }, 0);
             const prs = [...prsByUrl.values()];
+            const prsWithDetails = await addOpenPrDetails({
+                prs,
+                runQuery: runReviewPollingQuery,
+                onFailure(error, lookupName) {
+                    log.warning(`Review queue ${lookupName} failed: ${extractErrorMessage(error)}`);
+                },
+            });
             const pullRequests = organize({
-                prs: await wrapInTry(
-                    () => {
-                        return addLatestCheckContexts({
-                            prs,
-                            runQuery: runReviewPollingQuery,
-                        });
-                    },
-                    {
-                        handleError(error) {
-                            log.warning(
-                                `Review queue check lists failed: ${extractErrorMessage(error)}`,
-                            );
-                            return prs;
-                        },
-                    },
-                ),
+                prs: prsWithDetails,
                 login: cache.viewerLogin,
             });
             await Promise.all(
@@ -588,6 +592,9 @@ function createPrQueue({
                                 url: pr.url,
                                 status: pr.prStatus,
                                 baseBranch: pr.baseBranchName || undefined,
+                                ...(pr.prStatus === PrStatus.AwaitingOtherReviews && {
+                                    awaitedReviewers: pr.prAwaitedReviewers,
+                                }),
                             },
                         });
                     }),
@@ -2044,6 +2051,62 @@ type ReviewPrCacheEntry = {
 /** Each branch's latest PR fetch, by `owner/repo>branch`, shared by the Build and Review tabs. */
 const reviewPrCache = new Map<string, ReviewPrCacheEntry>();
 const handleReviewPrFetchFailure = createPrFetchFailureHandler(reviewPrCache);
+const reviewPrCacheFile = createPrCacheFile({
+    fileName: 'review-prs.json',
+    savedShape: defineShape({
+        number: 0,
+        startedAt: 0,
+        fetched: {
+            reviewPr: reviewPrShape,
+            updatedAt: '',
+            startedAt: 0,
+        },
+    }),
+    cache: reviewPrCache,
+    toSaved(entry, fetched) {
+        return {
+            number: entry.number,
+            startedAt: entry.startedAt,
+            fetched,
+        };
+    },
+});
+
+/**
+ * Puts back the branch PRs saved before the server last stopped. One no one has opened in a while
+ * is dropped, so PRs merged long ago don't pile up in the file. Branches read before this finishes
+ * keep what they fetched.
+ */
+export async function restoreReviewPrCache(dataDir: string) {
+    (await reviewPrCacheFile.load(dataDir)).forEach(
+        ([
+            key,
+            {number, startedAt, fetched},
+        ]) => {
+            if (
+                reviewPrCache.has(key) ||
+                Date.now() - startedAt >
+                    convertDuration(
+                        {
+                            days: 14,
+                        },
+                        {
+                            milliseconds: true,
+                        },
+                    ).milliseconds
+            ) {
+                return;
+            }
+            const fetching = new DeferredPromise<ReviewPrFetch>();
+            fetching.resolve(fetched);
+            reviewPrCache.set(key, {
+                number,
+                fetching,
+                startedAt,
+            });
+        },
+    );
+}
 
 /**
  * `forceRefresh` shares a pending fetch as long as it started after the last GitHub write.
@@ -2081,14 +2144,20 @@ export async function readReviewPr({
         repoName,
         number,
         previous: cached?.number === number ? cached.fetching.promise : undefined,
-    }).then(entry.fetching.resolve, (error: unknown) => {
-        handleReviewPrFetchFailure({
-            cacheKey,
-            entry,
-            previous: cached,
-        });
-        entry.fetching.reject(error);
-    });
+    }).then(
+        (fetched) => {
+            entry.fetching.resolve(fetched);
+            void reviewPrCacheFile.save();
+        },
+        (error: unknown) => {
+            handleReviewPrFetchFailure({
+                cacheKey,
+                entry,
+                previous: cached,
+            });
+            entry.fetching.reject(error);
+        },
+    );
     return (await entry.fetching.promise).reviewPr;
 }
 
@@ -2212,6 +2281,7 @@ function organizePrs({
             prs: assertWrap.isDefined(prsByOwner.get(owner)),
             sortNumber,
             visit(pr, chainDepth) {
+                const prStatus = toOpenPrStatus(pr);
                 queue.push({
                     owner,
                     repoName: pr.baseRepository.name,
@@ -2225,7 +2295,10 @@ function organizePrs({
                     headSha: pr.headRefOid,
                     isDraft: pr.isDraft,
                     chainDepth,
-                    prStatus: toOpenPrStatus(pr),
+                    prStatus,
+                    ...(prStatus === PrStatus.AwaitingOtherReviews && {
+                        prAwaitedReviewers: summarizeAwaitedReviewers(pr),
+                    }),
                     isViewerAuthor: !!login && pr.author?.login === login,
                     isAwaitingViewerReview: !!pr.viewerLatestReviewRequest,
                     hasViewerReviewed: !!pr.viewerLatestReview?.submittedAt,

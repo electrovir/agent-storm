@@ -164,7 +164,7 @@ export function readBranchPrStatus({
     branchName,
     url,
     baseBranch,
-    awaitedReviewerCount,
+    awaitedReviewers,
 }: Parameters<PluginServerHost['readBranchPrStatus']>[0]) {
     const prInfo = repoPrCache
         .get(
@@ -176,7 +176,8 @@ export function readBranchPrStatus({
         ?.prsByBranch.get(branchName);
     return prInfo?.url === url &&
         (baseBranch == undefined || prInfo.baseBranch === baseBranch) &&
-        (awaitedReviewerCount == undefined || prInfo.awaitedReviewerCount === awaitedReviewerCount)
+        (awaitedReviewers == undefined ||
+            check.deepEquals(prInfo.awaitedReviewers, awaitedReviewers))
         ? readHeldPrStatus(prInfo) || prInfo.status
         : undefined;
 }

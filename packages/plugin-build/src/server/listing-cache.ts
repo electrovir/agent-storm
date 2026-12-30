@@ -1,5 +1,5 @@
 import {extractErrorMessage, log, wrapInTry} from '@augment-vir/common';
-import {writeFileAtomically} from 'agent-storm-util';
+import {createCoalescedFileWriter} from 'agent-storm-util';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {defineShape, parseJsonWithShape} from 'object-shape-tester';
@@ -66,61 +66,46 @@ export async function openListingCache(dataDir: string) {
             ];
         }),
     );
-    const writes = {
-        latest: Promise.resolve(JSON.stringify(stored)),
-        isQueued: false,
-    };
-    /** Writes are chained so an older write can't land after a newer one. */
-    function save() {
-        if (writes.isQueued) {
-            return;
+    const write = createCoalescedFileWriter({
+        path: filePath,
+        savedContents: JSON.stringify(stored),
+        readContents() {
+            return JSON.stringify({
+                models: [
+                    ...models,
+                ].map(
+                    ([
+                        key,
+                        keyModels,
+                    ]) => {
+                        return {
+                            key,
+                            models: keyModels,
+                        };
+                    },
+                ),
+                commands: [
+                    ...commands,
+                ].map(
+                    ([
+                        key,
+                        keyCommands,
+                    ]) => {
+                        return {
+                            key,
+                            commands: keyCommands,
+                        };
+                    },
+                ),
+            } satisfies typeof storedListingsShape.runtimeType);
+        },
+    });
+    async function save() {
+        try {
+            await write();
+        } catch (error) {
+            log.warning(`Saving the model and command lists failed: ${extractErrorMessage(error)}`);
         }
-        writes.isQueued = true;
-        writes.latest = writes.latest.then(async (previousContents) => {
-            writes.isQueued = false;
-            try {
-                const contents = JSON.stringify({
-                    models: [
-                        ...models,
-                    ].map(
-                        ([
-                            key,
-                            keyModels,
-                        ]) => {
-                            return {
-                                key,
-                                models: keyModels,
-                            };
-                        },
-                    ),
-                    commands: [
-                        ...commands,
-                    ].map(
-                        ([
-                            key,
-                            keyCommands,
-                        ]) => {
-                            return {
-                                key,
-                                commands: keyCommands,
-                            };
-                        },
-                    ),
-                } satisfies typeof storedListingsShape.runtimeType);
-                if (contents !== previousContents) {
-                    await writeFileAtomically({
-                        path: filePath,
-                        contents,
-                    });
-                }
-                return contents;
-            } catch (error) {
-                log.warning(
-                    `Saving the model and command lists failed: ${extractErrorMessage(error)}`,
-                );
-                return previousContents;
-            }
-        });
     }
     return {
         /** `key` is `provider:authMethodId`, with an empty id for the server's own login. */
@@ -129,7 +114,7 @@ export async function openListingCache(dataDir: string) {
         },
         saveModels(key: string, keyModels: ProviderModel[]) {
             models.set(key, keyModels);
-            save();
+            void save();
         },
         /** `key` is `provider:folder`. */
         readCommands(key: string) {
@@ -137,7 +122,7 @@ export async function openListingCache(dataDir: string) {
         },
         saveCommands(key: string, keyCommands: ComposerCommand[]) {
             commands.set(key, keyCommands);
-            save();
+            void save();
         },
     };
 }

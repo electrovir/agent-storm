@@ -1,4 +1,5 @@
 import {
+    type AwaitedReviewers,
     type FolderInfo,
     type FolderSessions,
     type GitHubPollingDisableReason,
@@ -28,7 +29,7 @@ export type BranchPrInfo = {
     status: PrStatus;
 } & PartialWithUndefined<{
     baseBranch: string;
-    awaitedReviewerCount: number;
+    awaitedReviewers: AwaitedReviewers;
 }>;
 
 /** A checkout's git state as the app last read it. */
@@ -138,7 +139,11 @@ export type PluginServerHost = Readonly<{
             RepoSlug &
                 SelectFrom<
                     BranchPrInfo,
-                    {url: true; baseBranch: true; awaitedReviewerCount: true}
+                    {
+                        url: true;
+                        baseBranch: true;
+                        awaitedReviewers: true;
+                    }
                 > & {
                     branchName: string;
                 }

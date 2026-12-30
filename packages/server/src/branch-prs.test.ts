@@ -2,7 +2,13 @@ import {PrStatus} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {afterEach, mock} from 'node:test';
-import {applyHeldPrStatus, holdPrStatus, recordBranchPr, repoPrCache} from './branch-prs.js';
+import {
+    applyHeldPrStatus,
+    holdPrStatus,
+    readBranchPrStatus,
+    recordBranchPr,
+    repoPrCache,
+} from './branch-prs.js';
 import {type PrInfo} from './git.js';
 
 const url = 'https://github.com/owner/repo/pull/1';
@@ -70,21 +76,33 @@ describe(recordBranchPr.name, () => {
         recordBranchPr({
             ...repo,
             prInfo: createPr({
-                awaitedReviewerCount: 2,
+                awaitedReviewers: {
+                    count: 2,
+                    names: [
+                        'alice',
+                        'bob',
+                    ],
+                },
             }),
         });
         const updated = recordBranchPr({
             ...repo,
             prInfo: createPr({
                 status: PrStatus.Approved,
-                awaitedReviewerCount: undefined,
+                awaitedReviewers: undefined,
             }),
         });
 
         assert.deepEquals(updated, {
             url,
             status: PrStatus.Approved,
-            awaitedReviewerCount: 2,
+            awaitedReviewers: {
+                count: 2,
+                names: [
+                    'alice',
+                    'bob',
+                ],
+            },
         });
     });
 
@@ -92,7 +110,10 @@ describe(recordBranchPr.name, () => {
         const recorded = recordBranchPr({
             ...repo,
             prInfo: createPr({
-                awaitedReviewerCount: 0,
+                awaitedReviewers: {
+                    count: 0,
+                    names: [],
+                },
             }),
         });
 
@@ -109,7 +130,10 @@ describe(recordBranchPr.name, () => {
         recordBranchPr({
             ...repo,
             prInfo: createPr({
-                awaitedReviewerCount: 2,
+                awaitedReviewers: {
+                    count: 2,
+                    names: [],
+                },
             }),
         });
         const otherUrl = 'https://github.com/owner/repo/pull/2';
@@ -124,5 +148,47 @@ describe(recordBranchPr.name, () => {
             url: otherUrl,
             status: PrStatus.AwaitingReview,
         });
+    });
+});
+
+describe(readBranchPrStatus.name, () => {
+    afterEach(() => {
+        repoPrCache.clear();
+    });
+
+    it('reads no status once the awaited reviewers differ from the recorded ones', () => {
+        recordBranchPr({
+            ...repo,
+            prInfo: createPr({
+                awaitedReviewers: {
+                    count: 1,
+                    names: [
+                        'alice',
+                    ],
+                },
+            }),
+        });
+
+        assert.deepEquals(
+            [
+                'alice',
+                'bob',
+            ].map((name) => {
+                return readBranchPrStatus({
+                    ...repo,
+                    url,
+                    awaitedReviewers: {
+                        count: 1,
+                        names: [
+                            name,
+                        ],
+                    },
+                });
+            }),
+            [
+                PrStatus.AwaitingReview,
+                undefined,
+            ],
+        );
     });
 });

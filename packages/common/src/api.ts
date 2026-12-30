@@ -54,6 +54,7 @@ import {
     WatchModeStatus,
 } from './enums.js';
 import {UserIdShape} from './generated/shapes.gen.js';
+import {awaitedReviewersShape} from './github-pr-status.js';
 import {notificationShape} from './notifications.js';
 import {definePluginApi} from './plugin-api-definition.js';
 import {
@@ -856,8 +857,10 @@ export const folderInfoShape = defineShape({
     /** The branch the folder's PR merges into. */
     prBaseBranch: nullableShape(''),
     prStatus: enumShape(PrStatus),
-    /** How many other reviewers the PR waits on while its status is `AwaitingOtherReviews`. */
-    prAwaitedReviewerCount: nullableShape(0),
+    /** The reviewers the PR waits on while its status is `AwaitingOtherReviews`. */
+    prAwaitedReviewers: optionalShape(awaitedReviewersShape, {
+        alsoUndefined: true,
+    }),
     panes: paneStatusesShape,
     /**
      * Per-session statuses behind the reduced `panes` values above, one entry per session the
@@ -1240,6 +1243,10 @@ export const reviewQueuePrShape = defineShape({
      * the viewer's own review. `None` for a draft.
      */
     prStatus: enumShape(PrStatus),
+    /** The reviewers the PR waits on while its status is `AwaitingOtherReviews`. */
+    prAwaitedReviewers: optionalShape(awaitedReviewersShape, {
+        alsoUndefined: true,
+    }),
     /** The viewer's own PRs can't get a review folder. */
     isViewerAuthor: false,
     /** GitHub has an open request for the viewer's review. */
