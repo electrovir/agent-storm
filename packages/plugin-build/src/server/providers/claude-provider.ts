@@ -716,24 +716,20 @@ function createClaudeEnv(env: Readonly<Record<string, string>> | undefined) {
  */
 export function findClaudeExecutable(sdkUrl = bundledSdkUrl) {
     const sdkRequire = createRequire(sdkUrl);
-    return [
-        '',
-        /** On Linux, npm installs only the package that matches this machine's C library. */
-        '-musl',
-    ]
-        .map((variantSuffix) => {
-            return wrapInTry(
-                () => {
-                    return sdkRequire.resolve(
-                        `@anthropic-ai/claude-agent-sdk-${process.platform}-${process.arch}${variantSuffix}/${process.platform === 'win32' ? 'claude.exe' : 'claude'}`,
-                    );
-                },
-                {
-                    fallbackValue: undefined,
-                },
-            );
-        })
-        .find((path) => !!path);
+    function resolveExecutable(variantSuffix: string) {
+        return wrapInTry(
+            () => {
+                return sdkRequire.resolve(
+                    `${sdkPackage}-${process.platform}-${process.arch}${variantSuffix}/${process.platform === 'win32' ? 'claude.exe' : 'claude'}`,
+                );
+            },
+            {
+                fallbackValue: undefined,
+            },
+        );
+    }
+    /** On Linux, npm installs only the package that matches this machine's C library. */
+    return resolveExecutable('') || resolveExecutable('-musl');
 }
 
 /**
@@ -890,10 +886,10 @@ function createApprovalKey(toolName: string, input: Readonly<Record<string, unkn
  */
 export async function createClaudeProvider(
     sessionStore: ClaudeSessionStore,
-    sdkUrl = bundledSdkUrl,
+    installedSdk?: Readonly<{sdkUrl: string; executablePath: string}> | undefined,
 ): Promise<ProviderAdapter> {
     const {query, forkSession}: typeof import('@anthropic-ai/claude-agent-sdk') = await import(
-        sdkUrl
+        installedSdk?.sdkUrl || bundledSdkUrl
     );
     assert.isFunction(query);
     assert.isFunction(forkSession);
@@ -902,7 +898,7 @@ export async function createClaudeProvider(
      * fails that lookup on any error reading a `package.json` along the way, such as running out of
      * file descriptors. The SDK reports that as the binary not being installed.
      */
-    const claudeExecutable = findClaudeExecutable(sdkUrl);
+    const claudeExecutable = installedSdk?.executablePath || findClaudeExecutable();
     return {
         async forkSession(providerSessionId) {
             const {sessionId} = await forkSession(providerSessionId, {

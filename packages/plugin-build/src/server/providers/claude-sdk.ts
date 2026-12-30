@@ -196,12 +196,23 @@ export async function openClaudeSdk({
         await readFile(join(dirname(fileURLToPath(bundledSdkUrl)), 'package.json'), 'utf8'),
         packageVersionShape,
     );
-    const active = {
-        version: bundled.version,
-        provider: await createClaudeProvider(sessionStore),
+    const active: {
+        version: string;
+        provider: Awaited<ReturnType<typeof createClaudeProvider>> | undefined;
         /** Skipped until a restart or a newer version, so a broken SDK isn't downloaded repeatedly. */
+        failedVersion: string;
+    } = {
+        version: bundled.version,
+        provider: undefined,
         failedVersion: '',
     };
+
+    function removeSdk(version: string) {
+        return rm(join(dir, version), {
+            force: true,
+            recursive: true,
+        }).catch(() => undefined);
+    }
 
     async function activate({version, isNew}: Readonly<{version: string; isNew: boolean}>) {
         const path = join(dir, version);
@@ -209,10 +220,14 @@ export async function openClaudeSdk({
             const sdkUrl = pathToFileURL(
                 createRequire(import.meta.url).resolve(join(path, 'node_modules', sdkPackage)),
             ).href;
-            if (!findClaudeExecutable(sdkUrl)) {
+            const executablePath = findClaudeExecutable(sdkUrl);
+            if (!executablePath) {
                 throw new Error('Claude SDK is missing its native executable.');
             }
-            const provider = await createClaudeProvider(sessionStore, sdkUrl);
+            const provider = await createClaudeProvider(sessionStore, {
+                sdkUrl,
+                executablePath,
+            });
             if (isNew) {
                 await wrapPromiseInTimeout(
                     {
@@ -226,17 +241,16 @@ export async function openClaudeSdk({
             }
             active.version = version;
             active.provider = provider;
+            return true;
         } catch (error) {
             log.warning(
                 `Could not start Claude SDK ${version}. Keeping ${active.version}. ${extractErrorMessage(error)}`,
             );
             if (isNew) {
                 active.failedVersion = version;
+                await removeSdk(version);
             }
-            await rm(path, {
-                force: true,
-                recursive: true,
-            }).catch(() => undefined);
+            return false;
         }
     }
 
@@ -247,28 +261,29 @@ export async function openClaudeSdk({
             than: toVersionParts(first),
         });
     });
-    await awaitedForEach(folderNames, async (version) => {
-        if (
+    const savedVersion = await awaitedFind(folderNames, (version) => {
+        return (
             isNewerClaudeSdk({
                 version,
                 installed: active.version,
-            })
-        ) {
-            await activate({
+            }) &&
+            activate({
                 version,
                 isNew: false,
-            });
-        } else {
-            await rm(join(dir, version), {
-                force: true,
-                recursive: true,
-            }).catch(() => undefined);
-        }
+            })
+        );
     });
+    const cleanup = awaitedForEach(
+        folderNames.filter((version) => version !== savedVersion),
+        removeSdk,
+    );
 
+    active.provider ||= await createClaudeProvider(sessionStore);
     return {
         provider: active.provider,
         async update() {
+            /** Renaming a fresh install into place can fail while its old version directory exists. */
+            await cleanup;
             const version = await installNewerSdk({
                 dir,
                 installed: active.version,

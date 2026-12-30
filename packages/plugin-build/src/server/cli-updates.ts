@@ -1,9 +1,13 @@
 import {AiProvider} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
 import {extractErrorMessage, getEnumValues, log} from '@augment-vir/common';
-import {convertDuration} from 'date-vir';
+import {type AnyDuration} from 'date-vir';
 import {providerLabels, type CliUpdate} from '../build-api.js';
 import {type ProviderAdapter} from './providers/provider-session.js';
+
+const cliUpdateCheckLifetime = {
+    milliseconds: 30 * 60_000,
+} as const satisfies AnyDuration;
 
 /**
  * Tracks which providers' CLIs have a newer version, and installs one at most once at a time per
@@ -20,11 +24,11 @@ export function createCliUpdates({
     /** Runs once a provider's CLI updates, before `onChange` reports it. */
     onUpdated(provider: AiProvider): Promise<void>;
 }>) {
-    /** Each provider's last update check, with when it started. */
+    /** Each provider's last update check and its deadline on the monotonic clock. */
     const checks = new Map<
         AiProvider,
         Readonly<{
-            startedAt: number;
+            expiresAt: number;
             result: ReturnType<NonNullable<ProviderAdapter['cliUpdater']>['findUpdate']>;
         }>
     >();
@@ -33,19 +37,9 @@ export function createCliUpdates({
     const failures = new Map<AiProvider, string>();
 
     function findUpdate(provider: AiProvider) {
+        const now = performance.now();
         const existing = checks.get(provider);
-        if (
-            existing &&
-            Date.now() - existing.startedAt <
-                convertDuration(
-                    {
-                        minutes: 30,
-                    },
-                    {
-                        milliseconds: true,
-                    },
-                ).milliseconds
-        ) {
+        if (existing && now < existing.expiresAt) {
             return existing.result;
         }
         const cliUpdater = providers[provider].cliUpdater;
@@ -54,7 +48,7 @@ export function createCliUpdates({
               cliUpdater.findUpdate().catch(() => undefined)
             : Promise.resolve(undefined);
         checks.set(provider, {
-            startedAt: Date.now(),
+            expiresAt: now + cliUpdateCheckLifetime.milliseconds,
             result,
         });
         return result;

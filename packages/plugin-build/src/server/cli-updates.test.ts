@@ -1,6 +1,8 @@
 import {AiProvider} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
+import {type AnyDuration} from 'date-vir';
+import {mock} from 'node:test';
 import {type CliUpdate} from '../build-api.js';
 import {createCliUpdates} from './cli-updates.js';
 import {type ProviderAdapter} from './providers/provider-session.js';
@@ -9,6 +11,7 @@ import {type ProviderAdapter} from './providers/provider-session.js';
 function createFakeProviders(install: () => Promise<void>) {
     const state = {
         installedVersion: '1.0.0',
+        checkCount: 0,
         updateCount: 0,
     };
     return {
@@ -18,6 +21,7 @@ function createFakeProviders(install: () => Promise<void>) {
             [AiProvider.Codex]: {
                 cliUpdater: {
                     findUpdate() {
+                        state.checkCount++;
                         return Promise.resolve(
                             state.installedVersion === '2.0.0'
                                 ? undefined
@@ -49,6 +53,51 @@ const codexUpdate: CliUpdate = {
 };
 
 describe(createCliUpdates.name, () => {
+    it('expires version checks using elapsed time', async () => {
+        const {state, providers} = createFakeProviders(() => Promise.resolve());
+        const tracker = createCliUpdates({
+            providers,
+            onChange() {},
+            onUpdated() {
+                return Promise.resolve();
+            },
+        });
+        const lifetime = {
+            milliseconds: 30 * 60_000,
+        } as const satisfies AnyDuration;
+        let elapsed = 0;
+        let wallTime = Date.now();
+        const monotonicClock = mock.method(performance, 'now', () => elapsed);
+        const wallClock = mock.method(Date, 'now', () => wallTime);
+        try {
+            assert.deepEquals(await tracker.list(), [
+                codexUpdate,
+            ]);
+            state.installedVersion = '2.0.0';
+            wallTime += lifetime.milliseconds * 2;
+            elapsed = lifetime.milliseconds - 1;
+            assert.deepEquals(await tracker.list(), [
+                codexUpdate,
+            ]);
+            wallTime -= lifetime.milliseconds * 4;
+            elapsed++;
+
+            assert.deepEquals(
+                {
+                    updates: await tracker.list(),
+                    checkCount: state.checkCount,
+                },
+                {
+                    updates: [],
+                    checkCount: 2,
+                },
+            );
+        } finally {
+            monotonicClock.mock.restore();
+            wallClock.mock.restore();
+        }
+    });
+
     it('reports one update in progress, then none once it installs', async () => {
         const install = Promise.withResolvers<void>();
         const {state, providers} = createFakeProviders(() => install.promise);

@@ -59,13 +59,8 @@ export function parseVersionNumbers(version: string) {
 /** Runs `codex update`, which updates through whichever installer Codex came from. */
 export const codexCliUpdater: NonNullable<ProviderAdapter['cliUpdater']> = {
     async findUpdate() {
-        const [
-            installedVersion,
-            latestVersion,
-        ] = await Promise.all([
-            readInstalledCodexVersion(),
-            readLatestCodexVersion(),
-        ]);
+        const installedVersion = await readInstalledCodexVersion();
+        const latestVersion = await readLatestCodexVersion();
         return isNewerVersion({
             version: parseVersionNumbers(latestVersion),
             than: parseVersionNumbers(installedVersion),
@@ -86,10 +81,7 @@ export const codexCliUpdater: NonNullable<ProviderAdapter['cliUpdater']> = {
                 timeout: {
                     minutes: 5,
                 },
-                /**
-                 * `execFile` otherwise leaves stdin open, where a prompt would wait out the
-                 * timeout.
-                 */
+                /** `execFile` otherwise leaves stdin open, where a prompt would wait out the timeout. */
                 stdin: '',
             },
         );
