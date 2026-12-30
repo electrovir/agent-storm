@@ -90,9 +90,14 @@ describe(readFolderEnv.name, () => {
             );
         } finally {
             process.env.SHELL = originalShell;
+            /**
+             * The last read answered from the cache and started another shell in the background,
+             * which can write `count` while this removes the directory.
+             */
             await rm(dir, {
                 recursive: true,
                 force: true,
+                maxRetries: 3,
             });
         }
     });
