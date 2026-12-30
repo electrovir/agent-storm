@@ -1,16 +1,18 @@
 // cspell:word pkce
 import {assertWrap, check} from '@augment-vir/assert';
 import {
+    HttpStatus,
     extractErrorMessage,
     getObjectTypedKeys,
+    getOrSetFromMap,
     log,
     omitObjectKeys,
     typedObjectFromEntries,
     type MaybePromise,
     type SelectFrom,
 } from '@augment-vir/common';
-import {writeFileAtomically} from 'agent-storm-util';
-import {convertDuration} from 'date-vir';
+import {readRetryAfterResumeAtMs, writeFileAtomically} from 'agent-storm-util';
+import {convertDuration, type AnyDuration} from 'date-vir';
 import {createHash, randomBytes} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {createServer, type IncomingMessage, type Server, type ServerResponse} from 'node:http';
@@ -62,6 +64,20 @@ const hubServerShape = defineShape({
 type HubServer = typeof hubServerShape.runtimeType;
 type HubLogin = NonNullable<HubServer['login']>;
 
+const defaultRetryDelay = {
+    milliseconds: 5000,
+} as const satisfies AnyDuration;
+
+class McpTransportError extends Error {
+    public override readonly name = 'McpTransportError';
+
+    constructor(cause: unknown) {
+        super(extractErrorMessage(cause), {
+            cause,
+        });
+    }
+}
+
 const hubFileShape = defineShape(
     recordShape({
         keys: '',
@@ -95,6 +111,7 @@ const forwardedResponseHeaders = [
     'content-type',
     'mcp-protocol-version',
     'mcp-session-id',
+    'retry-after',
 ];
 
 const signInPageLogo =
@@ -233,6 +250,9 @@ export type McpHub = Awaited<ReturnType<typeof startMcpHub>>;
  */
 export async function startMcpHub({dataDir}: Readonly<{dataDir: string}>) {
     const path = join(dataDir, 'mcp-hub.json');
+    /** A server or login replacement starts with fresh reachability state. */
+    const serverConnections = new WeakMap<HubServer, {retryAt: number}>();
+    const resumeAtByServerName = new Map<string, number>();
     /** Mutated in place. */
     const state: {
         servers: Record<string, HubServer>;
@@ -253,6 +273,27 @@ export async function startMcpHub({dataDir}: Readonly<{dataDir: string}>) {
         statuses: new Map(),
         saving: Promise.resolve(),
     };
+
+    function readRateLimitHeaders(serverName: string) {
+        const resumeAt = resumeAtByServerName.get(serverName);
+        if (resumeAt == undefined) {
+            return undefined;
+        }
+        const remaining = {
+            milliseconds: resumeAt - Date.now(),
+        };
+        if (remaining.milliseconds <= 0) {
+            resumeAtByServerName.delete(serverName);
+            return undefined;
+        }
+        return {
+            'retry-after': Math.ceil(
+                convertDuration(remaining, {
+                    seconds: true,
+                }).seconds,
+            ).toString(),
+        };
+    }
 
     function findServer(serverName: string) {
         const server = state.servers[serverName];
@@ -608,6 +649,7 @@ export async function startMcpHub({dataDir}: Readonly<{dataDir: string}>) {
             });
             closeIdleCallbackServers();
             state.statuses.delete(serverName);
+            resumeAtByServerName.delete(serverName);
             await saveServers(
                 omitObjectKeys(state.servers, [
                     serverName,
@@ -674,6 +716,10 @@ export async function startMcpHub({dataDir}: Readonly<{dataDir: string}>) {
                     await reconnect(serverName);
                 },
                 async reconnectServer(serverName) {
+                    const server = state.servers[serverName];
+                    if (server) {
+                        serverConnections.delete(server);
+                    }
                     await control?.reconnectServer(serverName);
                 },
                 async signIn(serverName) {
@@ -714,7 +760,8 @@ export async function startMcpHub({dataDir}: Readonly<{dataDir: string}>) {
         },
         /**
          * Sends `request` on to the server with its login, refreshing the login once when the
-         * server rejects it. Answers 401 while signed out, and 403 while turned off.
+         * server rejects it. Answers 401 while signed out, 403 while turned off, and 429 before a
+         * server's retry deadline.
          */
         async proxy({
             serverName,
@@ -730,15 +777,36 @@ export async function startMcpHub({dataDir}: Readonly<{dataDir: string}>) {
                 response.writeHead(server ? 403 : 404).end();
                 return;
             }
+            const rateLimitHeaders = server.login && readRateLimitHeaders(serverName);
+            if (rateLimitHeaders) {
+                response.writeHead(HttpStatus.TooManyRequests, rateLimitHeaders).end();
+                return;
+            }
             /** Other methods, such as a GET for server events, can fail without the server failing. */
             const isStatusRecorded = request.method === 'POST';
+            const connection = getOrSetFromMap(serverConnections, server, () => {
+                return {
+                    retryAt: 0,
+                };
+            });
+            if (connection.retryAt > Date.now()) {
+                response.writeHead(502).end();
+                return;
+            }
             const body = Buffer.concat(await request.toArray());
             const abortController = new AbortController();
             response.on('close', () => {
                 abortController.abort();
             });
             async function send({url, accessToken}: Readonly<{url: string; accessToken: string}>) {
-                return await fetch(url, {
+                const rateLimitHeaders = readRateLimitHeaders(serverName);
+                if (rateLimitHeaders) {
+                    return new Response(null, {
+                        status: HttpStatus.TooManyRequests,
+                        headers: rateLimitHeaders,
+                    });
+                }
+                const upstream = await fetch(url, {
                     method: request.method || 'GET',
                     headers: {
                         ...typedObjectFromEntries(
@@ -759,7 +827,24 @@ export async function startMcpHub({dataDir}: Readonly<{dataDir: string}>) {
                     /** `fetch` takes `null` for no body. */
                     body: body.length ? body : null,
                     signal: abortController.signal,
+                }).catch((error: unknown) => {
+                    throw new McpTransportError(error);
                 });
+                if (
+                    upstream.status === HttpStatus.TooManyRequests &&
+                    state.servers[serverName]?.serverUrl === url
+                ) {
+                    resumeAtByServerName.set(
+                        serverName,
+                        Math.max(
+                            resumeAtByServerName.get(serverName) ?? 0,
+                            readRetryAfterResumeAtMs(upstream.headers.get('retry-after')) ??
+                                Date.now() + defaultRetryDelay.milliseconds,
+                        ),
+                    );
+                }
+                connection.retryAt = 0;
+                return upstream;
             }
             try {
                 const accessToken = await readAccessToken(serverName);
@@ -840,6 +925,14 @@ export async function startMcpHub({dataDir}: Readonly<{dataDir: string}>) {
             } catch (error) {
                 if (abortController.signal.aborted) {
                     return;
+                }
+                if (error instanceof McpTransportError) {
+                    const now = Date.now();
+                    if (connection.retryAt > now) {
+                        response.writeHead(502).end();
+                        return;
+                    }
+                    connection.retryAt = now + defaultRetryDelay.milliseconds;
                 }
                 log.warning(
                     `Reaching the MCP server ${serverName} failed: ${extractErrorMessage(error)}`,

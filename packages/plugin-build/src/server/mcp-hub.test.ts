@@ -1,11 +1,34 @@
 import {assert, check} from '@augment-vir/assert';
-import {describe, it} from '@augment-vir/test';
+import {createArray, log, LogColorKey} from '@augment-vir/common';
+import {assertWrapTestContext, describe, it, TestEnv} from '@augment-vir/test';
+import {convertDuration} from 'date-vir';
 import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
-import {createServer, type Server} from 'node:http';
+import {createServer, IncomingMessage, ServerResponse, type Server} from 'node:http';
+import {Socket} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {McpServerState, type McpServer} from '../build-api.js';
 import {startMcpHub, type McpHub} from './mcp-hub.js';
+
+const signedInServer = {
+    serverUrl: 'https://example.invalid/mcp',
+    authorizationEndpoint: 'https://example.invalid/authorize',
+    tokenEndpoint: 'https://example.invalid/token',
+    clientId: 'fixture',
+    redirectUri: 'http://localhost:1/callback',
+    scope: '',
+    login: {
+        accessToken: 'fixture-access',
+    },
+};
+
+const testServers = {
+    test: signedInServer,
+    other: {
+        ...signedInServer,
+        serverUrl: 'https://other.example.invalid/mcp',
+    },
+};
 
 async function listenOnFreePort(server: Server) {
     await new Promise<void>((resolve) => {
@@ -137,26 +160,188 @@ async function postThroughProxy(proxyUrl: string) {
     };
 }
 
+async function postToHub(hub: McpHub, serverName = 'test', bodyReady?: Promise<void>) {
+    const request = new IncomingMessage(new Socket());
+    request.method = 'POST';
+    const response = new ServerResponse(request);
+    response.setHeader('connection', 'close');
+    const proxying = hub.proxy({
+        serverName,
+        request,
+        response,
+    });
+    await bodyReady;
+    request.push(null);
+    await proxying;
+    return response;
+}
+
 describe(startMcpHub.name, () => {
+    it('pauses upstream requests after a transport failure until time passes or reconnect is requested', async (context) => {
+        const {mock} = assertWrapTestContext(context, TestEnv.Node);
+        const dataDir = await mkdtemp(join(tmpdir(), 'mcp-transport-test-'));
+        const upstream = {
+            isUnavailable: true,
+        };
+        const fetchMock = mock.method(globalThis, 'fetch', (url: Parameters<typeof fetch>[0]) => {
+            if (url === signedInServer.serverUrl && upstream.isUnavailable) {
+                return Promise.reject(new TypeError('fetch failed'));
+            }
+            return Promise.resolve(new Response(null));
+        });
+        const warnings = mock.method(log, LogColorKey.Warning, () => {});
+        mock.timers.enable({
+            apis: [
+                'Date',
+            ],
+        });
+        try {
+            await writeFile(join(dataDir, 'mcp-hub.json'), JSON.stringify(testServers));
+            const hub = await startMcpHub({
+                dataDir,
+            });
+            try {
+                assert.deepEquals(
+                    await createArray(2, async () => (await postToHub(hub)).statusCode),
+                    [
+                        502,
+                        502,
+                    ],
+                );
+                assert.isTrue(
+                    (await createArray(8, () => postToHub(hub))).every(
+                        ({statusCode}) => statusCode === 502,
+                    ),
+                );
+                assert.strictEquals(fetchMock.mock.callCount(), 2);
+                assert.strictEquals(warnings.mock.callCount(), 1);
+                assert.strictEquals((await postToHub(hub, 'other')).statusCode, 200);
+
+                upstream.isUnavailable = false;
+                mock.timers.tick(
+                    convertDuration(
+                        {
+                            seconds: 6,
+                        },
+                        {
+                            milliseconds: true,
+                        },
+                    ).milliseconds,
+                );
+                assert.strictEquals((await postToHub(hub)).statusCode, 200);
+                upstream.isUnavailable = true;
+                assert.strictEquals((await postToHub(hub)).statusCode, 502);
+                upstream.isUnavailable = false;
+                await hub.wrapMcpControl(undefined).reconnectServer('test');
+                assert.strictEquals((await postToHub(hub)).statusCode, 200);
+                assert.strictEquals(fetchMock.mock.callCount(), 6);
+            } finally {
+                hub.stop();
+            }
+        } finally {
+            await rm(dataDir, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+
+    it('honors Retry-After across requests and reconnects', async (context) => {
+        const {mock} = assertWrapTestContext(context, TestEnv.Node);
+        const dataDir = await mkdtemp(join(tmpdir(), 'mcp-rate-limit-test-'));
+        const fetchMock = mock.method(globalThis, 'fetch', () => {
+            return Promise.resolve(new Response(null));
+        });
+        fetchMock.mock.mockImplementationOnce(() => {
+            return Promise.resolve(
+                new Response(null, {
+                    status: 429,
+                    headers: {
+                        'retry-after': '180',
+                    },
+                }),
+            );
+        });
+        mock.timers.enable({
+            apis: [
+                'Date',
+            ],
+        });
+        try {
+            await writeFile(join(dataDir, 'mcp-hub.json'), JSON.stringify(testServers));
+            const hub = await startMcpHub({
+                dataDir,
+            });
+            try {
+                const pendingBody = Promise.withResolvers<void>();
+                const pendingResponse = postToHub(hub, 'test', pendingBody.promise);
+                const firstResponse = await postToHub(hub);
+                pendingBody.resolve();
+                const slowResponse = await pendingResponse;
+                const burst = await createArray(7, () => postToHub(hub));
+                assert.strictEquals(fetchMock.mock.callCount(), 1);
+                assert.isTrue(
+                    [
+                        firstResponse,
+                        slowResponse,
+                        ...burst,
+                    ].every((response) => {
+                        return (
+                            response.statusCode === 429 &&
+                            response.getHeader('retry-after') === '180'
+                        );
+                    }),
+                );
+                await hub.wrapMcpControl(undefined).reconnectServer('test');
+                assert.strictEquals((await postToHub(hub)).statusCode, 429);
+                assert.strictEquals(fetchMock.mock.callCount(), 1);
+                assert.strictEquals((await postToHub(hub, 'other')).statusCode, 200);
+
+                mock.timers.tick(
+                    convertDuration(
+                        {
+                            milliseconds: 179_500,
+                        },
+                        {
+                            milliseconds: true,
+                        },
+                    ).milliseconds,
+                );
+                const beforeDeadline = await postToHub(hub);
+                assert.strictEquals(beforeDeadline.statusCode, 429);
+                assert.strictEquals(beforeDeadline.getHeader('retry-after'), '1');
+                assert.strictEquals(fetchMock.mock.callCount(), 2);
+                mock.timers.tick(
+                    convertDuration(
+                        {
+                            milliseconds: 500,
+                        },
+                        {
+                            milliseconds: true,
+                        },
+                    ).milliseconds,
+                );
+                assert.strictEquals((await postToHub(hub)).statusCode, 200);
+                assert.strictEquals(fetchMock.mock.callCount(), 3);
+            } finally {
+                hub.stop();
+            }
+        } finally {
+            await rm(dataDir, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+
     it('keeps duplicate provider rows and appends only unreported hub servers', async () => {
         const dataDir = await mkdtemp(join(tmpdir(), 'mcp-hub-list-test-'));
-        const server = {
-            serverUrl: 'https://example.invalid/mcp',
-            authorizationEndpoint: 'https://example.invalid/authorize',
-            tokenEndpoint: 'https://example.invalid/token',
-            clientId: 'fixture',
-            redirectUri: 'http://localhost:1/callback',
-            scope: '',
-            login: {
-                accessToken: 'fixture-access',
-            },
-        };
         try {
             await writeFile(
                 join(dataDir, 'mcp-hub.json'),
                 JSON.stringify({
-                    unreported: server,
-                    shared: server,
+                    unreported: signedInServer,
+                    shared: signedInServer,
                 }),
             );
             const hub = await startMcpHub({
