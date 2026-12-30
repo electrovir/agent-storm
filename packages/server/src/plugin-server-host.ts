@@ -36,7 +36,7 @@ import {
     refreshFolderInfoNow,
     resolveCheckoutPath,
 } from './folder-info.js';
-import {loadFolderSettings} from './folder-settings.js';
+import {forgetFolderSettings, loadFolderSettings} from './folder-settings.js';
 import {
     addWorktree,
     getCurrentBranch,
@@ -216,6 +216,11 @@ export const pluginServerHost = {
                 isTrusted: true,
             });
         }
+        /**
+         * A folder poll during the checkout, or before the trust above, cached the worktree as
+         * having no settings file, and the thread starting here would read that for a while.
+         */
+        forgetFolderSettings(worktreePath);
         await tracePerfSpan('refresh folder info', refreshFolderInfoNow);
         await tracePerfSpan('post-worktree command', async () => {
             await runPostWorktreeCmd({

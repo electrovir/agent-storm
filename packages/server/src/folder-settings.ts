@@ -616,6 +616,11 @@ function loadFolderSettingsSnapshot(
     return reading;
 }
 
+/** Makes the next read of `folder`'s settings go to disk instead of to the last read's result. */
+export function forgetFolderSettings(folder: string) {
+    folderSettingsCache.delete(normalizePath(folder));
+}
+
 /** The settings of each of `folder`'s valid settings files, nearest first. */
 export async function loadFolderSettings(folder: string): Promise<AgentStormConfig[]> {
     const read = loadFolderSettingsSnapshot(

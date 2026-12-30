@@ -39,6 +39,7 @@ await saveFolderTrust({
 });
 const {loadAppState, writeAppState} = await import('./app-state.js');
 const {
+    forgetFolderSettings,
     loadFolderSettings,
     readFolderSettingsFiles,
     readFoldersWithSettingsApproval,
@@ -863,6 +864,46 @@ describe(readFoldersWithSettingsApproval.name, () => {
                 force: true,
             });
             await rm(reviewCopy, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+});
+
+describe(forgetFolderSettings.name, () => {
+    it('reads a settings file written after the folder was last read', async () => {
+        const folder = await mkdtemp(join(dataDir, 'settings-forget-'));
+        try {
+            const beforeFile = await loadFolderSettings(folder);
+            await mkdir(join(folder, '.agent-storm'));
+            await writeFile(
+                join(folder, '.agent-storm', 'agent-storm.config.json'),
+                JSON.stringify({
+                    reviewSkill: '/review-branch local',
+                }),
+            );
+            const cached = await loadFolderSettings(folder);
+            forgetFolderSettings(folder);
+
+            assert.deepEquals(
+                [
+                    beforeFile,
+                    cached,
+                    await loadFolderSettings(folder),
+                ],
+                [
+                    [],
+                    [],
+                    [
+                        {
+                            reviewSkill: '/review-branch local',
+                        },
+                    ],
+                ],
+            );
+        } finally {
+            await rm(folder, {
                 recursive: true,
                 force: true,
             });
