@@ -1074,6 +1074,48 @@ export function listDisplayedTabIds({
 }
 
 /**
+ * Shows the available tab `offset` places to the right of `tabId` in its strip, wrapping around at
+ * either end. A strip is the tab's own group on desktop, and every group's tabs on mobile.
+ */
+export function selectNeighborTab(
+    layout: Readonly<TabLayout>,
+    {
+        tabId,
+        offset,
+        isAvailable,
+        isMobile,
+    }: Readonly<{
+        tabId: string;
+        offset: number;
+        isAvailable: (tabId: string) => boolean;
+        isMobile: boolean;
+    }>,
+) {
+    const groupId = isMobile ? undefined : findTabGroupId(layout, tabId);
+    const stripTabIds = isMobile
+        ? listTabIds(layout)
+        : (groupId && layout.groups[groupId]?.tabIds) || [];
+
+    if (tabId && (offset === 1 || offset === -1)) {
+        const currentIndex = stripTabIds.indexOf(tabId);
+        if (currentIndex >= 0 && isAvailable(tabId)) {
+            const tabCount = stripTabIds.length;
+            for (let distance = 1; distance < tabCount; distance++) {
+                const neighborTabId = stripTabIds.at((currentIndex + offset * distance) % tabCount);
+                if (neighborTabId != undefined && isAvailable(neighborTabId)) {
+                    return neighborTabId ? selectTab(layout, neighborTabId) : layout;
+                }
+            }
+            return selectTab(layout, tabId);
+        }
+    }
+
+    const tabIds = stripTabIds.filter((stripTabId) => isAvailable(stripTabId));
+    const neighborTabId = tabIds.at((tabIds.indexOf(tabId) + offset) % tabIds.length);
+    return neighborTabId ? selectTab(layout, neighborTabId) : layout;
+}
+
+/**
  * Whether a stored layout is a tree the reducers can work on: every node reachable once, every tab
  * in exactly one group, and every split with at least two sized children. A shape check alone can't
  * see any of that.

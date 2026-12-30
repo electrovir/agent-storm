@@ -4,6 +4,7 @@ import {type SelectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {
     currentKeyboardPlatform,
+    findTabSwitchOffset,
     KeyboardPlatform,
     matchesShortcut,
     resolveShortcuts,
@@ -41,6 +42,37 @@ const customShortcuts = [
         altKey: true,
     },
 ];
+
+describe(findTabSwitchOffset.name, () => {
+    it('reads Cmd+Shift+[ and Cmd+Shift+], but not without Shift', () => {
+        assert.deepEquals(
+            [
+                new KeyboardEvent('keydown', {
+                    code: 'BracketLeft',
+                    key: '{',
+                    metaKey: true,
+                    shiftKey: true,
+                }),
+                new KeyboardEvent('keydown', {
+                    code: 'BracketRight',
+                    key: '}',
+                    metaKey: true,
+                    shiftKey: true,
+                }),
+                new KeyboardEvent('keydown', {
+                    code: 'BracketRight',
+                    key: ']',
+                    metaKey: true,
+                }),
+            ].map((event) => findTabSwitchOffset(event)),
+            [
+                -1,
+                1,
+                undefined,
+            ],
+        );
+    });
+});
 
 describe(writeShortcuts.name, () => {
     it('stores custom shortcuts and keeps the other platform', () => {

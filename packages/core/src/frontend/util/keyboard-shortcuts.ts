@@ -39,6 +39,22 @@ export function isSettingsShortcut(event: Readonly<KeyboardEvent>) {
     );
 }
 
+const tabSwitchOffsets: Readonly<Record<string, number>> = {
+    BracketLeft: -1,
+    BracketRight: 1,
+};
+
+/**
+ * How many tabs to the right Cmd+Shift+[ (-1) or Cmd+Shift+] (1) switches, with Ctrl working like
+ * Cmd on any platform. Undefined for every other key. Held-key repeats count, so holding the keys
+ * runs through the tabs.
+ */
+export function findTabSwitchOffset(event: Readonly<KeyboardEvent>) {
+    return (event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey
+        ? tabSwitchOffsets[event.code]
+        : undefined;
+}
+
 /** Which set of keyboard shortcuts applies. Mac keyboards lead with Cmd where others use Ctrl. */
 export enum KeyboardPlatform {
     Mac = 'mac',

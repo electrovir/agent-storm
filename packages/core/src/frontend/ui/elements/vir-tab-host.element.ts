@@ -1,6 +1,11 @@
 import {SplitDirection, SplitEdge, type PaneTab, type TabState} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
-import {clamp, filterMap, getObjectTypedKeys, type PartialWithUndefined} from '@augment-vir/common';
+import {
+    clamp,
+    getObjectTypedKeys,
+    getObjectTypedValues,
+    type PartialWithUndefined,
+} from '@augment-vir/common';
 import {extractEventTarget} from '@augment-vir/web';
 import {convertDuration} from 'date-vir';
 import {
@@ -36,6 +41,7 @@ import {
     type ViraTab,
 } from 'vira';
 import {isDebugLogEnabled, logDebug} from '../../util/debug-log.js';
+import {findTabSwitchOffset} from '../../util/keyboard-shortcuts.js';
 import {type NewTabRequest} from '../../util/plugin-api.js';
 import {staticTabRouter, toStaticTabRoute} from '../../util/static-tab-router.js';
 import {
@@ -51,6 +57,7 @@ import {
     listTabIds,
     moveTab,
     resizeSplit,
+    selectNeighborTab,
     selectTab,
     splitTab,
     type TabLayout,
@@ -165,11 +172,12 @@ export type TabHostTab = {
 
 type TabHostDisplays = Readonly<Record<string, Readonly<TabHostTab>>>;
 
-const stripTabsByDisplays = new WeakMap<
-    TabHostDisplays,
+const stripTabsByHost = new WeakMap<
+    HTMLElement,
     WeakMap<
         ReadonlyArray<string>,
         Readonly<{
+            tabDisplays: TabHostDisplays;
             layoutTabs: Readonly<TabLayout['tabs']>;
             tabs: ReadonlyArray<Readonly<ViraTab>>;
         }>
@@ -177,40 +185,59 @@ const stripTabsByDisplays = new WeakMap<
 >();
 
 function readStripTabs({
+    host,
     tabIds,
     tabDisplays,
     layoutTabs,
 }: Readonly<{
+    host: HTMLElement;
     tabIds: ReadonlyArray<string>;
     tabDisplays: TabHostDisplays;
     layoutTabs: Readonly<TabLayout['tabs']>;
 }>) {
-    let tabsByIds = stripTabsByDisplays.get(tabDisplays);
+    let tabsByIds = stripTabsByHost.get(host);
     if (!tabsByIds) {
         tabsByIds = new WeakMap();
-        stripTabsByDisplays.set(tabDisplays, tabsByIds);
+        stripTabsByHost.set(host, tabsByIds);
     }
     const cached = tabsByIds.get(tabIds);
-    if (cached?.layoutTabs === layoutTabs) {
+    if (cached?.tabDisplays === tabDisplays && cached.layoutTabs === layoutTabs) {
         return cached.tabs;
     }
-    const tabs = filterMap(
-        tabIds,
-        (tabId): ViraTab | undefined => {
-            const tab = tabDisplays[tabId];
-            if (!tab?.isAvailable) {
-                return undefined;
-            }
-            return {
+    const previousTabs = cached?.tabs;
+    let changedTabs: Readonly<ViraTab>[] | undefined;
+    let tabCount = 0;
+    tabIds.forEach((tabId) => {
+        const tab = tabDisplays[tabId];
+        if (!tab?.isAvailable) {
+            return;
+        }
+        const paths = getTabPaths(layoutTabs[tabId], tabId);
+        const previous = previousTabs?.[tabCount];
+        if (
+            previous?.paths === paths &&
+            previous.label === tab.label &&
+            previous.icon === tab.icon &&
+            previous.contextMenuEntries === tab.menuEntries
+        ) {
+            changedTabs?.push(previous);
+        } else {
+            changedTabs ||= previousTabs?.slice(0, tabCount) || [];
+            changedTabs.push({
                 label: tab.label,
                 icon: tab.icon,
                 contextMenuEntries: tab.menuEntries,
-                paths: getTabPaths(layoutTabs[tabId], tabId),
-            };
-        },
-        check.isDefined,
-    );
+                paths,
+            });
+        }
+        tabCount++;
+    });
+    const tabs =
+        changedTabs ||
+        (previousTabs?.length === tabCount ? previousTabs : previousTabs?.slice(0, tabCount)) ||
+        [];
     tabsByIds.set(tabIds, {
+        tabDisplays,
         layoutTabs,
         tabs,
     });
@@ -243,7 +270,8 @@ function describeElement(target: EventTarget | undefined) {
     ].join('');
 }
 
-const debugTabHosts = new Set<HTMLElement>();
+/** Every mounted tab host, with how to switch from its focused tab to one `offset` places away. */
+const tabSwitchersByHost = new Map<HTMLElement, (offset: number) => void>();
 globalThis.addEventListener(
     'pointerdown',
     (event) => {
@@ -251,7 +279,7 @@ globalThis.addEventListener(
             return;
         }
         const path = event.composedPath();
-        debugTabHosts.forEach((tabHost) => {
+        tabSwitchersByHost.forEach((switchTab, tabHost) => {
             tabHost.shadowRoot?.querySelectorAll('.strip-tabs').forEach((strip) => {
                 const rect = strip.getBoundingClientRect();
                 const isInside =
@@ -266,6 +294,56 @@ globalThis.addEventListener(
                 }
             });
         });
+    },
+    {
+        capture: true,
+    },
+);
+
+const lastSwitched: {host: HTMLElement | undefined} = {
+    host: undefined,
+};
+
+function isShownTabHost(target: EventTarget | undefined): target is HTMLElement {
+    return (
+        check.instanceOf(target, HTMLElement) &&
+        tabSwitchersByHost.has(target) &&
+        target.checkVisibility()
+    );
+}
+
+/** Tab hosts nest, and hidden activities keep theirs mounted, so only one may take the shortcut. */
+function findTabHostToSwitch(path: ReadonlyArray<EventTarget>) {
+    return (
+        path.find(isShownTabHost) ||
+        /** Switching away from the content that had focus leaves focus on no tab host. */
+        [
+            lastSwitched.host,
+            ...tabSwitchersByHost.keys(),
+        ].find(isShownTabHost)
+    );
+}
+
+/** Capture phase, so an editor or terminal with focus can't use the keys first. */
+globalThis.addEventListener(
+    'keydown',
+    (event) => {
+        const offset = findTabSwitchOffset(event);
+        if (!offset) {
+            return;
+        }
+        const path = event.composedPath();
+        if (path.some((target) => check.instanceOf(target, HTMLDialogElement))) {
+            return;
+        }
+        const tabHost = findTabHostToSwitch(path);
+        if (!tabHost) {
+            return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        lastSwitched.host = tabHost;
+        tabSwitchersByHost.get(tabHost)?.(offset);
     },
     {
         capture: true,
@@ -370,6 +448,10 @@ const splitPreviewByEdge: Readonly<Record<SplitEdge, (rect: PixelRect) => PixelR
     },
 };
 
+function stopPropagation(event: Event) {
+    event.stopPropagation();
+}
+
 /**
  * A folder's tabs: groups of tabs tiled by splits, each group with its own tab strip. Tabs drag to
  * reorder, to another group's strip or body, or onto a group's edge to split it. Mobile shows every
@@ -401,6 +483,10 @@ export const VirTabHost = defineAppElement<{
             /** The last tab sent in a focusedTabChanged event. */
             focusedTabId: undefined as string | undefined,
             dropPreview: undefined satisfies PixelRect | undefined as PixelRect | undefined,
+            dividerBindings: new WeakMap<
+                Readonly<TabLayout['splits'][string]>,
+                Readonly<{splitId: string; bindings: ReadonlyArray<HtmlInterpolation>}>
+            >(),
             /** A divider drag in progress, whose sizes show until the drag ends and stores them. */
             resizing: undefined as
                 | Readonly<{
@@ -418,11 +504,38 @@ export const VirTabHost = defineAppElement<{
             stripMenuTabId: undefined as string | undefined,
         };
     },
-    init({host}) {
-        debugTabHosts.add(host);
+    init({host, dispatch, events}) {
+        /**
+         * Element events bubble, so without this, changing the tabs of an activity shown inside
+         * another tab also replaces the layout of the tabs around it.
+         */
+        getObjectTypedValues(events).forEach((event) => {
+            host.addEventListener(event.type, stopPropagation);
+        });
+        tabSwitchersByHost.set(host, (offset) => {
+            const current = host.instanceInputs.layout;
+            const focusedTabId = host.instanceState.focusedTabId;
+            const updated = focusedTabId
+                ? selectNeighborTab(current, {
+                      tabId: focusedTabId,
+                      offset,
+                      isAvailable(tabId) {
+                          return !!host.instanceInputs.tabs[tabId]?.isAvailable;
+                      },
+                      isMobile: host.instanceInputs.isMobile,
+                  })
+                : current;
+            if (updated !== current) {
+                dispatch(
+                    new events.layoutChanged({
+                        detail: updated,
+                    }),
+                );
+            }
+        });
     },
     cleanup({host}) {
-        debugTabHosts.delete(host);
+        tabSwitchersByHost.delete(host);
     },
     styles: css`
         :host {
@@ -586,11 +699,8 @@ export const VirTabHost = defineAppElement<{
             }
             const inlineTabs = queryInlineTabElements(stripElement.querySelector(ViraTabs.tagName));
             const tabDisplays = host.instanceInputs.tabs;
-            const others: {tabId: string; rect: DOMRect}[] = [];
-            /**
-             * Counted while collecting `others`, so the insertion point needs no second pass over
-             * them.
-             */
+            const otherTabIds: string[] = [];
+            const otherTabRects: DOMRect[] = [];
             let inlineIndex = 0;
             let insertBefore = 0;
             for (const otherTabId of group.tabIds) {
@@ -606,10 +716,8 @@ export const VirTabHost = defineAppElement<{
                     continue;
                 }
                 const rect = element.getBoundingClientRect();
-                others.push({
-                    tabId: otherTabId,
-                    rect,
-                });
+                otherTabIds.push(otherTabId);
+                otherTabRects.push(rect);
                 if (rect.left + rect.width / 2 < clientX) {
                     insertBefore++;
                 }
@@ -618,18 +726,21 @@ export const VirTabHost = defineAppElement<{
                 group.tabIds,
                 tabId,
             );
-            const nextEntry = others[insertBefore];
-            const previousEntry = others[insertBefore - 1];
-            const index = nextEntry
-                ? (remainingTabIndexes.get(nextEntry.tabId) ?? -1)
-                : previousEntry
-                  ? (remainingTabIndexes.get(previousEntry.tabId) ?? -1) + 1
+            const nextTabId = otherTabIds[insertBefore];
+            const previousTabId = otherTabIds[insertBefore - 1];
+            const index = nextTabId
+                ? (remainingTabIndexes.get(nextTabId) ?? -1)
+                : previousTabId
+                  ? (remainingTabIndexes.get(previousTabId) ?? -1) + 1
                   : remainingTabCount;
             if (originalIndex >= 0 && originalIndex === index) {
                 return undefined;
             }
             const hostRect = host.getBoundingClientRect();
-            const lineX = nextEntry?.rect.left ?? previousEntry?.rect.right ?? stripRect.left;
+            const lineX =
+                otherTabRects[insertBefore]?.left ??
+                otherTabRects[insertBefore - 1]?.right ??
+                stripRect.left;
             return {
                 apply(layoutToChange) {
                     return moveTab(layoutToChange, {
@@ -916,12 +1027,13 @@ export const VirTabHost = defineAppElement<{
                     stripMenuTabId: findOverflowTabId(event),
                 });
             }
+            const viraTabs = readStripTabs({
+                host,
+                tabIds,
+                tabDisplays: inputs.tabs,
+                layoutTabs: layout.tabs,
+            });
             function renderTabs() {
-                const viraTabs = readStripTabs({
-                    tabIds,
-                    tabDisplays: inputs.tabs,
-                    layoutTabs: layout.tabs,
-                });
                 return html`
                     <div
                         class="strip-tabs"
@@ -934,8 +1046,8 @@ export const VirTabHost = defineAppElement<{
                         })}
                         ${listen('dragstart', (event) => {
                             /**
-                             * Each tab is a link, and the browser's own link drag would cancel the
-                             * pointer events the tab drag runs on.
+                             * Each tab is a link, and the browser's own link drag would cancel the pointer
+                             * events the tab drag runs on.
                              */
                             event.preventDefault();
                         })}
@@ -954,9 +1066,8 @@ export const VirTabHost = defineAppElement<{
                                 ${listen('mousedown', onStripPress)}
                                 ${listen('pointerdown', (event) => {
                                     /**
-                                     * Only touches: a touch's long press opens the menu from
-                                     * `pointerdown`, and a mouse's tab drag needs this event to
-                                     * reach the strip.
+                                     * Only touches: a touch's long press opens the menu from `pointerdown`, and a
+                                     * mouse's tab drag needs this event to reach the strip.
                                      */
                                     if (event.pointerType === 'touch') {
                                         onStripPress(event);
@@ -1023,11 +1134,8 @@ export const VirTabHost = defineAppElement<{
                 <div class="strip">
                     ${guard(
                         [
-                            tabIds,
-                            inputs.tabs,
-                            layout.tabs,
+                            viraTabs,
                             displayedTabId,
-                            inputs.isMobile,
                             stripMenuEntries,
                             ...newTabMenuKey,
                         ],
@@ -1214,6 +1322,19 @@ export const VirTabHost = defineAppElement<{
             if (!split) {
                 return renderGroup(nodeId, flexGrow);
             }
+            const cachedDividers = state.dividerBindings.get(split);
+            const dividers =
+                cachedDividers?.splitId === nodeId
+                    ? cachedDividers.bindings
+                    : split.childIds.map((unusedChildId, index) => {
+                          return index ? renderDivider(nodeId, index - 1, split) : nothing;
+                      });
+            if (dividers !== cachedDividers?.bindings) {
+                state.dividerBindings.set(split, {
+                    splitId: nodeId,
+                    bindings: dividers,
+                });
+            }
             const sizes = state.resizing?.splitId === nodeId ? state.resizing.sizes : split.sizes;
             const isColumn = split.direction === SplitDirection.Column;
             return html`
@@ -1226,8 +1347,7 @@ export const VirTabHost = defineAppElement<{
                 >
                     ${split.childIds.map((childId, index) => {
                         return html`
-                            ${index ? renderDivider(nodeId, index - 1, split) : nothing}
-                            ${renderNode(childId, sizes[index] ?? 1)}
+                            ${dividers[index]} ${renderNode(childId, sizes[index] ?? 1)}
                         `;
                     })}
                 </div>

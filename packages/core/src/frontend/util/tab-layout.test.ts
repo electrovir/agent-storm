@@ -26,6 +26,7 @@ import {
     moveTab,
     renameTab,
     resizeSplit,
+    selectNeighborTab,
     selectTab,
     showTabKind,
     splitTab,
@@ -901,6 +902,95 @@ describe(findMobileDisplayedTabId.name, () => {
                 (tabId) => tabId === 'a',
             ),
             'a',
+        );
+    });
+});
+
+describe(selectNeighborTab.name, () => {
+    function switchTab({
+        tabId,
+        offset,
+        isMobile,
+    }: Readonly<{tabId: string; offset: number; isMobile: boolean}>) {
+        const layout = createTabLayout([
+            [
+                createTab('a'),
+                createTab('unavailable'),
+                createTab('b'),
+            ],
+            [
+                createTab('c'),
+            ],
+        ]);
+        return findActiveTabId(
+            selectNeighborTab(selectTab(layout, tabId), {
+                tabId,
+                offset,
+                isAvailable(id) {
+                    return id !== 'unavailable';
+                },
+                isMobile,
+            }),
+        );
+    }
+
+    it('skips unavailable tabs and wraps around within a split', () => {
+        assert.deepEquals(
+            [
+                switchTab({
+                    tabId: 'a',
+                    offset: 1,
+                    isMobile: false,
+                }),
+                switchTab({
+                    tabId: 'b',
+                    offset: 1,
+                    isMobile: false,
+                }),
+                switchTab({
+                    tabId: 'a',
+                    offset: -1,
+                    isMobile: false,
+                }),
+            ],
+            [
+                'b',
+                'a',
+                'b',
+            ],
+        );
+    });
+
+    it('stops checking availability at the next visible tab', () => {
+        const layout = createTabLayout([
+            [
+                createTab('a'),
+                createTab('unavailable'),
+                createTab('b'),
+                createTab('later'),
+            ],
+        ]);
+        const selected = selectNeighborTab(layout, {
+            tabId: 'a',
+            offset: 1,
+            isAvailable(id) {
+                assert.notStrictEquals(id, 'later');
+                return id !== 'unavailable';
+            },
+            isMobile: false,
+        });
+
+        assert.strictEquals(findActiveTabId(selected), 'b');
+    });
+
+    it("runs through every split's tabs on mobile", () => {
+        assert.strictEquals(
+            switchTab({
+                tabId: 'b',
+                offset: 1,
+                isMobile: true,
+            }),
+            'c',
         );
     });
 });
