@@ -1,7 +1,8 @@
 // cspell:word freelist
 import {check} from '@augment-vir/assert';
-import {getObjectTypedEntries} from '@augment-vir/common';
+import {getObjectTypedEntries, removeDuplicates} from '@augment-vir/common';
 import {ThreadItemKind} from '../build-api.js';
+import {stripClaudeTranscriptImages} from './claude-session-store.js';
 import {type PrismaClient} from './generated/client.js';
 
 /** Whether trimming a thread deletes its items of each kind. The conversation itself stays. */
@@ -29,8 +30,8 @@ const trimmedItemKinds = getObjectTypedEntries(isTrimmedItemKind)
 
 /**
  * Shrinks threads archived before `archivedBefore` down to their conversation by deleting their
- * tool items. The provider's saved session stays, so the thread still resumes with its full
- * history.
+ * tool items, and removes the images from their Claude sessions. The provider's saved session
+ * stays, so the thread still resumes with its full history, minus those images.
  */
 export async function trimArchivedThreads({
     prismaClient,
@@ -62,9 +63,6 @@ export async function trimArchivedThreads({
     )
         .map((thread) => thread.id)
         .filter((threadId) => !isThreadInUse(threadId));
-    if (!threadIds.length) {
-        return;
-    }
     await prismaClient.threadItem.deleteMany({
         where: {
             threadId: {
@@ -75,7 +73,71 @@ export async function trimArchivedThreads({
             },
         },
     });
+    await stripClaudeTranscriptImages({
+        prismaClient,
+        sessionIds: await findArchivedImageSessionIds({
+            prismaClient,
+            archivedBefore,
+            isThreadInUse,
+        }),
+    });
     await reclaimFreePages(prismaClient);
+}
+
+/**
+ * The Claude sessions holding images whose every thread was archived before `archivedBefore`. A
+ * session can belong to more than one thread, such as a fork, and one still in use keeps its
+ * images.
+ */
+async function findArchivedImageSessionIds({
+    prismaClient,
+    archivedBefore,
+    isThreadInUse,
+}: Readonly<{
+    prismaClient: PrismaClient;
+    archivedBefore: Date;
+    isThreadInUse(threadId: string): boolean;
+}>) {
+    /** Read through the images, since scanning every transcript entry reads gigabytes. */
+    const images = await prismaClient.claudeTranscriptImage.findMany({
+        select: {
+            entries: {
+                select: {
+                    sessionId: true,
+                },
+            },
+        },
+    });
+    const sessionIds = removeDuplicates(
+        images.flatMap((image) => image.entries.map((entry) => entry.sessionId)),
+    );
+    const threads = sessionIds.length
+        ? await prismaClient.thread.findMany({
+              where: {
+                  providerSessionId: {
+                      in: sessionIds,
+                  },
+              },
+              select: {
+                  id: true,
+                  providerSessionId: true,
+                  deactivatedAt: true,
+              },
+          })
+        : [];
+    return sessionIds.filter((sessionId) => {
+        const sessionThreads = threads.filter((thread) => thread.providerSessionId === sessionId);
+        return (
+            !!sessionThreads.length &&
+            sessionThreads.every((thread) => {
+                return (
+                    thread.deactivatedAt &&
+                    thread.deactivatedAt < archivedBefore &&
+                    !isThreadInUse(thread.id)
+                );
+            })
+        );
+    });
 }
 
 /**

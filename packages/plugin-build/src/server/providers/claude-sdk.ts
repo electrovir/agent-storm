@@ -1,5 +1,5 @@
-import {type SessionStore} from '@anthropic-ai/claude-agent-sdk';
 import {
+    awaitedFind,
     awaitedForEach,
     extractErrorMessage,
     log,
@@ -13,6 +13,7 @@ import {createRequire} from 'node:module';
 import {dirname, join} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {checkValidShape, defineShape, parseJsonWithShape} from 'object-shape-tester';
+import {type ClaudeSessionStore} from '../claude-session-store.js';
 import {
     bundledSdkUrl,
     createClaudeProvider,
@@ -187,7 +188,7 @@ export async function openClaudeSdk({
     tempDir,
 }: Readonly<{
     dataDir: string;
-    sessionStore: SessionStore;
+    sessionStore: ClaudeSessionStore;
     tempDir: string;
 }>) {
     const dir = join(dataDir, 'claude-sdk');

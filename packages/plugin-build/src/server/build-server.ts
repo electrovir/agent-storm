@@ -139,7 +139,7 @@ import {
     removeClaudePlanHome,
     runClaudePlanLogin,
 } from './claude-plan-login.js';
-import {createClaudeSessionStore} from './claude-session-store.js';
+import {createClaudeSessionStore, moveInlineImages} from './claude-session-store.js';
 import {createCliUpdates} from './cli-updates.js';
 import {
     findSharedCodexHome,
@@ -4952,6 +4952,7 @@ export default definePluginServer({
 
         const trimOldArchivedThreads = skipWhileRunning(async () => {
             try {
+                await moveInlineImages(prismaClient);
                 await trimArchivedThreads({
                     prismaClient,
                     archivedBefore: toJsDate(

@@ -1,9 +1,9 @@
 // cspell:word subkeys
-import {type SessionStore} from '@anthropic-ai/claude-agent-sdk';
-import {createArray} from '@augment-vir/common';
+import {createArray, filterMap} from '@augment-vir/common';
 import {isPathInside} from 'agent-storm-util';
 import {mkdir, realpath, writeFile} from 'node:fs/promises';
 import {dirname, join} from 'node:path';
+import {type ClaudeSessionStore} from '../claude-session-store.js';
 
 /**
  * The folder name, inside Claude Code's `projects` folder, that holds the transcripts of sessions
@@ -33,7 +33,7 @@ export async function restoreClaudeTranscript({
     cwd,
     configDir,
 }: Readonly<{
-    sessionStore: Readonly<SessionStore>;
+    sessionStore: Readonly<ClaudeSessionStore>;
     sessionId: string;
     cwd: string;
     /** Claude Code's config folder, `~/.claude` unless `CLAUDE_CONFIG_DIR` moves it. */
@@ -58,24 +58,31 @@ export async function restoreClaudeTranscript({
         return;
     }
     const subagentDir = join(projectDir, sessionId);
-    const subagentFiles = await Promise.all(
-        subpaths.map(async (subpath) => {
-            const path = join(subagentDir, `${subpath}.jsonl`);
+    const subagentPaths = filterMap(
+        subpaths,
+        (subpath) => {
+            return {
+                subpath,
+                path: join(subagentDir, `${subpath}.jsonl`),
+            };
+        },
+        ({path}) => {
             return isPathInside({
                 folder: subagentDir,
                 path,
-            })
-                ? {
-                      path,
-                      entries: await sessionStore.load({
-                          projectKey,
-                          sessionId,
-                          subpath,
-                      }),
-                  }
-                : undefined;
-        }),
+            });
+        },
     );
+    const subagentTranscripts = await sessionStore.loadSubagentTranscripts({
+        sessionId,
+        subpaths: subagentPaths.map(({subpath}) => subpath),
+    });
+    const subagentFiles = subagentPaths.map(({path, subpath}) => {
+        return {
+            path,
+            entries: subagentTranscripts.get(subpath),
+        };
+    });
     await Promise.all(
         [
             {
@@ -84,7 +91,7 @@ export async function restoreClaudeTranscript({
             },
             ...subagentFiles,
         ].map(async (file) => {
-            if (!file?.entries) {
+            if (!file.entries) {
                 return;
             }
             await mkdir(dirname(file.path), {
@@ -93,7 +100,8 @@ export async function restoreClaudeTranscript({
             });
             await writeFile(
                 file.path,
-                file.entries.map((entry) => `${JSON.stringify(entry)}\n`).join(''),
+                /** Not joined: a long session's transcript is past the longest string V8 allows. */
+                file.entries.map((entry) => `${JSON.stringify(entry)}\n`),
                 {
                     mode: 0o600,
                 },

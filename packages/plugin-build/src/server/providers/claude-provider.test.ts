@@ -137,7 +137,13 @@ describe('claude provider plugins', () => {
                 installedOnlyQuery.close();
             }
 
-            const provider = await createClaudeProvider(new InMemorySessionStore());
+            const provider = await createClaudeProvider(
+                Object.assign(new InMemorySessionStore(), {
+                    loadSubagentTranscripts() {
+                        return Promise.resolve(new Map());
+                    },
+                }),
+            );
             assert.deepEquals(
                 selectPluginSkills(
                     await provider.listCommands({

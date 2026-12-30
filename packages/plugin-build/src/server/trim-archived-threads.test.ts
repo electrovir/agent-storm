@@ -1,4 +1,5 @@
 import {assert} from '@augment-vir/assert';
+import {awaitedForEach} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {createUtcFullDate, toJsDate} from 'date-vir';
 import {
@@ -9,6 +10,8 @@ import {
     ThreadStatus,
 } from '../build-api.js';
 import {withBuildDatabase} from './build-database.mock.js';
+import {createClaudeSessionStore} from './claude-session-store.js';
+import {createImageEntry, createStrippedImageEntry} from './claude-session-store.mock.js';
 import {type PrismaClient} from './generated/client.js';
 import {trimArchivedThreads} from './trim-archived-threads.js';
 
@@ -163,6 +166,67 @@ describe(trimArchivedThreads.name, () => {
             ]);
         });
     });
+    it('removes the images from Claude sessions archived before the cutoff', async () => {
+        await withBuildDatabase(async (prismaClient) => {
+            const store = createClaudeSessionStore(prismaClient);
+            await awaitedForEach(
+                [
+                    {
+                        id: 'old',
+                        deactivatedAt: oldDate,
+                    },
+                    {
+                        id: 'active',
+                        deactivatedAt: null,
+                    },
+                ],
+                async ({id, deactivatedAt}) => {
+                    await createThread(prismaClient, {
+                        id,
+                        provider: AiProvider.Claude,
+                        deactivatedAt,
+                    });
+                    await store.append(
+                        {
+                            projectKey: 'project',
+                            sessionId: `${id}-session`,
+                        },
+                        [
+                            createImageEntry(id),
+                        ],
+                    );
+                },
+            );
+            await trimArchivedThreads({
+                prismaClient,
+                archivedBefore,
+                isThreadInUse() {
+                    return false;
+                },
+            });
+
+            assert.deepEquals(
+                [
+                    await store.load({
+                        projectKey: 'project',
+                        sessionId: 'old-session',
+                    }),
+                    await store.load({
+                        projectKey: 'project',
+                        sessionId: 'active-session',
+                    }),
+                ],
+                [
+                    [
+                        createStrippedImageEntry('old'),
+                    ],
+                    [
+                        createImageEntry('active'),
+                    ],
+                ],
+            );
+        });
+    });
     it('keeps the items of an archived thread that is in use', async () => {
         await withBuildDatabase(async (prismaClient) => {
             await createThread(prismaClient, {
@@ -188,6 +252,82 @@ describe(trimArchivedThreads.name, () => {
                 [
                     3,
                     2,
+                ],
+            );
+        });
+    });
+    it('keeps the images of a session that a thread still uses', async () => {
+        await withBuildDatabase(async (prismaClient) => {
+            const store = createClaudeSessionStore(prismaClient);
+            await createThread(prismaClient, {
+                id: 'old',
+                provider: AiProvider.Claude,
+                deactivatedAt: oldDate,
+            });
+            await createThread(prismaClient, {
+                id: 'fork',
+                provider: AiProvider.Claude,
+                deactivatedAt: null,
+            });
+            await createThread(prismaClient, {
+                id: 'old-busy',
+                provider: AiProvider.Claude,
+                deactivatedAt: oldDate,
+            });
+            await prismaClient.thread.update({
+                where: {
+                    id: 'fork',
+                },
+                data: {
+                    providerSessionId: 'old-session',
+                },
+                select: {
+                    id: true,
+                },
+            });
+            await awaitedForEach(
+                [
+                    'old',
+                    'old-busy',
+                ],
+                async (id) => {
+                    await store.append(
+                        {
+                            projectKey: 'project',
+                            sessionId: `${id}-session`,
+                        },
+                        [
+                            createImageEntry(id),
+                        ],
+                    );
+                },
+            );
+            await trimArchivedThreads({
+                prismaClient,
+                archivedBefore,
+                isThreadInUse(threadId) {
+                    return threadId === 'old-busy';
+                },
+            });
+
+            assert.deepEquals(
+                [
+                    await store.load({
+                        projectKey: 'project',
+                        sessionId: 'old-session',
+                    }),
+                    await store.load({
+                        projectKey: 'project',
+                        sessionId: 'old-busy-session',
+                    }),
+                ],
+                [
+                    [
+                        createImageEntry('old'),
+                    ],
+                    [
+                        createImageEntry('old-busy'),
+                    ],
                 ],
             );
         });

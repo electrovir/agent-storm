@@ -205,14 +205,33 @@ model ClaudeTranscriptEntry {
   /// The SDK's idempotency key for the entry, when it has one.
   uuid         String?
   /// The entry's JSON, without the fields stored in `attachmentRecord`.
-  entry        String
-  attachmentId String?
+  entry           String
+  attachmentId    String?
+  /// Whether `entry` may still hold base64 data inline, stored before `images` existed. True only
+  /// until the build server's sweep moves that data into `images`.
+  hasInlineImages Boolean  @default(false)
 
   attachmentRecord ClaudeTranscriptAttachment? @relation(fields: [attachmentId], references: [id])
+  images           ClaudeTranscriptImage[]
 
   @@unique([sessionId, subpath, uuid])
   @@index([sessionId, subpath, order])
   @@index([attachmentId])
+  @@index([hasInlineImages], where: { hasInlineImages: true })
+}
+
+/// Base64 data, such as an image, from Claude transcript entries, stored once however many entries
+/// carry it. Claude Code stores each image a tool reads twice in one entry: in the tool result and
+/// in `toolUseResult`. An entry's JSON holds a token naming the data's hash in its place.
+model ClaudeTranscriptImage {
+  id          String   @id @default(cuid(2))
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @default(now()) @updatedAt
+  data        String
+  /// SHA-256 of `data`, which images are deduped by.
+  contentHash String   @unique
+
+  entries ClaudeTranscriptEntry[]
 }
 
 /// The `attachment` and `rendered` fields of a Claude transcript entry, stored once however many

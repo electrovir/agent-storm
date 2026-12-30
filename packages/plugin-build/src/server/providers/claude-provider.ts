@@ -15,7 +15,6 @@ import {
     type SDKMessage,
     type SdkPluginConfig,
     type SDKUserMessage,
-    type SessionStore,
 } from '@anthropic-ai/claude-agent-sdk';
 import {assert, check, waitUntil} from '@augment-vir/assert';
 import {
@@ -62,6 +61,7 @@ import {
     type AgentToolConnection,
 } from '../agent-tool-server.js';
 import {providerAuthEnvNames} from '../auth-method-store.js';
+import {type ClaudeSessionStore} from '../claude-session-store.js';
 import {
     classifyClaudeCommands,
     dispatchClaudeSkillMentions,
@@ -881,7 +881,7 @@ function createApprovalKey(toolName: string, input: Readonly<Record<string, unkn
  * first. Supervised asks before every tool that isn't read-only.
  */
 export async function createClaudeProvider(
-    sessionStore: SessionStore,
+    sessionStore: ClaudeSessionStore,
     sdkUrl = bundledSdkUrl,
 ): Promise<ProviderAdapter> {
     const {query, forkSession}: typeof import('@anthropic-ai/claude-agent-sdk') = await import(

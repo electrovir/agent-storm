@@ -51,7 +51,11 @@ describe(openClaudeSdk.name, () => {
             );
             const sdk = await openClaudeSdk({
                 dataDir,
-                sessionStore: new InMemorySessionStore(),
+                sessionStore: Object.assign(new InMemorySessionStore(), {
+                    loadSubagentTranscripts() {
+                        return Promise.resolve(new Map());
+                    },
+                }),
                 tempDir: dataDir,
             });
 
