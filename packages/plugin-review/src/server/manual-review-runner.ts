@@ -13,6 +13,7 @@ import {
     manualReviewSkillDir,
     manualReviewStatePath,
     readManualReviewFile,
+    readReviewEntryAuthor,
     readReviewTrust,
 } from 'agent-storm-util';
 import {convertDuration, type AnyDuration} from 'date-vir';
@@ -180,9 +181,10 @@ async function findReviewSubject({
         };
     }
     const entry = await findReviewEntry(ref);
-    if (entry?.author && entry.prUrl) {
+    const entryAuthor = entry && readReviewEntryAuthor(entry);
+    if (entryAuthor && entry.prUrl) {
         return {
-            author: entry.author,
+            author: entryAuthor,
             url: entry.prUrl,
             originFolder: entry.originFolder,
             entry,
@@ -257,6 +259,7 @@ export function toStoredReviewEntry({
         headSha: state.headSha || entry?.headSha,
         folder: state.copyPath || entry?.folder,
         author,
+        authorPrNumber: author ? state.prNumber : undefined,
         originFolder,
         failedVerdict: state.status === ReviewStatus.PostFailed ? verdict : undefined,
         comments:

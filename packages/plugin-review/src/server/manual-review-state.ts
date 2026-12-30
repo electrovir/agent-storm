@@ -81,6 +81,8 @@ export const manualReviewEntryShape = defineShape(
             prUrl: '',
             /** The login of whoever opened the PR. */
             author: '',
+            /** The PR `author` opened. An earlier PR's when the skill moved the entry on. */
+            authorPrNumber: 0,
             /** The Build folder the review was started from, for a review of its checked-out branch. */
             originFolder: '',
             /** Only while `status` is `postFailed`: the verdict whose post failed. */

@@ -14,6 +14,7 @@ import {
     combineReviewerQueues,
     organizeAssigneeQueue,
     organizeReviewQueue,
+    recordReviewPr,
     toReviewers,
     toViewerReviewRequests,
     type RawReviewPr,
@@ -594,6 +595,95 @@ describe(combineReviewerQueues.name, () => {
                     reviewed.url,
                 ],
             ],
+        );
+    });
+});
+
+describe(recordReviewPr.name, () => {
+    const pullRequest = {
+        number: 12,
+        url: 'https://github.com/owner/repo/pull/12',
+        author: 'alice',
+    };
+    const recorded = {
+        prNumber: 12,
+        prUrl: pullRequest.url,
+        author: 'alice',
+        authorPrNumber: 12,
+    };
+
+    it('creates an entry for a PR that has none, which its review folder trust needs', () => {
+        assert.deepEquals(
+            recordReviewPr({
+                stored: undefined,
+                pullRequest,
+            }),
+            recorded,
+        );
+    });
+
+    it("adds the PR to a review's entry recorded without it", () => {
+        assert.deepEquals(
+            recordReviewPr({
+                stored: {
+                    status: 'approved',
+                    comments: [],
+                },
+                pullRequest,
+            }),
+            {
+                status: 'approved',
+                comments: [],
+                ...recorded,
+            },
+        );
+    });
+
+    it("replaces an author recorded for the branch's earlier PR", () => {
+        assert.deepEquals(
+            recordReviewPr({
+                stored: {
+                    status: 'started',
+                    prNumber: 12,
+                    author: 'bob',
+                    authorPrNumber: 7,
+                },
+                pullRequest,
+            }),
+            {
+                status: 'started',
+                ...recorded,
+            },
+        );
+    });
+
+    it("replaces an earlier PR's entry from the same branch that only recorded its PR", () => {
+        assert.deepEquals(
+            recordReviewPr({
+                stored: {
+                    prNumber: 7,
+                    prUrl: 'https://github.com/owner/repo/pull/7',
+                    author: 'bob',
+                    authorPrNumber: 7,
+                },
+                pullRequest,
+            }),
+            recorded,
+        );
+    });
+
+    it("leaves an earlier PR's review from the same branch alone", () => {
+        const stored = {
+            status: 'approved',
+            prNumber: 7,
+            author: 'bob',
+        };
+        assert.deepEquals(
+            recordReviewPr({
+                stored,
+                pullRequest,
+            }),
+            stored,
         );
     });
 });

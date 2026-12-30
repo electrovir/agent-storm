@@ -158,8 +158,29 @@ export function findFolderRefusal({
 const reviewTrustEntryShape = defineShape({
     prNumber: 0,
     author: optionalShape(''),
+    authorPrNumber: optionalShape(0),
     originFolder: optionalShape(''),
 });
+
+/**
+ * The author a manual review's state entry records for its PR. Empty when the entry's author was
+ * recorded for an earlier PR from the same branch, which the skill leaves in place when it moves
+ * the entry on to the branch's next PR. Entries recorded before `authorPrNumber` existed count as
+ * the PR's own.
+ *
+ * @category Util
+ */
+export function readReviewEntryAuthor(
+    entry: Readonly<{
+        prNumber?: number | undefined;
+        author?: string | undefined;
+        authorPrNumber?: number | undefined;
+    }>,
+) {
+    return entry.authorPrNumber == undefined || entry.authorPrNumber === entry.prNumber
+        ? entry.author || ''
+        : '';
+}
 
 /**
  * The PR whose review copy holds `folder`. `undefined` when `folder` isn't in a review copy.
@@ -223,7 +244,7 @@ export async function findFolderTrust({
     const trust = await readReviewTrust({
         owner: pullRequest.owner,
         repoName: pullRequest.repoName,
-        author: review.entry.author || '',
+        author: readReviewEntryAuthor(review.entry),
         originFolder: review.entry.originFolder,
         trustedFolders,
         readReviewSources,

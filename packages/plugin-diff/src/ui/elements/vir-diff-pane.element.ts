@@ -15,7 +15,7 @@ import {
     spinAnimationCss,
     spinKeyframesCss,
 } from '@agent-storm/core/frontend';
-import {VirReviewFolderTrust} from '@agent-storm/plugin-review';
+import {VirReviewFolderTrust, readReviewFolderTrust} from '@agent-storm/plugin-review';
 import {extractErrorMessage, getObjectTypedKeys, pickObjectKeys} from '@augment-vir/common';
 import {colorCss} from '@electrovir/color';
 import {HttpMethod} from '@rest-vir/api';
@@ -125,18 +125,23 @@ export const VirDiffPane = defineAppElement<{
              */
             folderTrust: asyncProp({
                 async updateCallback({folder}: Readonly<{folder: string}>) {
-                    return pickObjectKeys(
-                        await fetchApi(folderSettingsEndpoint, HttpMethod.Post, {
-                            requestData: {
-                                folder,
-                            },
-                        }),
-                        [
-                            'trustedFolder',
-                            'refusedFolder',
-                            'reviewPullRequest',
-                        ],
-                    );
+                    return await readReviewFolderTrust({
+                        folder,
+                        async readFolderTrust() {
+                            return pickObjectKeys(
+                                await fetchApi(folderSettingsEndpoint, HttpMethod.Post, {
+                                    requestData: {
+                                        folder,
+                                    },
+                                }),
+                                [
+                                    'trustedFolder',
+                                    'refusedFolder',
+                                    'reviewPullRequest',
+                                ],
+                            );
+                        },
+                    });
                 },
             }),
             /** The untrusted folder whose trust modal the user closed. */

@@ -11,7 +11,7 @@ import {
     VirFolderTrust,
     type AppContext,
 } from '@agent-storm/core/frontend';
-import {VirReviewFolderTrust} from '@agent-storm/plugin-review';
+import {readReviewFolderTrust, VirReviewFolderTrust} from '@agent-storm/plugin-review';
 import {
     createCuid2,
     extractErrorMessage,
@@ -545,9 +545,14 @@ export const VirAiChat = defineAppElement<{
                     trustedFolder: string | undefined;
                     refusedFolder: string | undefined;
                 }>) {
-                    const response = await fetchApi(folderSettingsEndpoint, HttpMethod.Post, {
-                        requestData: {
-                            folder,
+                    const response = await readReviewFolderTrust({
+                        folder,
+                        async readFolderTrust() {
+                            return await fetchApi(folderSettingsEndpoint, HttpMethod.Post, {
+                                requestData: {
+                                    folder,
+                                },
+                            });
                         },
                     });
                     const files = response.files.filter((file) => file.contentHash);
