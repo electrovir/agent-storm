@@ -1,6 +1,7 @@
 export * from './folder-deletion.js';
 export * from './folder-trust.js';
 export * from './git-command.js';
+export * from './http-retry-after.js';
 export * from './manual-review-file.js';
 export * from './migrate-sqlite.js';
 export * from './paths.js';
