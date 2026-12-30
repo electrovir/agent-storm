@@ -43,6 +43,7 @@ import {createCodexMcpConfig, createCodexMcpControl} from './codex-mcp.js';
 import {
     codexVariantsByCapability,
     findLegacyCodexModelIds,
+    findSmallestCodexModelId,
     parseCodexModelId,
 } from './codex-models.js';
 import {customProviderUrlEnvName, startCodexRpc, type CodexRpc} from './codex-rpc.js';
@@ -569,7 +570,15 @@ export const codexProvider: ProviderAdapter = {
             await logInWithApiKey(rpc, apiKey);
             const threadResponse = await rpc.request('thread/start', {
                 cwd,
-                model: model || null,
+                /** A custom provider's relay can't run Codex's own models. */
+                model:
+                    (env?.[customProviderUrlEnvName]
+                        ? undefined
+                        : findSmallestCodexModelId(
+                              (await readCodexModels(rpc)).map((listed) => listed.model),
+                          )) ||
+                    model ||
+                    null,
                 ephemeral: true,
             });
             assertValidShape(threadResponse, threadResponseShape);
@@ -950,8 +959,8 @@ export const codexProvider: ProviderAdapter = {
                           ...threadOptions,
                           threadId: providerSessionId,
                           /**
-                           * Codex otherwise answers with the thread's whole history on one stdout
-                           * line, which a long thread grows past the pty daemon's line limit.
+                           * Codex otherwise answers with the thread's whole history on one stdout line,
+                           * which a long thread grows past the pty daemon's line limit.
                            */
                           excludeTurns: true,
                       }

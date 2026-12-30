@@ -217,6 +217,27 @@ function findConfigOption({
         : undefined;
 }
 
+/**
+ * Antigravity's low-cost model variants, cheapest first. Helium costs the same per token as
+ * Hydrogen but writes fewer output tokens.
+ */
+const smallAntigravityVariants = [
+    'helium',
+    'hydrogen',
+];
+
+/**
+ * The cheapest of the login's models `modelIds`, for a small job like a thread title. Undefined
+ * when it has none of `smallAntigravityVariants`.
+ */
+function findSmallAntigravityModel(modelIds: ReadonlyArray<string>) {
+    return smallAntigravityVariants
+        .map((variant) => {
+            return modelIds.find((id) => id.endsWith(`-${variant}`));
+        })
+        .find((id) => id != undefined);
+}
+
 /** Answers every request Agent Storm doesn't handle, declining a permission request. */
 function declineRequest(method: string): Promise<unknown> {
     if (method === 'session/request_permission') {
@@ -496,12 +517,19 @@ export function createAntigravityProvider({dataDir}: Readonly<{dataDir: string}>
                         reply.text += params.update.content.text;
                     }
                 },
-                async use({rpc, sessionId, exit}) {
-                    if (model) {
+                async use({rpc, sessionId, settings, exit}) {
+                    const titleModel =
+                        findSmallAntigravityModel(
+                            findConfigOption({
+                                configOptions: readConfigOptions(settings.configOptions),
+                                id: 'model',
+                            })?.values.map(({value}) => value) || [],
+                        ) || model;
+                    if (titleModel) {
                         await rpc.request('session/set_config_option', {
                             sessionId,
                             configId: 'model',
-                            value: model,
+                            value: titleModel,
                         });
                     }
                     /** Not every model has a low thinking level. */

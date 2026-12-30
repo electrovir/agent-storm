@@ -3,6 +3,7 @@ import {describe, it} from '@augment-vir/test';
 import {
     codexVariantsByCapability,
     findLegacyCodexModelIds,
+    findSmallestCodexModelId,
     parseCodexModelId,
 } from './codex-models.js';
 import {sortModelsByCapability} from './model-capability.js';
@@ -71,6 +72,29 @@ describe('codex model ranking', () => {
                 'gpt-6-sol',
                 'gpt-6.1-luna',
             ],
+        );
+    });
+});
+
+describe(findSmallestCodexModelId.name, () => {
+    it('picks the newest model of the least capable variant', () => {
+        assert.strictEquals(
+            findSmallestCodexModelId([
+                'gpt-6.3-astra',
+                'gpt-6.1-terra',
+                'gpt-6-luna',
+                'gpt-5.6-luna',
+            ]),
+            'gpt-6-luna',
+        );
+    });
+    it('skips ids without a known variant', () => {
+        assert.strictEquals(
+            findSmallestCodexModelId([
+                'gpt-5.5',
+                'gpt-6.1-terra',
+            ]),
+            'gpt-6.1-terra',
         );
     });
 });

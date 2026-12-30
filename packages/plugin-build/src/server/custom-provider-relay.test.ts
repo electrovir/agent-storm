@@ -1,5 +1,7 @@
 import {assert} from '@augment-vir/assert';
+import {awaitedBlockingMap} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
+import {convertDuration} from 'date-vir';
 import {mkdtemp, rm} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {tmpdir} from 'node:os';
@@ -10,9 +12,12 @@ import {startCustomProviderRelay} from './custom-provider-relay.js';
 
 /**
  * Starts a local server standing in for a custom provider, recording each request it gets. It
- * answers the first `rateLimitedCount` requests with a 429.
+ * answers the first `rateLimitedCount` requests with a 429, with `retryAfter` as its header.
  */
-async function startUpstream({rateLimitedCount}: Readonly<{rateLimitedCount: number}>) {
+async function startUpstream({
+    rateLimitedCount,
+    retryAfter,
+}: Readonly<{rateLimitedCount: number; retryAfter?: string | undefined}>) {
     const requests: {url: string; authorization: string | undefined; body: unknown}[] = [];
     const httpServer = createServer(async (request, response) => {
         requests.push({
@@ -21,7 +26,16 @@ async function startUpstream({rateLimitedCount}: Readonly<{rateLimitedCount: num
             body: JSON.parse((await buffer(request)).toString('utf8')),
         });
         if (requests.length <= rateLimitedCount) {
-            response.writeHead(429).end('busy');
+            response
+                .writeHead(
+                    429,
+                    retryAfter
+                        ? {
+                              'retry-after': retryAfter,
+                          }
+                        : undefined,
+                )
+                .end('busy');
             return;
         }
         response
@@ -229,6 +243,86 @@ describe(startCustomProviderRelay.name, () => {
                             status: 201,
                             body: '{"id":"response-1"}',
                             requestCount: 2,
+                        },
+                    );
+                },
+            });
+        } finally {
+            await upstream.close();
+        }
+    });
+
+    it('passes a long rate limit on and holds only the key it applies to', async () => {
+        const upstream = await startUpstream({
+            rateLimitedCount: 1,
+            retryAfter: '3600',
+        });
+        try {
+            await withRelay({
+                customProviders: [
+                    {
+                        ...baseProvider,
+                        baseUrl: upstream.baseUrl,
+                    },
+                ],
+                async callback({relay}) {
+                    const responses = await awaitedBlockingMap(
+                        [
+                            'first-key',
+                            'first-key',
+                            'second-key',
+                        ],
+                        async (key) => {
+                            const response = await fetch(
+                                `${relay.buildBaseUrl(baseProvider.id)}/responses`,
+                                {
+                                    method: 'POST',
+                                    headers: {
+                                        authorization: `Bearer ${key}`,
+                                    },
+                                    body: '{"model": "gpt-oss-120b"}',
+                                },
+                            );
+                            return {
+                                status: response.status,
+                                isRetryLater:
+                                    Number(response.headers.get('retry-after')) >
+                                    convertDuration(
+                                        {
+                                            minutes: 30,
+                                        },
+                                        {
+                                            seconds: true,
+                                        },
+                                    ).seconds,
+                            };
+                        },
+                    );
+
+                    assert.deepEquals(
+                        {
+                            responses,
+                            requestKeys: upstream.requests.map(({authorization}) => authorization),
+                        },
+                        {
+                            responses: [
+                                {
+                                    status: 429,
+                                    isRetryLater: true,
+                                },
+                                {
+                                    status: 429,
+                                    isRetryLater: true,
+                                },
+                                {
+                                    status: 201,
+                                    isRetryLater: false,
+                                },
+                            ],
+                            requestKeys: [
+                                'Bearer first-key',
+                                'Bearer second-key',
+                            ],
                         },
                     );
                 },

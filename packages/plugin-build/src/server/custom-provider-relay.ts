@@ -1,17 +1,13 @@
 import {check} from '@augment-vir/assert';
-import {
-    getObjectTypedKeys,
-    HttpStatus,
-    log,
-    typedObjectFromEntries,
-    wait,
-} from '@augment-vir/common';
-import {writeFileAtomically} from 'agent-storm-util';
+import {getObjectTypedKeys, HttpStatus, log, typedObjectFromEntries} from '@augment-vir/common';
+import {readRetryAfterResumeAtMs, writeFileAtomically} from 'agent-storm-util';
+import {convertDuration, type AnyDuration} from 'date-vir';
 import {readFile} from 'node:fs/promises';
 import {createServer, type IncomingHttpHeaders, type Server} from 'node:http';
 import {Readable} from 'node:stream';
 import {buffer} from 'node:stream/consumers';
 import {pipeline} from 'node:stream/promises';
+import {setTimeout as waitForRetry} from 'node:timers/promises';
 import {checkValidShape} from 'object-shape-tester';
 import {type CustomProvider} from '../build-api.js';
 import {extractFetchErrorMessage} from './custom-provider-models.js';
@@ -80,38 +76,10 @@ function addExtraBody({body, extraBodyJson}: Readonly<{body: Buffer; extraBodyJs
 /** How many times the relay sends a request again after the provider answers it with a 429. */
 const maxRateLimitRetries = 6;
 
-/**
- * `fetch`, sending the request again after a 429, with a wait that doubles each time. Serverless
- * hosts answer 429 while they're busy, and Codex never retries a 429 from a custom provider. The
- * return type is annotated because the function is recursive.
- */
-async function fetchRetryingRateLimits({
-    url,
-    init,
-    retryCount,
-}: Readonly<{
-    url: string;
-    init: Readonly<RequestInit>;
-    retryCount: number;
-}>): Promise<Response> {
-    const response = await fetch(url, init);
-    if (response.status !== HttpStatus.TooManyRequests) {
-        return response;
-    }
-    const reason = await response.text();
-    log.warning(`${url} answered 429 (attempt ${retryCount + 1}): ${reason}`);
-    if (retryCount >= maxRateLimitRetries) {
-        return new Response(reason, response);
-    }
-    await wait({
-        seconds: 2 ** retryCount,
-    });
-    return await fetchRetryingRateLimits({
-        url,
-        init,
-        retryCount: retryCount + 1,
-    });
-}
+/** A request held longer than this looks stuck in Codex, so the 429 is passed on instead. */
+const maxHeldWait = {
+    milliseconds: 120_000,
+} as const satisfies AnyDuration;
 
 async function listenOnLocalhost({httpServer, port}: Readonly<{httpServer: Server; port: number}>) {
     await new Promise<void>((resolve, reject) => {
@@ -140,6 +108,82 @@ export async function startCustomProviderRelay({
      */
     portFilePath: string;
 }>) {
+    const resumeAtByTarget = new Map<string, number>();
+
+    /** Serverless hosts can answer 429 while busy, and Codex doesn't retry custom provider 429s. */
+    async function fetchRetryingRateLimits({
+        target,
+        url,
+        init,
+    }: Readonly<{
+        /** The base URL and API key a rate limit applies to. */
+        target: string;
+        url: string;
+        init: Readonly<RequestInit & {signal: AbortSignal}>;
+    }>) {
+        for (let retryCount = 0; ; retryCount++) {
+            for (;;) {
+                const remaining = {
+                    milliseconds: (resumeAtByTarget.get(target) ?? 0) - Date.now(),
+                } satisfies AnyDuration;
+                if (remaining.milliseconds <= 0) {
+                    break;
+                } else if (remaining.milliseconds > maxHeldWait.milliseconds) {
+                    return new Response('The custom provider is rate limited.', {
+                        status: HttpStatus.TooManyRequests,
+                        headers: {
+                            'retry-after': `${Math.ceil(
+                                convertDuration(remaining, {
+                                    seconds: true,
+                                }).seconds,
+                            )}`,
+                        },
+                    });
+                }
+                await waitForRetry(remaining.milliseconds, undefined, {
+                    signal: init.signal,
+                });
+            }
+
+            init.signal.throwIfAborted();
+            const response = await fetch(url, init);
+            if (response.status !== HttpStatus.TooManyRequests) {
+                return response;
+            }
+
+            const now = Date.now();
+            resumeAtByTarget.forEach((resumeAt, heldTarget) => {
+                if (resumeAt <= now) {
+                    resumeAtByTarget.delete(heldTarget);
+                }
+            });
+            resumeAtByTarget.set(
+                target,
+                Math.max(
+                    resumeAtByTarget.get(target) ?? 0,
+                    readRetryAfterResumeAtMs(response.headers.get('retry-after')) ?? 0,
+                    now +
+                        convertDuration(
+                            {
+                                seconds: 2 ** retryCount,
+                            },
+                            {
+                                milliseconds: true,
+                            },
+                        ).milliseconds,
+                ),
+            );
+            log.warning(`A custom provider answered HTTP 429 (attempt ${retryCount + 1}).`);
+            if (
+                retryCount >= maxRateLimitRetries ||
+                (resumeAtByTarget.get(target) ?? 0) - now > maxHeldWait.milliseconds
+            ) {
+                return response;
+            }
+            await response.body?.cancel();
+        }
+    }
+
     const httpServer = createServer(async (request, response) => {
         const abortController = new AbortController();
         response.on('close', () => abortController.abort());
@@ -159,6 +203,10 @@ export async function startCustomProviderRelay({
             }
             const body = await buffer(request);
             const upstream = await fetchRetryingRateLimits({
+                target: JSON.stringify([
+                    customProvider.baseUrl,
+                    request.headers.authorization,
+                ]),
                 url: `${customProvider.baseUrl}/${pathParts.join('/')}${requestUrl.search}`,
                 init: {
                     method: request.method || 'GET',
@@ -173,7 +221,6 @@ export async function startCustomProviderRelay({
                         : null,
                     signal: abortController.signal,
                 },
-                retryCount: 0,
             });
             response.writeHead(
                 upstream.status,

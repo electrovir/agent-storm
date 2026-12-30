@@ -45,6 +45,21 @@ export function findLegacyCodexModelIds(modelIds: ReadonlyArray<string>) {
 }
 
 /**
+ * The newest model of the least capable variant in `modelIds`, for a small job like a thread title.
+ * Undefined when no id has a variant in `codexVariantsByCapability`.
+ */
+export function findSmallestCodexModelId(modelIds: ReadonlyArray<string>) {
+    const legacyModelIds = findLegacyCodexModelIds(modelIds);
+    const currentModelIds = modelIds.filter((id) => !legacyModelIds.includes(id));
+    return codexVariantsByCapability
+        .toReversed()
+        .map((variant) => {
+            return currentModelIds.find((id) => parseCodexModelId(id)?.variant === variant);
+        })
+        .find((id) => id != undefined);
+}
+
+/**
  * Codex's model variants from most to least capable, going by Codex's own model descriptions. Codex
  * itself lists its models in an unrelated priority order.
  */
