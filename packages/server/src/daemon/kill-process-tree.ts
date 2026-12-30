@@ -104,13 +104,13 @@ export function killProcessTree(
         /**
          * The pid that must currently own `rootPid`, or nothing is killed.
          *
-         * A pane's pid is stored for as long as the pane exists, but the process behind it can be
-         * gone long before any teardown runs — node-pty's exit event only fires once the master
-         * stream produces EIO, and on macOS that stream sometimes stays quiet (the same gap
-         * `sweepDeadPanes` exists to cover). macOS then hands that pid to something else, and
-         * killing it walks the tree of an unrelated process and takes its children with it. Every
-         * pane's shell is forked directly by the daemon, so requiring the daemon as the parent
-         * distinguishes the real pane from a stranger wearing its pid.
+         * A pane's pid is stored for as long as the pane exists, but the process behind it can be gone
+         * long before any teardown runs — node-pty's exit event only fires once the master stream
+         * produces EIO, and on macOS that stream sometimes stays quiet (the same gap `sweepDeadPanes`
+         * exists to cover). macOS then hands that pid to something else, and killing it walks the tree
+         * of an unrelated process and takes its children with it. Every pane's shell is forked directly
+         * by the daemon, so requiring the daemon as the parent distinguishes the real pane from a
+         * stranger wearing its pid.
          */
         expectedParentPid: number;
         immediate?: boolean | undefined;

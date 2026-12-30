@@ -40,10 +40,10 @@
         "agent-storm-util": "^0.14.0",
         "date-vir": "^9.4.1",
         "element-vir": "^27.0.2",
-        "manual-review": "^1.0.0",
+        "manual-review": "^1.0.1",
         "object-shape-tester": "^6.15.3",
         "theme-vir": "^29.0.3",
-        "vira": "^33.20.0"
+        "vira": "^33.22.1"
     },
     "devDependencies": {
         "@augment-vir/test": "^32.10.0",

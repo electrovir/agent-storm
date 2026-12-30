@@ -262,8 +262,8 @@ export const VirLinearStage = defineAppElement<{
                     })}
                         ${listen(VirLinearIssueRows.events.issueSelected, (event) => {
                             /**
-                             * The rows keep their edits only while mounted, so reload the list
-                             * before leaving it.
+                             * The rows keep their edits only while mounted, so reload the list before
+                             * leaving it.
                              */
                             refreshList();
                             openIssue(event.detail);

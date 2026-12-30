@@ -41,9 +41,9 @@ export const VirReviewPane = defineAppElement<{
             refreshPollHandle: setInterval(
                 async () => {
                     /**
-                     * The server caches the PR, so without this a comment posted outside this pane
-                     * (on github.com or by a manual review) never shows up. A hidden pane skips the
-                     * poll to spare GitHub's rate limit.
+                     * The server caches the PR, so without this a comment posted outside this pane (on
+                     * github.com or by a manual review) never shows up. A hidden pane skips the poll to
+                     * spare GitHub's rate limit.
                      */
                     const {pullRequest, prReviews} = host.instanceInputs;
                     if (

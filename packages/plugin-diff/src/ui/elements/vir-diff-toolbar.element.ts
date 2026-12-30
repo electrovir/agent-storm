@@ -283,10 +283,7 @@ export const VirDiffToolbar = defineAppElement<{
                         icon: whitespaceIcon,
                         buttonSize,
                         buttonEmphasis: ViraEmphasis.Subtle,
-                        /**
-                         * Lit up while whitespace changes are showing, since hiding them is the
-                         * default.
-                         */
+                        /** Lit up while whitespace changes are showing, since hiding them is the default. */
                         color: inputs.diffSettings.hideWhitespace
                             ? ViraColorVariant.Plain
                             : ViraColorVariant.Info,

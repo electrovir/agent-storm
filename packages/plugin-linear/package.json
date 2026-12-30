@@ -40,7 +40,7 @@
         "date-vir": "^9.4.1",
         "element-vir": "^27.0.2",
         "object-shape-tester": "^6.15.3",
-        "vira": "^33.20.0"
+        "vira": "^33.22.1"
     },
     "devDependencies": {
         "@augment-vir/test": "^32.10.0",

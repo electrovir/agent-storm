@@ -157,8 +157,8 @@ export const VirSidebarSearch = defineAppElement<{
                             : await waitForPointerEnd(pressedPointerId);
                     if (pointerEnd?.type === 'pointerup') {
                         /**
-                         * A click fires right after the release, in the same task, so a timer
-                         * started on release runs after the click has been seen.
+                         * A click fires right after the release, in the same task, so a timer started on
+                         * release runs after the click has been seen.
                          */
                         await wait({
                             milliseconds: 0,

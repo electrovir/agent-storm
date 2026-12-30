@@ -89,14 +89,11 @@ export type SettingsSectionContribution<Details = undefined> = Readonly<{
         /** The settings shown as rows built from their schemas, in order. */
         schemaKeys: ReadonlyArray<SchemaSettingKey>;
         /**
-         * The section only changes settings each account owns, so a member sees it too. Omitted,
-         * only an admin does.
+         * The section only changes settings each account owns, so a member sees it too. Omitted, only
+         * an admin does.
          */
         isPerAccount: boolean;
-        /**
-         * What the page's "Restore defaults" button checks and does. Omitted, it restores
-         * `schemaKeys`.
-         */
+        /** What the page's "Restore defaults" button checks and does. Omitted, it restores `schemaKeys`. */
         defaults: Readonly<{
             isModified(settings: Readonly<Settings>): boolean;
             restore: ValueUpdate<Settings>;
@@ -108,8 +105,8 @@ export type SettingsSectionContribution<Details = undefined> = Readonly<{
                 settings: Readonly<Settings>;
                 details: Details | undefined;
                 /**
-                 * The folder picked on the Folders page, undefined for defaults. Only set for
-                 * sections placed on the Folders page.
+                 * The folder picked on the Folders page, undefined for defaults. Only set for sections
+                 * placed on the Folders page.
                  */
                 folder: string | undefined;
                 schemaRows: HtmlInterpolation;
@@ -402,8 +399,8 @@ export type ActivityDefinition<State = undefined> = Readonly<{
         /** Shown after the label once known, like the number of PRs waiting on review. */
         findCount(params: ActivityParams<State>): number | undefined;
         /**
-         * Which of the {@link PaneAttention} values of tabs in the pane groups of `scope`, as passed
-         * to `VirPaneGroup`, mark the activity's tab. Omitted, none do.
+         * Which of the {@link PaneAttention} values of tabs in the pane groups of `scope`, as passed to
+         * `VirPaneGroup`, mark the activity's tab. Omitted, none do.
          */
         findShownPaneAttentions(scope: string | undefined): ReadonlyArray<PaneAttention>;
         /** Where the activity goes when opened with nothing selected: what it last had selected. */
@@ -518,8 +515,8 @@ export type PaneGroupExtension<
         params: Readonly<{
             folder: string;
             /**
-             * Keys this group's tabs in `context.uiLayout`. Differs from `folder` for a scoped
-             * group, such as a Build thread's.
+             * Keys this group's tabs in `context.uiLayout`. Differs from `folder` for a scoped group,
+             * such as a Build thread's.
              */
             layoutKey: string;
             context: AppContext;
@@ -631,15 +628,15 @@ export type PaneDefinition<TabStateShape extends Shape = typeof noTabStateShape>
 }> &
     PartialWithUndefined<{
         /**
-         * Where a folder's first layout puts a tab of this pane. Omitted or undefined, the layout
-         * has none.
+         * Where a folder's first layout puts a tab of this pane. Omitted or undefined, the layout has
+         * none.
          */
         defaultPlacement(
             params: Readonly<SelectFrom<PaneGroupView, {extensionInputs: true}>>,
         ): DefaultTabPlacement | undefined;
         /**
-         * Replaces the tab's `icon`, such as with the tab's own status. The tab strip doesn't
-         * re-render when the pane's data changes, so render an element that watches that data.
+         * Replaces the tab's `icon`, such as with the tab's own status. The tab strip doesn't re-render
+         * when the pane's data changes, so render an element that watches that data.
          */
         renderTabIcon(
             params: Readonly<{
@@ -648,8 +645,8 @@ export type PaneDefinition<TabStateShape extends Shape = typeof noTabStateShape>
             }>,
         ): HtmlInterpolation;
         /**
-         * Replaces `label` on a tab the user hasn't named. Like `renderTabIcon`, render an element
-         * that watches the data the label comes from.
+         * Replaces `label` on a tab the user hasn't named. Like `renderTabIcon`, render an element that
+         * watches the data the label comes from.
          */
         renderTabLabel(
             params: Readonly<{
@@ -658,8 +655,8 @@ export type PaneDefinition<TabStateShape extends Shape = typeof noTabStateShape>
             }>,
         ): HtmlInterpolation;
         /**
-         * Marks what the tab waits on the user for, such as on its activity in the strip left of
-         * the sidebar, whether or not the tab is open.
+         * Marks what the tab waits on the user for, such as on its activity in the strip left of the
+         * sidebar, whether or not the tab is open.
          */
         findAttention(
             params: Readonly<{
@@ -668,9 +665,9 @@ export type PaneDefinition<TabStateShape extends Shape = typeof noTabStateShape>
             }>,
         ): PaneAttention | undefined;
         /**
-         * Runs before the tab's content is thrown away: when the user closes the tab from its menu,
-         * or another pane opens something else in it. Returning false keeps the content, such as
-         * when the user declines to throw away unsaved work.
+         * Runs before the tab's content is thrown away: when the user closes the tab from its menu, or
+         * another pane opens something else in it. Returning false keeps the content, such as when the
+         * user declines to throw away unsaved work.
          */
         confirmClose(
             params: Readonly<{
@@ -712,14 +709,14 @@ export type PluginDefinition<Fields extends PluginSettingFields = PluginSettingF
         /** Screens the plugin adds to first-run setup, each paired with a server part step. */
         onboardingSteps: ReadonlyArray<OnboardingStepContribution>;
         /**
-         * What the plugin lets the user trigger from the keyboard. The Keyboard shortcuts section
-         * of the Settings modal lists them. Read their current shortcuts with the context's
+         * What the plugin lets the user trigger from the keyboard. The Keyboard shortcuts section of
+         * the Settings modal lists them. Read their current shortcuts with the context's
          * `readShortcuts`.
          */
         shortcutActions: ReadonlyArray<ShortcutAction>;
         /**
-         * What the plugin's server part can notify the user of with `host.notify`. The
-         * Notifications section of the Settings modal lists them.
+         * What the plugin's server part can notify the user of with `host.notify`. The Notifications
+         * section of the Settings modal lists them.
          */
         notificationTypes: ReadonlyArray<NotificationType>;
         /** Reasons to flag Build threads as a priority, shown in the flag's tooltip. */

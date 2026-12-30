@@ -1023,8 +1023,8 @@ export const VirBuildSidebar = defineAppElement<{
                     ? {
                           find(clientX, clientY) {
                               /**
-                               * While folders also reorder, a header's top and bottom edges are
-                               * where a drop reorders.
+                               * While folders also reorder, a header's top and bottom edges are where a
+                               * drop reorders.
                                */
                               const folderHeader = [
                                   ...host.shadowRoot.querySelectorAll<HTMLElement>(
@@ -1276,8 +1276,8 @@ export const VirBuildSidebar = defineAppElement<{
                                   ...paneThreads,
                               ];
                               /**
-                               * Archiving a thread leaves its side chats open, and nothing shows
-                               * them after that, so they don't count as open here.
+                               * Archiving a thread leaves its side chats open, and nothing shows them
+                               * after that, so they don't count as open here.
                                */
                               const repoThreads = isHidden
                                   ? []
@@ -1425,9 +1425,8 @@ export const VirBuildSidebar = defineAppElement<{
                             })}
                             ${listen('click', async (event) => {
                                 /**
-                                 * The menu and the whole header sit inside the collapsible header's
-                                 * button, which toggles on any click that reaches it, so only a
-                                 * chevron click may.
+                                 * The menu and the whole header sit inside the collapsible header's button, which
+                                 * toggles on any click that reaches it, so only a chevron click may.
                                  */
                                 let clickedProjectHeader = false;
                                 for (const target of event.composedPath()) {

@@ -127,25 +127,22 @@ export const VirAiChatAuthPicker = defineAppElement<
         /** The thread's, which only a `usesCustomProvider` provider has. */
         customProviderId: string | undefined;
         /**
-         * Tried in order: the first that names a saved method of `provider` shows as picked. None
-         * picks the provider's first saved method. With `unsetLabel`, only the first is the menu's
-         * pick and the rest are the defaults its option follows.
+         * Tried in order: the first that names a saved method of `provider` shows as picked. None picks
+         * the provider's first saved method. With `unsetLabel`, only the first is the menu's pick and
+         * the rest are the defaults its option follows.
          */
         candidateIds: ReadonlyArray<string | undefined>;
         /** Offers only the methods this tab's threads may use. Unset offers every method. */
         authScope: AuthScope | undefined;
         isDisabled: boolean;
     } & PartialWithUndefined<{
-        /**
-         * Shows how much of the plan's limits are used beside the picker, when it logs in to a
-         * plan.
-         */
+        /** Shows how much of the plan's limits are used beside the picker, when it logs in to a plan. */
         showsPlanUsage: boolean;
         /** For the plan usage's reset times. */
         hourCycle: HourCycle;
         /**
-         * Adds an option for following a default instead of picking a method, shown as picked when
-         * no candidate matches. Picking it fires `authMethodUnset`.
+         * Adds an option for following a default instead of picking a method, shown as picked when no
+         * candidate matches. Picking it fires `authMethodUnset`.
          */
         unsetLabel: string;
         /** Opens the menu in a modal instead of a popover. */
@@ -574,9 +571,8 @@ export const VirAiChatAuthPicker = defineAppElement<
                 isMobile: !!inputs.isMobile,
                 menuTitle,
                 /**
-                 * The popover closes when this page loses focus, such as when sign-in opens the
-                 * browser or the user goes to copy a key, which would throw away the half-done
-                 * form.
+                 * The popover closes when this page loses focus, such as when sign-in opens the browser
+                 * or the user goes to copy a key, which would throw away the half-done form.
                  */
                 isForcedOpen: isFormShown,
                 useInsideFocus: true,

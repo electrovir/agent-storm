@@ -167,10 +167,7 @@ export const VirLinearNewIssue = defineAppElement<{
                         ${listen(ViraDropdown.events.selectedValuesChange, (event) => {
                             const nextTeamId = event.detail[0];
                             if (nextTeamId && nextTeamId !== teamId) {
-                                /**
-                                 * A team's statuses and labels don't apply to another team's
-                                 * issues.
-                                 */
+                                /** A team's statuses and labels don't apply to another team's issues. */
                                 updateState({
                                     pickedTeamId: nextTeamId,
                                     fieldValues: emptyFieldValues,

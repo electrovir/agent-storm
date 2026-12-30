@@ -124,10 +124,7 @@ export type AgentStormClient = Readonly<{
  */
 export type BotHost = Omit<AgentStormClient, 'startThread' | 'sendToThread'> &
     Readonly<{
-        /**
-         * Same as `startThread` on {@link AgentStormClient}, with the model and env already
-         * resolved.
-         */
+        /** Same as `startThread` on {@link AgentStormClient}, with the model and env already resolved. */
         startThread(
             params: Parameters<AgentStormClient['startThread']>[0] &
                 Readonly<{
@@ -189,8 +186,8 @@ export function createConnectedHost({
 >): BotHost &
     Readonly<{
         /**
-         * Sends the bot's definition as this run loaded it, which Agent Storm shows in place of
-         * what it last listed for the bot.
+         * Sends the bot's definition as this run loaded it, which Agent Storm shows in place of what it
+         * last listed for the bot.
          */
         reportDefinition(entry: BotCallRequest<'reportDefinition'>): Promise<void>;
     }> {

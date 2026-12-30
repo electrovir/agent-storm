@@ -45,7 +45,7 @@
         "object-shape-tester": "^6.15.3",
         "spa-router-vir": "^6.11.0",
         "theme-vir": "^29.0.3",
-        "vira": "^33.20.0"
+        "vira": "^33.22.1"
     },
     "devDependencies": {
         "@augment-vir/test": "^32.10.0",
@@ -54,7 +54,7 @@
         "@web/test-runner-playwright": "^1.0.2",
         "istanbul-smart-text-reporter": "^1.1.5",
         "typescript": "^6.0.3",
-        "vite": "^8.4.4"
+        "vite": "^8.4.6"
     },
     "engines": {
         "node": ">=24.6"

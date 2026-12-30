@@ -30,12 +30,12 @@
         "date-vir": "^9.4.1",
         "element-vir": "^27.0.2",
         "url-vir": "^2.2.2",
-        "vira": "^33.20.0"
+        "vira": "^33.22.1"
     },
     "devDependencies": {
         "@augment-vir/node": "^32.10.0",
         "typescript": "^6.0.3",
-        "vite": "^8.4.4"
+        "vite": "^8.4.6"
     },
     "engines": {
         "node": ">=24.6"

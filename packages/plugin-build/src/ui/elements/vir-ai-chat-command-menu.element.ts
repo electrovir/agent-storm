@@ -151,8 +151,8 @@ export const VirAiChatCommandMenu = defineAppElement<{
                         if (!menusWithPendingScroll.has(host)) {
                             menusWithPendingScroll.add(host);
                             /**
-                             * This render is what moves `.active`, so the row to scroll to exists
-                             * only after it.
+                             * This render is what moves `.active`, so the row to scroll to exists only after
+                             * it.
                              */
                             requestAnimationFrame(() => {
                                 menusWithPendingScroll.delete(host);

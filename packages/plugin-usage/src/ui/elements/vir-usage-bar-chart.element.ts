@@ -239,8 +239,8 @@ export const VirUsageBarChart = defineAppElement<{
                                         },
                                     },
                                     /**
-                                     * Shows only the clicked entry's layers, or every layer again
-                                     * when they were already the only ones shown.
+                                     * Shows only the clicked entry's layers, or every layer again when they
+                                     * were already the only ones shown.
                                      */
                                     onClick(event, item, legend) {
                                         /** The striped entry picks every series' striped layer. */
@@ -296,8 +296,8 @@ export const VirUsageBarChart = defineAppElement<{
                             {
                                 id: 'fixedPlotHeight',
                                 /**
-                                 * The legend draws inside the canvas, so the host grows by whatever
-                                 * the legend and axes take to keep the bars at `plotHeight`.
+                                 * The legend draws inside the canvas, so the host grows by whatever the
+                                 * legend and axes take to keep the bars at `plotHeight`.
                                  */
                                 afterLayout(chart) {
                                     const height = `${(inputs.plotHeight ?? defaultPlotHeight) + chart.height - chart.chartArea.height}px`;

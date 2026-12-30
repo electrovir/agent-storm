@@ -33,41 +33,40 @@ export type BotExecute = RequireExactlyOne<{
         /** Overrides the bot's {@link BotDefinition.ai} for this one run. */
         ai: BotAi;
         /**
-         * AI runs in different lanes run at the same time. A lane runs one AI run at a time, so a
-         * setup that returns a run for a lane in `busyLanes` has it skipped. Inside Agent Storm,
-         * each lane gets its own thread. Runs without one share the bot's default lane.
+         * AI runs in different lanes run at the same time. A lane runs one AI run at a time, so a setup
+         * that returns a run for a lane in `busyLanes` has it skipped. Inside Agent Storm, each lane
+         * gets its own thread. Runs without one share the bot's default lane.
          */
         lane: string;
         /**
          * Inside Agent Storm, AI runs in a lane keep going to the same thread while this stays the
-         * same, and a new value starts a new thread. Change it when the bot starts a new piece of
-         * work, so one thread doesn't keep growing across all of them. A lane only remembers its
-         * latest thread, so going back to an earlier value starts a new thread too.
+         * same, and a new value starts a new thread. Change it when the bot starts a new piece of work,
+         * so one thread doesn't keep growing across all of them. A lane only remembers its latest
+         * thread, so going back to an earlier value starts a new thread too.
          */
         threadKey: string;
         /**
-         * Claude permission rules (`Read`, `Bash(git log *)`, `Edit(.not-committed/**)`) for the
-         * tools this run may use. Every other tool is denied without a prompt, since nobody is at
-         * the terminal to answer one: a standalone Claude run without this can't edit files or run
-         * commands unless your own Claude settings allow them. Codex has no per-tool allowlist, so
-         * a Codex run ignores this and gets whatever its own config allows. Inside Agent Storm, a
-         * Claude thread with this list denies every other tool too, whatever the Bots tab's runtime
-         * mode.
+         * Claude permission rules (`Read`, `Bash(git log *)`, `Edit(.not-committed/**)`) for the tools
+         * this run may use. Every other tool is denied without a prompt, since nobody is at the
+         * terminal to answer one: a standalone Claude run without this can't edit files or run commands
+         * unless your own Claude settings allow them. Codex has no per-tool allowlist, so a Codex run
+         * ignores this and gets whatever its own config allows. Inside Agent Storm, a Claude thread
+         * with this list denies every other tool too, whatever the Bots tab's runtime mode.
          */
         allowedTools: ReadonlyArray<string>;
         /**
-         * Claude permission rules denied even when an `allowedTools` rule matches. Codex ignores
-         * this too.
+         * Claude permission rules denied even when an `allowedTools` rule matches. Codex ignores this
+         * too.
          */
         disallowedTools: ReadonlyArray<string>;
         /** Directories outside the repo this run may use. */
         additionalDirectories: ReadonlyArray<string>;
         /**
          * MCP servers for this run, keyed by server name. For Claude they're the run's entire MCP
-         * configuration, so the repo's `.mcp.json` is ignored. Codex adds them to the servers in
-         * its own config, and its server names may only hold letters, digits, dashes, and
-         * underscores. Inside Agent Storm, they're added to the thread's own servers, and their
-         * `env` is kept as the run's `env` is.
+         * configuration, so the repo's `.mcp.json` is ignored. Codex adds them to the servers in its
+         * own config, and its server names may only hold letters, digits, dashes, and underscores.
+         * Inside Agent Storm, they're added to the thread's own servers, and their `env` is kept as the
+         * run's `env` is.
          */
         mcpServers: Readonly<
             Record<
@@ -85,21 +84,21 @@ export type BotExecute = RequireExactlyOne<{
         >;
         /**
          * Extra environment variables for this run's model, on top of the bot's `env`. Agent Storm
-         * keeps them in memory and never saves them with the run's thread, so they can hold
-         * secrets. After Agent Storm restarts, a message typed into the thread gets none of them
-         * until the bot's next run sends them again.
+         * keeps them in memory and never saves them with the run's thread, so they can hold secrets.
+         * After Agent Storm restarts, a message typed into the thread gets none of them until the bot's
+         * next run sends them again.
          */
         env: Readonly<Record<string, string>>;
         /**
-         * The folder the model works in instead of the repo root, such as a scratch copy outside
-         * the repo. Codex's sandbox keeps the run's writes inside it. Inside Agent Storm, every AI
-         * run goes to the bot's one thread, which starts over as a new thread when this, `env`, the
-         * tool and MCP server settings, or the provider changes.
+         * The folder the model works in instead of the repo root, such as a scratch copy outside the
+         * repo. Codex's sandbox keeps the run's writes inside it. Inside Agent Storm, every AI run goes
+         * to the bot's one thread, which starts over as a new thread when this, `env`, the tool and MCP
+         * server settings, or the provider changes.
          */
         cwd: string;
         /**
-         * Inside Agent Storm, declines every approval and question the model raises instead of
-         * waiting on the user, for work done while nobody is watching.
+         * Inside Agent Storm, declines every approval and question the model raises instead of waiting
+         * on the user, for work done while nobody is watching.
          */
         isUnattended: boolean;
     }>;

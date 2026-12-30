@@ -110,8 +110,8 @@ export default defineConfig(
             worker: {
                 ...baseConfig.worker,
                 /**
-                 * Vite bundles workers as `iife` by default, which can't hold the top-level `await`
-                 * in `@augment-vir/common`. Workers are created with `type: 'module'` anyway.
+                 * Vite bundles workers as `iife` by default, which can't hold the top-level `await` in
+                 * `@augment-vir/common`. Workers are created with `type: 'module'` anyway.
                  */
                 format: 'es',
             },

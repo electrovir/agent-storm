@@ -35,13 +35,13 @@
         "@agent-storm/core": "^0.14.0",
         "@agent-storm/plugin-review": "^0.14.0",
         "@agent-storm/plugin-usage": "^0.14.0",
-        "@anthropic-ai/claude-agent-sdk": "^0.3.355",
+        "@anthropic-ai/claude-agent-sdk": "^0.3.358",
         "@augment-vir/assert": "^32.10.0",
         "@augment-vir/common": "^32.10.0",
         "@augment-vir/node": "^32.10.0",
         "@augment-vir/web": "^32.10.0",
         "@electrovir/color": "^2.0.0",
-        "@modelcontextprotocol/sdk": "^1.32.2",
+        "@modelcontextprotocol/sdk": "^1.32.3",
         "@prisma/client": "7.10.1",
         "@rest-vir/api": "^2.5.0",
         "agent-storm-util": "^0.14.0",
@@ -54,7 +54,7 @@
         "object-shape-tester": "^6.15.3",
         "schema-vir": "^0.9.0",
         "url-vir": "^2.2.2",
-        "vira": "^33.20.0"
+        "vira": "^33.22.1"
     },
     "devDependencies": {
         "@augment-vir/test": "^32.10.0",

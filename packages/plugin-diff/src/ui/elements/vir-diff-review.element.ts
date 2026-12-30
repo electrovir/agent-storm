@@ -304,10 +304,7 @@ export const VirDiffReview = defineAppElement<{
                           isExplanationShown,
                       },
                       rowsByFile: new WeakMap<Readonly<GitDiffFile>, ReviewFileBinding>(),
-                      /**
-                       * A partially staged file can have a different diff for the same path on each
-                       * side.
-                       */
+                      /** A partially staged file can have a different diff for the same path on each side. */
                       scope: JSON.stringify([
                           inputs.folder,
                           inputs.side,

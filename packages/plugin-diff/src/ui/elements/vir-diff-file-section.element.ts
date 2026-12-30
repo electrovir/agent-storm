@@ -403,10 +403,9 @@ export const VirDiffFileSection = defineAppElement<{
                     function renderRow() {
                         const markedTargetCount = markedRowTargets?.length ?? 0;
                         /**
-                         * Files a row's action button applies to: the whole marked set when that
-                         * row is part of it, and otherwise just that row. Clicking a button on an
-                         * unmarked row is how the user acts on one file without having to clear the
-                         * marks first.
+                         * Files a row's action button applies to: the whole marked set when that row is
+                         * part of it, and otherwise just that row. Clicking a button on an unmarked row
+                         * is how the user acts on one file without having to clear the marks first.
                          */
                         function readRowTargets() {
                             return (
@@ -419,8 +418,8 @@ export const VirDiffFileSection = defineAppElement<{
                             );
                         }
                         /**
-                         * The badge sits after the row actions, outside the open button, so it
-                         * opens too.
+                         * The badge sits after the row actions, outside the open button, so it opens
+                         * too.
                          */
                         function onOpenClick(event: MouseEvent) {
                             dispatch(

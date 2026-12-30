@@ -231,9 +231,8 @@ export const VirBuildSidebarFolderGroup = defineAppElement<{
                                   ]}
                                   ${listen('click', (event) => {
                                       /**
-                                       * The menu sits inside the collapsible's header button, which
-                                       * toggles on any click that reaches it, so only a click on
-                                       * the header itself may.
+                                       * The menu sits inside the collapsible's header button, which toggles on any click that
+                                       * reaches it, so only a click on the header itself may.
                                        */
                                       if (
                                           !event.composedPath().some((target) => {

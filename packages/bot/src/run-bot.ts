@@ -274,8 +274,8 @@ export async function runBotOnce({
                               [memoryMcpServerName]: memory.mcpServer,
                           },
                           /**
-                           * A standalone Claude run denies every tool nothing allows, and inside
-                           * Agent Storm an `allowedTools` list denies every tool it leaves out.
+                           * A standalone Claude run denies every tool nothing allows, and inside Agent
+                           * Storm an `allowedTools` list denies every tool it leaves out.
                            */
                           allowedTools:
                               execute.allowedTools?.length || !host.isInAgentStorm

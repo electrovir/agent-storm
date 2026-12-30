@@ -36,8 +36,8 @@ type PluginFolder = Readonly<{
     server:
         | Readonly<{
               /**
-               * Hashes only what the server part runs, so rebuilding the browser bundle doesn't
-               * restart it and end its in-flight work.
+               * Hashes only what the server part runs, so rebuilding the browser bundle doesn't restart
+               * it and end its in-flight work.
                */
               serverHash: string;
               serverPath: string;

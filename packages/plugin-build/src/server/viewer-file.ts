@@ -268,8 +268,8 @@ const revealFunctions: Readonly<Record<OperatingSystem, (path: string) => Promis
                 {
                     timeout: revealTimeout,
                     /**
-                     * Node would escape the quotes for the C runtime's parser, which Explorer
-                     * doesn't use.
+                     * Node would escape the quotes for the C runtime's parser, which Explorer doesn't
+                     * use.
                      */
                     windowsVerbatimArguments: true,
                 },

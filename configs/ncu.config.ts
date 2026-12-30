@@ -6,6 +6,8 @@ export const ncuConfig: RunOptions = {
     // exclude these
     reject: [
         ...baseNcuConfig.reject,
+        /** `@prisma/client` and `prisma-vir` have no 8.x release to match. */
+        'prisma',
     ],
     // include only these
     filter: [],

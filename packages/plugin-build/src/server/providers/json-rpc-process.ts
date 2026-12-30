@@ -54,10 +54,7 @@ function spawnLocalProcess({
     onExit(exit: Readonly<{exitCode: number | null; signal: string | null; stderr: string}>): void;
 }>) {
     const child = spawn(
-        /**
-         * The CLIs install in too many places to pin a path, so each is found the way a shell finds
-         * it.
-         */
+        /** The CLIs install in too many places to pin a path, so each is found the way a shell finds it. */
         command,
         args,
         {

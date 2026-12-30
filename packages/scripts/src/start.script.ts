@@ -80,10 +80,9 @@ function listProcesses(selectArgs: ReadonlyArray<string>) {
         psOutput.split('\n'),
         (line: string) => {
             /**
-             * Lines look like `<right-aligned pid><spaces><command>` (e.g. ` 606
-             * /usr/libexec/logd`). Parse via index math rather than a regex with `\s+` quantifiers
-             * — the regex form trips ReDoS lints and a plain index lookup is both faster and easier
-             * to audit.
+             * Lines look like `<right-aligned pid><spaces><command>` (e.g. ` 606 /usr/libexec/logd`).
+             * Parse via index math rather than a regex with `\s+` quantifiers — the regex form trips
+             * ReDoS lints and a plain index lookup is both faster and easier to audit.
              */
             const trimmed = line.trimStart();
             const separatorIndex = trimmed.indexOf(' ');
