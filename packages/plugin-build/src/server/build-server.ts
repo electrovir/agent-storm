@@ -74,7 +74,7 @@ import {addAbortListener} from 'node:events';
 import {stat} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {basename, dirname, join, resolve} from 'node:path';
-import {checkValidShape, defineShape, optionalShape, unknownShape} from 'object-shape-tester';
+import {checkValidShape} from 'object-shape-tester';
 import {
     aiChatTabLabel,
     AiProvider,
@@ -201,12 +201,6 @@ import {addShellCommandContext, runUserShellCommand} from './user-shell.js';
 import {readViewerFile, resolveViewerPath, revealViewerFile} from './viewer-file.js';
 import {createVoiceCalls} from './voice-call.js';
 import {findUnthreadedWorktrees} from './worktree-threads.js';
-
-const threadEventDataShape = defineShape({
-    threadId: optionalShape(unknownShape(), {
-        alsoUndefined: true,
-    }),
-});
 
 const ok = {
     ok: true,
@@ -369,9 +363,7 @@ export default definePluginServer({
                         }),
                     );
                 }
-                const threadId =
-                    thread?.id ||
-                    (checkValidShape(data, threadEventDataShape) ? data.threadId : undefined);
+                const threadId = thread?.id || ('threadId' in data ? data.threadId : undefined);
                 emit(
                     event,
                     data,
@@ -396,6 +388,15 @@ export default definePluginServer({
                 threadAudiences.set(id, toOwnerAudience(row));
             });
         }
+        function readHostedProcessIds() {
+            return retry(1, () => host.listHostedProcessIds()).catch((error: unknown) => {
+                log.warning(
+                    `Listing AI Chat processes in the daemon failed. Interrupted work recovery is deferred. ${extractErrorMessage(error)}`,
+                );
+                return undefined;
+            });
+        }
+        const initialProcessIdsRead = readHostedProcessIds();
         await refreshThreadAudiences();
         store.removePluginLaunchEnv().catch((error: unknown) => {
             log.warning(
@@ -418,15 +419,9 @@ export default definePluginServer({
          * Settles the work a restart interrupted against the daemon's surviving processes. When the
          * process list is unavailable, recovery is deferred and `isDeferred` is true.
          */
-        async function settleInterruptedThreads() {
-            const hostedProcessIds = await retry(1, () => host.listHostedProcessIds()).catch(
-                (error: unknown) => {
-                    log.warning(
-                        `Listing AI Chat processes in the daemon failed. Interrupted work recovery is deferred. ${extractErrorMessage(error)}`,
-                    );
-                    return undefined;
-                },
-            );
+        async function settleInterruptedThreads(
+            hostedProcessIds: ReadonlyArray<string> | undefined,
+        ) {
             readPrefixedThreadIds({
                 processIds: hostedProcessIds || [],
                 prefix: legacyHostedProcessIdPrefix,
@@ -446,10 +441,21 @@ export default definePluginServer({
                 }),
             };
         }
-        const settledThreads = await settleInterruptedThreads();
+        const settledThreads = await settleInterruptedThreads(await initialProcessIdsRead);
         const stopFolderPrListener = host.listenToFolderPrChanges((folder) => {
             threadNotifier.observeFolder(folder);
         });
+        const providerStartup = Promise.all([
+            openClaudeSdk({
+                dataDir,
+                sessionStore: createClaudeSessionStore(prismaClient),
+                tempDir,
+            }),
+            openListingCache(dataDir),
+            openSpeedTierProblemStore(dataDir),
+        ]);
+        /** Node can report a rejection as unhandled while notifications are still loading. */
+        void providerStartup.catch(() => undefined);
         const [
             threads,
             folders,
@@ -490,11 +496,11 @@ export default definePluginServer({
             log.warning(`Converting Build v1 worktrees failed: ${extractErrorMessage(error)}`);
         });
 
-        const claudeSdk = await openClaudeSdk({
-            dataDir,
-            sessionStore: createClaudeSessionStore(prismaClient),
-            tempDir,
-        });
+        const [
+            claudeSdk,
+            listingCache,
+            speedTierProblemStore,
+        ] = await providerStartup;
         const providers: Record<AiProvider, ProviderAdapter> = {
             [AiProvider.Claude]: claudeSdk.provider,
             [AiProvider.Codex]: codexProvider,
@@ -503,7 +509,6 @@ export default definePluginServer({
             }),
             [AiProvider.Custom]: codexCustomProvider,
         };
-        const listingCache = await openListingCache(dataDir);
         const authMethodStore = openAuthMethodStore(dataDir);
         const customProviderStore = openCustomProviderStore(dataDir);
         const customProviderRelay = await startCustomProviderRelay({
@@ -512,7 +517,6 @@ export default definePluginServer({
             },
             portFilePath: join(dataDir, 'custom-provider-relay-port'),
         });
-        const speedTierProblemStore = await openSpeedTierProblemStore(dataDir);
 
         function emitSpeedTierProblems() {
             emit('speedTierProblemsChanged', {
@@ -559,14 +563,12 @@ export default definePluginServer({
             }
         }
 
-        const authMethodRefreshes = {
-            isStopped: false,
-            timers: new Map<number, ReturnType<typeof setTimeout>>(),
-        };
+        const shutdown = new AbortController();
+        const authMethodRefreshTimers = new Map<number, ReturnType<typeof setTimeout>>();
 
         async function emitAuthMethods() {
             const authMethods = await authMethodStore.list();
-            if (authMethodRefreshes.isStopped) {
+            if (shutdown.signal.aborted) {
                 return;
             }
             emit('authMethodsChanged', {
@@ -593,18 +595,15 @@ export default definePluginServer({
 
         /** So pickers stop showing a fallback once its plan's limit resets. */
         function emitAuthMethodsAt(epochMilliseconds: number) {
-            if (
-                authMethodRefreshes.isStopped ||
-                authMethodRefreshes.timers.has(epochMilliseconds)
-            ) {
+            if (shutdown.signal.aborted || authMethodRefreshTimers.has(epochMilliseconds)) {
                 return;
             }
-            authMethodRefreshes.timers.set(
+            authMethodRefreshTimers.set(
                 epochMilliseconds,
                 setTimeout(() => {
-                    authMethodRefreshes.timers.delete(epochMilliseconds);
+                    authMethodRefreshTimers.delete(epochMilliseconds);
                     emitAuthMethods().catch(() => {
-                        if (!authMethodRefreshes.isStopped) {
+                        if (!shutdown.signal.aborted) {
                             log.warning('Refreshing saved logins after a plan limit reset failed.');
                         }
                     });
@@ -661,10 +660,7 @@ export default definePluginServer({
                               resetCredits: true;
                           }
                       > & {
-                          /**
-                           * What the plan billed beyond its limits this billing period, when it
-                           * says.
-                           */
+                          /** What the plan billed beyond its limits this billing period, when it says. */
                           overageSpentUsd?: number | undefined;
                       }
                   >)
@@ -849,18 +845,23 @@ export default definePluginServer({
 
         /**
          * Answers from the plan login's latest reading while it is younger than `maxAge`, or than
-         * its provider's `planLoginMaxAges` without one, and joins a reading in progress instead of
-         * starting another.
+         * its provider's `planLoginMaxAges` without one, and none of its windows has reset since.
+         * Joins a reading in progress instead of starting another.
          */
         async function readPlanLoginLimits(authMethodId: string, maxAge?: Readonly<AnyDuration>) {
             await savedPlanLimitsLoad;
             const latest = planLoginLimits.get(authMethodId)?.planLimits;
+            const now = Date.now();
             if (
                 latest &&
-                Date.now() - latest.checkedAt <
+                now - latest.checkedAt <
                     convertDuration(maxAge || planLoginMaxAges[latest.provider], {
                         milliseconds: true,
-                    }).milliseconds
+                    }).milliseconds &&
+                /** A failed reading keeps its old windows, so only a reset after it counts. */
+                !latest.windows.some(
+                    ({resetsAt}) => resetsAt && latest.checkedAt < resetsAt && resetsAt <= now,
+                )
             ) {
                 return latest;
             }
@@ -934,7 +935,7 @@ export default definePluginServer({
             readFreePlanLimits,
             convertDuration(
                 {
-                    minutes: 5,
+                    minutes: 1,
                 },
                 {
                     milliseconds: true,
@@ -1164,11 +1165,11 @@ export default definePluginServer({
             string,
             Readonly<{
                 /**
-                 * Listing commands starts a whole Claude CLI process, which takes seconds, so a
-                 * call answers with the last finished list while a newer one is listed.
+                 * Listing commands starts a whole Claude CLI process, which takes seconds, so a call
+                 * answers with the last finished list while a newer one is listed.
                  */
                 listing: Promise<ComposerCommand[]>;
-                /** Epoch milliseconds. */
+                /** From `performance.now()`. */
                 listedAt: number;
                 requestId: number;
             }>
@@ -2036,8 +2037,8 @@ export default definePluginServer({
             session.current = assertFolderTrusted(details.cwd)
                 .then(() => {
                     /**
-                     * The provider loads the folder's hooks and MCP servers, and the env reads run
-                     * its login shell there, so nothing starts before the folder is trusted.
+                     * The provider loads the folder's hooks and MCP servers, and the env reads run its
+                     * login shell there, so nothing starts before the folder is trusted.
                      */
                     return Promise.all([
                         readFolderEnv(details.cwd),
@@ -2059,8 +2060,8 @@ export default definePluginServer({
                         }
                         const authEnv = toAuthEnv(authMethod);
                         /**
-                         * A folder's own value would claim an auth kind or restricted data access
-                         * that isn't true.
+                         * A folder's own value would claim an auth kind or restricted data access that
+                         * isn't true.
                          */
                         const providerEnv = omitObjectKeys<Record<string, string>, string>(
                             {
@@ -3094,18 +3095,25 @@ export default definePluginServer({
             };
         }
 
-        async function findPluginThreads({folders, origin, cwd, origins}: PluginThreadsTarget) {
-            return await store.findNewestThreads(
-                folders
-                    ? {
-                          folders: folders.map(normalizePath),
-                          origin,
-                      }
-                    : {
-                          cwd: normalizePath(cwd),
-                          origins,
-                      },
-            );
+        function normalizePluginThreadsTarget({
+            folders,
+            origin,
+            cwd,
+            origins,
+        }: PluginThreadsTarget) {
+            return folders
+                ? {
+                      folders: folders.map(normalizePath),
+                      origin,
+                  }
+                : {
+                      cwd: normalizePath(cwd),
+                      origins,
+                  };
+        }
+
+        async function findPluginThreads(target: PluginThreadsTarget) {
+            return await store.findNewestThreads(normalizePluginThreadsTarget(target));
         }
 
         async function findPluginThread({cwd, origin}: PluginThreadTarget) {
@@ -3158,6 +3166,11 @@ export default definePluginServer({
         const pluginExports: BuildServerExports = {
             findPluginThread,
             findPluginThreads,
+            async findPluginThreadReferences(target) {
+                return await store.findNewestThreads(normalizePluginThreadsTarget(target), {
+                    referencesOnly: true,
+                });
+            },
             async sendToPluginThread({cwd, origin, prUrl, text}) {
                 const [
                     existing,
@@ -3464,9 +3477,10 @@ export default definePluginServer({
                 }
                 const key = `${provider}:${commandFolder}`;
                 const cached = commandLists.get(key);
+                const now = performance.now();
                 const entry =
                     cached &&
-                    Date.now() - cached.listedAt <
+                    now - cached.listedAt <
                         convertDuration(
                             {
                                 seconds: 30,
@@ -3482,7 +3496,7 @@ export default definePluginServer({
                                       cwd: commandFolder,
                                   });
                               }),
-                              listedAt: Date.now(),
+                              listedAt: now,
                               requestId: ++commandListRequests.lastId,
                           };
                 if (entry !== cached) {
@@ -3644,23 +3658,23 @@ export default definePluginServer({
             },
             async readImage({imagePath}) {
                 const access = getMemberAccess(host.findRequestUser());
-                const resolvedPath = resolve(imagePath);
-                const repoPath = findContainingRepoPath({
-                    path: resolvedPath,
-                    findFolderRepoPath: host.findFolderRepoPath,
-                });
-                if (
-                    access &&
-                    dirname(resolvedPath) !== resolve(tempDir) &&
-                    !(
-                        repoPath &&
-                        canAccessFolder({
-                            access,
-                            repoPath,
-                        })
-                    )
-                ) {
-                    throw new Error('You do not have access to this image.');
+                if (access) {
+                    const resolvedPath = resolve(imagePath);
+                    if (dirname(resolvedPath) !== resolve(tempDir)) {
+                        const repoPath = findContainingRepoPath({
+                            path: resolvedPath,
+                            findFolderRepoPath: host.findFolderRepoPath,
+                        });
+                        if (
+                            !repoPath ||
+                            !canAccessFolder({
+                                access,
+                                repoPath,
+                            })
+                        ) {
+                            throw new Error('You do not have access to this image.');
+                        }
+                    }
                 }
                 return await readChatImage(imagePath);
             },
@@ -3718,9 +3732,11 @@ export default definePluginServer({
             },
             async forkThread({threadId}) {
                 const details = await store.findForkDetails(threadId);
-                if (busyThreadStatuses[details.status]) {
-                    throw new Error('Wait for the thread to finish its reply before forking it.');
-                }
+                /**
+                 * Read before the session is copied. A running thread can finish more items during
+                 * that copy, and the fork would show replies its agent never saw.
+                 */
+                const items = await store.readFinishedItems(threadId);
                 const sourceSessionId = details.providerSessionId;
                 const forkSession = providers[details.provider].forkSession;
                 const parentThreadId =
@@ -3757,9 +3773,9 @@ export default definePluginServer({
                               })
                             : undefined,
                 });
-                await store.copyItems({
-                    fromThreadId: threadId,
-                    toThreadId: id,
+                await store.addCopiedItems({
+                    threadId: id,
+                    items,
                 });
                 return {
                     thread: await store.findThread(id),
@@ -4170,10 +4186,7 @@ export default definePluginServer({
                             sessionId,
                             errorMessage: '',
                         });
-                        /**
-                         * Drops the secret if the user closes the page without adding or canceling
-                         * it.
-                         */
+                        /** Drops the secret if the user closes the page without adding or canceling it. */
                         setTimeout(
                             () => {
                                 planSignInRuns.get(sessionId)?.run.stop();
@@ -4456,11 +4469,13 @@ export default definePluginServer({
         };
 
         /**
-         * Rejects a call that names a thread the request's account can't see, before the call does
-         * anything. Not in the store, as some calls stop the thread's session before they read it.
+         * Rejects calls naming threads the request's account can't see. Some calls stop a session
+         * before reading its thread, so they need this check up front. Timeline reads check their
+         * primary thread when they load its metadata, before querying its items or approvals.
          * `build-api.test.ts` fails when a request gains a thread-id field that isn't listed here.
          */
         const calls = mapObjectValues(callHandlers, (callName, handler) => {
+            const checksThreadOnRead = callName === 'readThread' || callName === 'readThreadItems';
             return async (
                 request: Readonly<
                     PartialWithUndefined<{
@@ -4473,7 +4488,7 @@ export default definePluginServer({
             ) => {
                 await awaitedForEach(
                     [
-                        request.threadId,
+                        checksThreadOnRead ? undefined : request.threadId,
                         request.parentThreadId,
                         request.target && 'threadId' in request.target
                             ? request.target.threadId
@@ -4785,19 +4800,30 @@ export default definePluginServer({
             function isIdle(threadId: string) {
                 return (sessionActivity.get(threadId) ?? 0) < activeSince;
             }
+            function isCurrentIdleSession(threadId: string, session: Promise<ProviderSession>) {
+                return (
+                    !shutdown.signal.aborted &&
+                    sessions.get(threadId) === session &&
+                    isIdle(threadId)
+                );
+            }
             async function releaseIfIdle(threadId: string, session: Promise<ProviderSession>) {
                 const started = await session.catch(() => undefined);
-                if (!started || started.hasScheduledWork()) {
+                if (
+                    !started ||
+                    !isCurrentIdleSession(threadId, session) ||
+                    started.hasScheduledWork()
+                ) {
                     return;
                 }
                 /** A background command, such as a dev server, dies with the process. */
                 const hasWork = await store.hasRunningWork(threadId);
-                if (hasWork || sessions.get(threadId) !== session || !isIdle(threadId)) {
+                if (hasWork || !isCurrentIdleSession(threadId, session)) {
                     return;
                 }
                 await releaseSession(threadId);
             }
-            await Promise.all(
+            const releases = await Promise.allSettled(
                 [
                     ...sessions,
                 ]
@@ -4808,9 +4834,13 @@ export default definePluginServer({
                             session,
                         ]) => releaseIfIdle(threadId, session),
                     ),
-            ).catch((error: unknown) => {
-                log.warning(`Stopping idle AI processes failed: ${extractErrorMessage(error)}`);
-            });
+            );
+            const failure = releases.find((release) => release.status === 'rejected');
+            if (failure) {
+                log.warning(
+                    `Stopping idle AI processes failed: ${extractErrorMessage(failure.reason)}`,
+                );
+            }
         }
 
         /**
@@ -4862,7 +4892,7 @@ export default definePluginServer({
         }
 
         const archivedOnStartThreadIds = new Set(await archiveThreadsWithDeletedFolders());
-        await host.unhideThreadRepos((await store.listActiveRepoThreads()).map(toOwnerAudience));
+        await host.unhideThreadRepos(await store.listActiveRepoAudiences());
         await createWorktreeThreads();
 
         const updateClaudeSdk = skipWhileRunning(async () => {
@@ -4894,9 +4924,7 @@ export default definePluginServer({
         );
 
         const idleSessionSweep = setInterval(
-            () => {
-                void releaseIdleSessions();
-            },
+            skipWhileRunning(releaseIdleSessions),
             convertDuration(
                 {
                     minutes: 1,
@@ -5085,10 +5113,8 @@ export default definePluginServer({
          * succeeds, so threads left running aren't stuck until the next restart.
          */
         const deferredRecovery: {
-            isStopped: boolean;
             timer: ReturnType<typeof setTimeout> | undefined;
         } = {
-            isStopped: false,
             timer: undefined,
         };
 
@@ -5096,8 +5122,10 @@ export default definePluginServer({
             deferredRecovery.timer = setTimeout(
                 async () => {
                     try {
-                        const retried = await settleInterruptedThreads();
-                        if (deferredRecovery.isStopped) {
+                        const retried = await settleInterruptedThreads(
+                            await readHostedProcessIds(),
+                        );
+                        if (shutdown.signal.aborted) {
                             return;
                         } else if (retried.isDeferred) {
                             retryDeferredRecovery();
@@ -5114,7 +5142,7 @@ export default definePluginServer({
                         log.warning(
                             `Recovering interrupted work failed: ${extractErrorMessage(error)}`,
                         );
-                        if (!deferredRecovery.isStopped) {
+                        if (!shutdown.signal.aborted) {
                             retryDeferredRecovery();
                         }
                     }
@@ -5177,11 +5205,10 @@ export default definePluginServer({
                 },
             } satisfies Record<BuildOnboardingStep, unknown>,
             async stop() {
-                authMethodRefreshes.isStopped = true;
-                deferredRecovery.isStopped = true;
+                shutdown.abort();
                 clearTimeout(deferredRecovery.timer);
-                authMethodRefreshes.timers.forEach((timer) => clearTimeout(timer));
-                authMethodRefreshes.timers.clear();
+                authMethodRefreshTimers.forEach((timer) => clearTimeout(timer));
+                authMethodRefreshTimers.clear();
                 clearInterval(deletedWorktreeSweep);
                 clearInterval(archivedThreadTrimSweep);
                 clearInterval(idleSessionSweep);

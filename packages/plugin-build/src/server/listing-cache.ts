@@ -68,10 +68,16 @@ export async function openListingCache(dataDir: string) {
     );
     const writes = {
         latest: Promise.resolve(JSON.stringify(stored)),
+        isQueued: false,
     };
     /** Writes are chained so an older write can't land after a newer one. */
     function save() {
+        if (writes.isQueued) {
+            return;
+        }
+        writes.isQueued = true;
         writes.latest = writes.latest.then(async (previousContents) => {
+            writes.isQueued = false;
             try {
                 const contents = JSON.stringify({
                     models: [

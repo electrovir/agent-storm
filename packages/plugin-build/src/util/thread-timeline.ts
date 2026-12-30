@@ -2,6 +2,8 @@ import {type FolderInfo} from '@agent-storm/common';
 import {assertWrap, check} from '@augment-vir/assert';
 import {setOwnValue, type PartialWithUndefined, type SelectFrom} from '@augment-vir/common';
 import {ThreadItemKind, ThreadItemStatus, type Thread, type ThreadItem} from '../build-api.js';
+import {buildMinimapTurns, updateLastMinimapReply, type MinimapTurn} from './chat-minimap.js';
+import {stripMessageAttachments} from './message-attachments.js';
 
 /** A checkout the sidebar lists threads under. */
 export type ThreadRepo = Readonly<{
@@ -141,26 +143,84 @@ export function upsertThread(threads: ReadonlyArray<Readonly<Thread>>, thread: R
     return updated;
 }
 
-function removeItems({
-    items,
-    removedItems,
-}: Readonly<{
-    items: ReadonlyArray<Readonly<ThreadItem>>;
-    removedItems: ReadonlyArray<Readonly<ThreadItem>>;
-}>) {
-    /** Collected without `new Set(removedItems.map(...))`'s intermediate array. */
-    const removedIds = new Set<ThreadItem['id']>();
-    removedItems.forEach(({id}) => {
-        removedIds.add(id);
-    });
-    return items.filter((item) => !removedIds.has(item.id));
+const timelineSummariesByItems = new WeakMap<
+    ReadonlyArray<Readonly<ThreadItem>>,
+    Readonly<
+        PartialWithUndefined<{
+            composerSummary: Readonly<{history: ReadonlyArray<string>; hasReply: boolean}>;
+            minimapTurns: ReadonlyArray<Readonly<MinimapTurn>>;
+        }>
+    >
+>();
+const composerHistoryTextByItem = new WeakMap<Readonly<ThreadItem>, string>();
+
+function readComposerHistoryText(item: Readonly<ThreadItem>) {
+    const cached = composerHistoryTextByItem.get(item);
+    if (cached != undefined) {
+        return cached;
+    }
+    const text = stripMessageAttachments(item.text);
+    composerHistoryTextByItem.set(item, text);
+    return text;
 }
 
-/**
- * Item arrays this module already knows are sorted by `order`, so `upsertItems` only checks where
- * new items join them.
- */
-const orderedItemLists = new WeakSet<ReadonlyArray<Readonly<ThreadItem>>>();
+const composerHistoryReaders: Readonly<
+    PartialWithUndefined<Record<ThreadItemKind, (item: Readonly<ThreadItem>) => string>>
+> = {
+    [ThreadItemKind.UserMessage]: readComposerHistoryText,
+    [ThreadItemKind.ShellCommand]({title}) {
+        return `!${title}`;
+    },
+};
+
+/** User messages and replies feed both summaries. Shell commands also feed composer history. */
+function affectsTimelineSummaries(kind: ThreadItemKind) {
+    return kind === ThreadItemKind.AssistantMessage || !!composerHistoryReaders[kind];
+}
+
+/** The composer history and reply availability for the loaded timeline. */
+export function readComposerSummary(items: ReadonlyArray<Readonly<ThreadItem>>) {
+    const cached = timelineSummariesByItems.get(items);
+    if (cached?.composerSummary) {
+        return cached.composerSummary;
+    }
+    const history: string[] = [];
+    let hasReply = false;
+    items.forEach((item) => {
+        const kind = item.kind;
+        hasReply ||= kind === ThreadItemKind.AssistantMessage;
+        const text = composerHistoryReaders[kind]?.(item);
+        if (text) {
+            history.push(text);
+        }
+    });
+    const summary = {
+        history,
+        hasReply,
+    };
+    timelineSummariesByItems.set(items, {
+        ...cached,
+        composerSummary: summary,
+    });
+    return summary;
+}
+
+/** Minimap turn previews for the loaded timeline. */
+export function readMinimapTurns(items: ReadonlyArray<Readonly<ThreadItem>>) {
+    const cached = timelineSummariesByItems.get(items);
+    if (cached?.minimapTurns) {
+        return cached.minimapTurns;
+    }
+    const minimapTurns = buildMinimapTurns(items);
+    timelineSummariesByItems.set(items, {
+        ...cached,
+        minimapTurns,
+    });
+    return minimapTurns;
+}
+
+/** Item lists known to be sorted by `order`. A true value also means the last item's ID occurs once. */
+const orderedItemLists = new WeakMap<ReadonlyArray<Readonly<ThreadItem>>, boolean>();
 
 /** Replaces items with the same id, adds the rest, and orders the result by timeline position. */
 export function upsertItems({
@@ -171,20 +231,42 @@ export function upsertItems({
     changedItems: ReadonlyArray<Readonly<ThreadItem>>;
 }>) {
     /** Runs for every streamed item change, so a single changed item skips building a `Set`. */
-    const changedId = check.isLengthExactly(changedItems, 1) ? changedItems.at(0)?.id : undefined;
-    const mergedItems =
+    const changedItem = check.isLengthExactly(changedItems, 1) ? changedItems[0] : undefined;
+    const changedId = changedItem?.id;
+    const changedIds =
         changedId == undefined
-            ? removeItems({
-                  items,
-                  removedItems: changedItems,
-              })
-            : items.filter(({id}) => id !== changedId);
-    const firstOrderCheckIndex = orderedItemLists.has(items)
-        ? Math.max(0, mergedItems.length - 1)
+            ? changedItems.reduce((ids, {id}) => ids.add(id), new Set<ThreadItem['id']>())
+            : undefined;
+    const lastItemIsUnique = orderedItemLists.get(items);
+    const lastItem = lastItemIsUnique ? items.at(-1) : undefined;
+    const replacesLastItem =
+        changedItem != undefined && lastItem != undefined && lastItem.id === changedId;
+    let summaries = timelineSummariesByItems.get(items);
+    if (
+        summaries &&
+        (changedItems.some(({kind}) => affectsTimelineSummaries(kind)) ||
+            (replacesLastItem && affectsTimelineSummaries(lastItem.kind)))
+    ) {
+        summaries = undefined;
+    }
+    const mergedItems = replacesLastItem
+        ? items.with(-1, changedItem)
+        : items.filter((item) => {
+              const isReplaced = changedIds ? changedIds.has(item.id) : item.id === changedId;
+              if (isReplaced && summaries && affectsTimelineSummaries(item.kind)) {
+                  summaries = undefined;
+              }
+              return !isReplaced;
+          });
+    if (!replacesLastItem) {
+        changedItems.forEach((item) => {
+            mergedItems.push(item);
+        });
+    }
+    const hasKnownOrder = lastItemIsUnique != undefined;
+    const firstOrderCheckIndex = hasKnownOrder
+        ? Math.max(0, mergedItems.length - changedItems.length - 1)
         : 0;
-    changedItems.forEach((item) => {
-        mergedItems.push(item);
-    });
     /**
      * Streamed items normally arrive in order, so a backwards scan for an out-of-order pair skips
      * the sort in the common case.
@@ -196,10 +278,36 @@ export function upsertItems({
             followingOrder = order;
         } else {
             mergedItems.sort((first, second) => first.order - second.order);
+            /** A NaN can compare as a tie with different orders, so the sort may leave inversions. */
+            if (
+                (hasKnownOrder ? changedItems : mergedItems).some(({order}) => Number.isNaN(order))
+            ) {
+                return mergedItems;
+            }
+            if (!hasKnownOrder) {
+                summaries = undefined;
+            }
             break;
         }
     }
-    orderedItemLists.add(mergedItems);
+    const changedLastItem =
+        changedItem && mergedItems.at(-1) === changedItem ? changedItem : undefined;
+    orderedItemLists.set(mergedItems, !!changedLastItem);
+    if (summaries) {
+        timelineSummariesByItems.set(mergedItems, summaries);
+    }
+    if (
+        hasKnownOrder &&
+        changedLastItem &&
+        (mergedItems.length === items.length + 1 ||
+            (mergedItems.length === items.length && items.at(-1)?.id === changedLastItem.id))
+    ) {
+        reuseTimelineForLastItem({
+            items,
+            nextItems: mergedItems,
+            lastItem: changedLastItem,
+        });
+    }
     return mergedItems;
 }
 
@@ -236,36 +344,68 @@ export function applyItemDelta(
         };
     }
     const item = assertWrap.isDefined(items[itemIndex]);
-    const nextItems = items.with(itemIndex, {
+    const nextItem = {
         ...item,
         text: item.text + delta,
-    });
-    if (orderedItemLists.has(items)) {
-        orderedItemLists.add(nextItems);
+    };
+    const nextItems = items.with(itemIndex, nextItem);
+    const updatedItemKind = item.kind;
+    const summaries = timelineSummariesByItems.get(items);
+    if (summaries?.minimapTurns && updatedItemKind === ThreadItemKind.AssistantMessage) {
+        const minimapTurns =
+            itemIndex === items.length - 1
+                ? updateLastMinimapReply({
+                      turns: summaries.minimapTurns,
+                      previousItem: item,
+                      nextItem,
+                  })
+                : undefined;
+        if (summaries.composerSummary || minimapTurns) {
+            timelineSummariesByItems.set(
+                nextItems,
+                minimapTurns === summaries.minimapTurns
+                    ? summaries
+                    : {
+                          ...summaries,
+                          minimapTurns,
+                      },
+            );
+        }
+    } else if (summaries && updatedItemKind !== ThreadItemKind.UserMessage) {
+        timelineSummariesByItems.set(nextItems, summaries);
     }
-    if (itemIndex < items.length - 1) {
-        deltaItemIndexes.set(nextItems, itemIndex);
+    const lastItemIsUnique = orderedItemLists.get(items);
+    if (lastItemIsUnique != undefined) {
+        orderedItemLists.set(nextItems, lastItemIsUnique);
+    }
+    const earlierDeltaIndex =
+        itemIndex < items.length - 1 ? itemIndex : deltaItemIndexes.get(items);
+    if (earlierDeltaIndex != undefined) {
+        deltaItemIndexes.set(nextItems, earlierDeltaIndex);
     }
     const timings = turnTimingsByItems.get(items);
     if (timings) {
         turnTimingsByItems.set(nextItems, timings);
     }
     const layout = timelineLayoutsByItems.get(items);
-    if (layout && layout.changedRowIndex != undefined) {
-        const rowStart = assertWrap.isDefined(layout.rowStarts[layout.changedRowIndex]);
-        const rowEnd = layout.rowStarts[layout.changedRowIndex + 1] ?? items.length;
+    if (layout?.changedRow) {
+        const rowStart = assertWrap.isDefined(layout.rowStarts[layout.changedRow.index]);
+        const rowEnd = layout.rowStarts[layout.changedRow.index + 1] ?? items.length;
         if (itemIndex >= rowStart && itemIndex < rowEnd) {
             timelineLayoutsByItems.set(nextItems, layout);
         }
     } else if (layout) {
         timelineLayoutsByItems.set(nextItems, {
             ...layout,
-            changedRowIndex: findTimelineRowIndex(layout.rowStarts, itemIndex),
+            changedRow: {
+                index: findTimelineRowIndex(layout.rowStarts, itemIndex),
+                isTextOnly: true,
+            },
         });
     }
     return {
         items: nextItems,
-        updatedItemKind: item.kind,
+        updatedItemKind,
     };
 }
 
@@ -315,9 +455,56 @@ const timelineLayoutsByItems = new WeakMap<
     {
         timeline: TimelineEntry[];
         rowStarts: ReadonlyArray<number>;
-        changedRowIndex: number | undefined;
+        changedRow: Readonly<{index: number; isTextOnly: boolean}> | undefined;
     }
 >();
+
+function reuseTimelineForLastItem({
+    items,
+    nextItems,
+    lastItem,
+}: Readonly<{
+    items: TimelineEntry['items'];
+    nextItems: TimelineEntry['items'];
+    lastItem: Readonly<ThreadItem>;
+}>) {
+    const layout = timelineLayoutsByItems.get(items);
+    const kind = layout?.timeline.at(-1)?.kind;
+    const isAppend = nextItems.length > items.length;
+    if (
+        !layout ||
+        kind !== timelineEntryKinds[lastItem.kind] ||
+        (isAppend && kind !== TimelineEntryKind.Work)
+    ) {
+        return;
+    }
+    const index = layout.timeline.length - 1;
+    if (layout.changedRow && layout.changedRow.index !== index) {
+        return;
+    }
+    timelineLayoutsByItems.set(
+        nextItems,
+        layout.changedRow?.isTextOnly === false
+            ? layout
+            : {
+                  ...layout,
+                  changedRow: {
+                      index,
+                      isTextOnly: false,
+                  },
+              },
+    );
+    /** The timeline element caches label placement by timing record and row index. */
+    const priorTurns =
+        lastItem.turnId === items.at(-1)?.turnId
+            ? turnTimingsByItems.get(items)?.priorTurns
+            : undefined;
+    if (priorTurns) {
+        turnTimingsByItems.set(nextItems, {
+            priorTurns,
+        });
+    }
+}
 
 /** The image paths of every item in a timeline entry, as one array that is reused per `items` array. */
 export function readTimelineImagePaths(items: TimelineEntry['items']) {
@@ -363,36 +550,39 @@ function findTimelineRowIndex(rowStarts: ReadonlyArray<number>, itemIndex: numbe
 export function buildTimeline(items: ReadonlyArray<Readonly<ThreadItem>>): TimelineEntry[] {
     const layout = timelineLayoutsByItems.get(items);
     if (layout) {
-        const rowIndex = layout.changedRowIndex;
-        if (rowIndex == undefined) {
+        if (!layout.changedRow) {
             return layout.timeline;
         }
+        const rowIndex = layout.changedRow.index;
         const rowStart = assertWrap.isDefined(layout.rowStarts[rowIndex]);
+        const rowEnd = layout.rowStarts[rowIndex + 1] ?? items.length;
         const oldEntry = assertWrap.isDefined(layout.timeline[rowIndex]);
         const entry: TimelineEntry = {
             ...oldEntry,
-            items: items.slice(rowStart, rowStart + oldEntry.items.length),
+            items: items.slice(rowStart, rowEnd),
         };
-        if (oldEntry.kind === TimelineEntryKind.Work) {
-            const imagePaths = imagePathsByEntryItems.get(oldEntry.items);
-            if (imagePaths) {
-                imagePathsByEntryItems.set(entry.items, imagePaths);
+        if (layout.changedRow.isTextOnly) {
+            if (oldEntry.kind === TimelineEntryKind.Work) {
+                const imagePaths = imagePathsByEntryItems.get(oldEntry.items);
+                if (imagePaths) {
+                    imagePathsByEntryItems.set(entry.items, imagePaths);
+                }
+                const summary = workSummariesByItems.get(oldEntry.items);
+                if (summary != undefined) {
+                    workSummariesByItems.set(entry.items, summary);
+                }
             }
-            const summary = workSummariesByItems.get(oldEntry.items);
-            if (summary != undefined) {
-                workSummariesByItems.set(entry.items, summary);
+            const liveItemIndex = liveItemIndexesByEntryItems.get(oldEntry.items);
+            if (liveItemIndex != undefined) {
+                liveItemIndexesByEntryItems.set(entry.items, liveItemIndex);
             }
-        }
-        const liveItemIndex = liveItemIndexesByEntryItems.get(oldEntry.items);
-        if (liveItemIndex != undefined) {
-            liveItemIndexesByEntryItems.set(entry.items, liveItemIndex);
         }
         const timeline = layout.timeline.with(rowIndex, entry);
         entriesByFirstItem.set(assertWrap.isDefined(items[rowStart]), entry);
         timelineLayoutsByItems.set(items, {
             ...layout,
             timeline,
-            changedRowIndex: undefined,
+            changedRow: undefined,
         });
         return timeline;
     }
@@ -450,7 +640,7 @@ export function buildTimeline(items: ReadonlyArray<Readonly<ThreadItem>>): Timel
         timelineLayoutsByItems.set(items, {
             timeline,
             rowStarts,
-            changedRowIndex: undefined,
+            changedRow: undefined,
         });
     }
     return timeline;

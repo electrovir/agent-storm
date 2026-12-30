@@ -62,6 +62,7 @@ import {
     detectComposerMenuTrigger,
     findComposerCompletionHint,
     formatComposerPathEntry,
+    hasComposerCommandSign,
     includesComposerMenuCommands,
     insertComposerCommand,
     insertComposerPath,
@@ -125,10 +126,17 @@ function readComposerCaret({
     canOpen: boolean;
 }>) {
     const cached = caretParsesByComposer.get(host);
-    if (cached?.text === text && cached.caret === caret && cached.canOpen === canOpen) {
+    const sameDraft = cached?.text === text;
+    if (
+        sameDraft &&
+        (cached.shellPrefixLength ||
+            (cached.canOpen === canOpen && (!canOpen || cached.caret === caret)))
+    ) {
         return cached;
     }
-    const shellPrefixLength = measureShellCommandPrefix(text);
+    const shellPrefixLength = sameDraft
+        ? cached.shellPrefixLength
+        : measureShellCommandPrefix(text);
     const parsed = {
         text,
         caret,
@@ -154,7 +162,13 @@ type CachedMenu<Item> = Readonly<{
 
 /** The menu rows depend on ranking inputs. Insertion uses the live trigger range. */
 function createMenuReader<Item extends object>(toRow: (item: Readonly<Item>) => ComposerMenuRow) {
-    const menusByList = new WeakMap<ReadonlyArray<Readonly<Item>>, CachedMenu<Item>>();
+    const menusByList = new WeakMap<
+        ReadonlyArray<Readonly<Item>>,
+        Readonly<{
+            latest: CachedMenu<Item>;
+            previous: CachedMenu<Item> | undefined;
+        }>
+    >();
     const rowsByItem = new WeakMap<Readonly<Item>, Readonly<ComposerMenuRow>>();
 
     function readRow(item: Readonly<Item>) {
@@ -176,10 +190,17 @@ function createMenuReader<Item extends object>(toRow: (item: Readonly<Item>) => 
         rankingKey: string;
         list: (source: ReadonlyArray<Readonly<Item>>) => ReadonlyArray<Readonly<Item>>;
     }>) {
-        const cached = menusByList.get(source);
-        if (cached?.rankingKey === rankingKey) {
-            return cached;
+        const menus = menusByList.get(source);
+        if (menus?.latest.rankingKey === rankingKey) {
+            return menus.latest;
+        } else if (menus?.previous?.rankingKey === rankingKey) {
+            menusByList.set(source, {
+                latest: menus.previous,
+                previous: menus.latest,
+            });
+            return menus.previous;
         }
+        const cached = menus?.latest;
         const items = list(source);
         const menu =
             cached?.items.length === items.length &&
@@ -193,7 +214,10 @@ function createMenuReader<Item extends object>(toRow: (item: Readonly<Item>) => 
                       items,
                       rows: items.map(readRow),
                   };
-        menusByList.set(source, menu);
+        menusByList.set(source, {
+            latest: menu,
+            previous: cached,
+        });
         return menu;
     };
 }
@@ -235,6 +259,7 @@ function renderActionTooltip(
 }
 
 const composersWithPendingFooterFit = new WeakSet<HTMLElement>();
+const composersWithZeroWidthFooters = new WeakSet<HTMLElement>();
 
 /** Footer classes that hide a chip's label, applied in order until the footer controls fit. */
 const footerLabelHidingClasses = [
@@ -288,13 +313,13 @@ export type ComposerAttachment = {
 /**
  * The message box under a chat. Its `shortcuts` send, send from a new worktree when that button is
  * shown, and archive; the worktree one sends normally when that button isn't shown. While the
- * thread runs and the box is empty, Stop takes the send button's place. With a `questionAction`,
- * the box holds a custom answer and the send button moves through the questions instead. Pasted
- * files are emitted as `filesPicked`, and a long paste as `textPasted`, rather than typed into the
- * box. Hovering an uploaded paste's card swaps its tag for a button that emits
- * `attachmentExpanded`. A `/` or `$` word at the caret opens a menu of `commands` above the box,
- * and asks for them with `commandsRequested`. An `@` word opens a menu of the files and folders in
- * `pathListing`, and asks for the folder it names with `pathsRequested`.
+ * thread runs and the box is empty, Stop takes the send button's place. With a
+ * `questionActionLabel`, the box holds a custom answer and the send button moves through the
+ * questions instead. Pasted files are emitted as `filesPicked`, and a long paste as `textPasted`,
+ * rather than typed into the box. Hovering an uploaded paste's card swaps its tag for a button that
+ * emits `attachmentExpanded`. A `/` or `$` word at the caret opens a menu of `commands` above the
+ * box, and asks for them with `commandsRequested`. An `@` word opens a menu of the files and
+ * folders in `pathListing`, and asks for the folder it names with `pathsRequested`.
  */
 export const VirAiChatComposer = defineAppElement<{
     text: string;
@@ -329,11 +354,8 @@ export const VirAiChatComposer = defineAppElement<{
     threadId: string | undefined;
     /** Whether the thread this message creates starts as a priority. Unset hides the flag button. */
     isPriority: boolean | undefined;
-    /**
-     * Whose MCP servers the MCP chip lists, which sending `/mcp` opens too. Unset hides the chip
-     * and sends `/mcp` to the provider.
-     */
-    mcpTarget: McpTarget | undefined;
+    /** The folder whose MCP servers a draft thread shows, before the thread has an ID. */
+    mcpFolder: string | undefined;
     /** The provider's commands and skills, for the `/` and `$` menu. Unset while they load. */
     commands: ReadonlyArray<Readonly<ComposerCommand>> | undefined;
     /** The entries of the folder an `@` word last asked for. Unset or `entries` unset while loading. */
@@ -351,13 +373,10 @@ export const VirAiChatComposer = defineAppElement<{
     shortcuts: Readonly<
         Record<keyof typeof composerShortcutActions, ReadonlyArray<KeyboardShortcut>>
     >;
-    /** Set while a question waits, to label the send button and submit even with an empty box. */
-    questionAction:
-        | Readonly<{
-              label: string;
-              isEnabled: boolean;
-          }>
-        | undefined;
+    /** Labels the send button while a question waits. */
+    questionActionLabel: string | undefined;
+    /** A selected answer can be submitted with an empty message box. */
+    canSubmitQuestion: boolean;
     /** For the plan usage's reset times. */
     hourCycle: HourCycle | undefined;
 }>()({
@@ -704,9 +723,29 @@ export const VirAiChatComposer = defineAppElement<{
                 });
             }
         }
-        const hasContent = !!inputs.attachments.length || /\S/.test(inputs.text);
-        const canSend = (inputs.questionAction?.isEnabled ?? hasContent) && !inputs.isBusy;
-        const showsStop = !inputs.questionAction && inputs.isRunning && !hasContent;
+        const draftText = inputs.text;
+        const attachments = inputs.attachments;
+        const questionActionLabel = inputs.questionActionLabel;
+        const hasContent = !!attachments.length || /\S/.test(draftText);
+        const canSend =
+            (questionActionLabel ? inputs.canSubmitQuestion : hasContent) && !inputs.isBusy;
+        const showsStop = !questionActionLabel && inputs.isRunning && !hasContent;
+
+        function readMcpTarget() {
+            const folder = inputs.mcpFolder;
+            if (folder != undefined) {
+                return {
+                    provider: inputs.provider,
+                    folder,
+                };
+            }
+            const threadId = inputs.threadId;
+            return threadId == undefined
+                ? undefined
+                : {
+                      threadId,
+                  };
+        }
 
         function stop() {
             if (inputs.isBusy) {
@@ -736,6 +775,10 @@ export const VirAiChatComposer = defineAppElement<{
             const caret = textarea.selectionStart;
             if (caret === (isTop ? 0 : text.length)) {
                 return true;
+            } else if (
+                isTop ? text.lastIndexOf('\n', caret - 1) >= 0 : text.includes('\n', caret)
+            ) {
+                return false;
             }
             const measurer = document.createElement('textarea');
             measurer.setAttribute('aria-hidden', 'true');
@@ -842,7 +885,7 @@ export const VirAiChatComposer = defineAppElement<{
             trigger: commandAtCaret,
             pathTrigger: pathAtCaret,
         } = findTrigger({
-            text: inputs.text,
+            text: draftText,
             caret: state.caret,
             isFocused: state.isFocused,
         });
@@ -905,7 +948,7 @@ export const VirAiChatComposer = defineAppElement<{
         const completionHint =
             menuTrigger && activeMenuWord
                 ? findComposerCompletionHint({
-                      text: inputs.text,
+                      text: draftText,
                       trigger: menuTrigger,
                       ...activeMenuWord,
                       /** Typing finishes the top row's name. Moving to a row previews it whole. */
@@ -1027,37 +1070,6 @@ export const VirAiChatComposer = defineAppElement<{
             });
         }
 
-        /** Keys the open menu takes from the message box. The row keys need a row to act on. */
-        const menuKeyActions: Readonly<Partial<Record<string, () => void>>> = {
-            ...(menuRows?.length
-                ? {
-                      ArrowDown() {
-                          moveMenuRow(1);
-                      },
-                      ArrowUp() {
-                          moveMenuRow(-1);
-                      },
-                      Enter() {
-                          pickMenuRow({
-                              index: activeMenuIndex,
-                              isEnter: true,
-                          });
-                      },
-                      Tab() {
-                          pickMenuRow({
-                              index: activeMenuIndex,
-                              isEnter: false,
-                          });
-                      },
-                  }
-                : {}),
-            Escape() {
-                updateState({
-                    dismissedTriggerStart: menuTrigger?.rangeStart,
-                });
-            },
-        };
-
         /**
          * `text` defaults to `inputs.text`, which still lacks a command picked by this same
          * keypress.
@@ -1078,10 +1090,10 @@ export const VirAiChatComposer = defineAppElement<{
             const detail = text.trim();
             /** Claude Code answers `/mcp` with only a count of its servers. */
             if (
-                inputs.mcpTarget &&
                 !isInWorktree &&
                 !inputs.attachments.length &&
-                detail === '/mcp'
+                detail === '/mcp' &&
+                readMcpTarget()
             ) {
                 dispatch(
                     new events.textChange({
@@ -1105,7 +1117,7 @@ export const VirAiChatComposer = defineAppElement<{
         }
 
         function fork() {
-            if (!inputs.hasReply || inputs.isBusy || inputs.isRunning) {
+            if (!inputs.hasReply || inputs.isBusy) {
                 return;
             }
             dispatch(
@@ -1144,9 +1156,9 @@ export const VirAiChatComposer = defineAppElement<{
                             return;
                         }
                         /**
-                         * This card is wrapped in `guard([attachment])`, so it can outlive the
-                         * render that created it. Read the live `host.instanceInputs`, not the
-                         * render's `inputs`, to see the current attachments.
+                         * This card is wrapped in `guard([attachment])`, so it can outlive the render that
+                         * created it. Read the live `host.instanceInputs`, not the render's `inputs`, to
+                         * see the current attachments.
                          */
                         const paths: string[] = [];
                         let index = -1;
@@ -1181,10 +1193,7 @@ export const VirAiChatComposer = defineAppElement<{
                               })}
                                   class="expand"
                                   ${listen('click', (event) => {
-                                      /**
-                                       * Keeps the card under the button from opening the
-                                       * attachment.
-                                       */
+                                      /** Keeps the card under the button from opening the attachment. */
                                       event.stopPropagation();
                                       dispatch(
                                           new events.attachmentExpanded({
@@ -1234,7 +1243,7 @@ export const VirAiChatComposer = defineAppElement<{
          */
         function renderHighlights(text: string) {
             const commands = inputs.commands;
-            if (!commands?.length) {
+            if (!commands?.length || !hasComposerCommandSign(text)) {
                 return text;
             }
             return guard(
@@ -1281,20 +1290,20 @@ export const VirAiChatComposer = defineAppElement<{
          */
         const highlights = shellPrefixLength
             ? [
-                  inputs.text.slice(0, shellPrefixLength - 1),
+                  draftText.slice(0, shellPrefixLength - 1),
                   // prettier-ignore
                   html`<span class="shell-marker">!</span>`,
-                  inputs.text.slice(shellPrefixLength),
+                  draftText.slice(shellPrefixLength),
               ]
             : completionHint && menuTrigger
               ? [
-                    renderHighlights(inputs.text.slice(0, menuTrigger.rangeStart)),
+                    renderHighlights(draftText.slice(0, menuTrigger.rangeStart)),
                     completionHint.kept,
                     // prettier-ignore
                     html`<span class="completion-hint">${completionHint.completion}</span>`,
-                    renderHighlights(inputs.text.slice(menuTrigger.rangeEnd)),
+                    renderHighlights(draftText.slice(menuTrigger.rangeEnd)),
                 ]
-              : renderHighlights(inputs.text);
+              : renderHighlights(draftText);
 
         function renderMcpChip(target: Readonly<McpTarget>) {
             const targetKey = findMcpTargetKey(target);
@@ -1330,11 +1339,11 @@ export const VirAiChatComposer = defineAppElement<{
          * Renders can repeat before the next frame, and the fit reads layout, so it runs once per
          * frame.
          */
-        if (!composersWithPendingFooterFit.has(host)) {
+        if (!composersWithZeroWidthFooters.has(host) && !composersWithPendingFooterFit.has(host)) {
             composersWithPendingFooterFit.add(host);
             requestAnimationFrame(() => {
                 composersWithPendingFooterFit.delete(host);
-                if (!host.isConnected) {
+                if (!host.isConnected || composersWithZeroWidthFooters.has(host)) {
                     return;
                 }
                 const footer = host.shadowRoot.querySelector('.footer');
@@ -1344,6 +1353,7 @@ export const VirAiChatComposer = defineAppElement<{
             });
         }
 
+        const mcpTarget = readMcpTarget();
         return html`
             ${menuTrigger
                 ? html`
@@ -1412,11 +1422,11 @@ export const VirAiChatComposer = defineAppElement<{
                     }
                 })}
             >
-                ${inputs.attachments.length
-                    ? guard([inputs.attachments], () => {
+                ${attachments.length
+                    ? guard([attachments], () => {
                           return html`
                               <div class="attachments">
-                                  ${inputs.attachments.map((attachment) => {
+                                  ${attachments.map((attachment) => {
                                       return guard([attachment], () => {
                                           return renderAttachmentCard(attachment);
                                       });
@@ -1439,7 +1449,7 @@ export const VirAiChatComposer = defineAppElement<{
                         data-testid="composer-editor"
                         aria-label="Message"
                         placeholder=${inputs.placeholder}
-                        .value=${inputs.text}
+                        .value=${draftText}
                         ${listen('input', (event) => {
                             const textarea = extractEventTarget(event, HTMLTextAreaElement);
                             updateState({
@@ -1511,14 +1521,30 @@ export const VirAiChatComposer = defineAppElement<{
                                 event,
                                 shortcuts: inputs.shortcuts.send,
                             });
-                            const menuKeyAction =
-                                menuTrigger && (!hasModifier || isSendShortcut)
-                                    ? menuKeyActions[event.key]
-                                    : undefined;
-                            if (menuKeyAction) {
+                            const isArrowKey = event.key === 'ArrowUp' || event.key === 'ArrowDown';
+                            if (
+                                menuTrigger &&
+                                (!hasModifier || isSendShortcut) &&
+                                (event.key === 'Escape' ||
+                                    (menuRows?.length &&
+                                        (isArrowKey ||
+                                            event.key === 'Enter' ||
+                                            event.key === 'Tab')))
+                            ) {
                                 event.preventDefault();
                                 event.stopPropagation();
-                                menuKeyAction();
+                                if (event.key === 'Escape') {
+                                    updateState({
+                                        dismissedTriggerStart: menuTrigger.rangeStart,
+                                    });
+                                } else if (isArrowKey) {
+                                    moveMenuRow(event.key === 'ArrowUp' ? -1 : 1);
+                                } else {
+                                    pickMenuRow({
+                                        index: activeMenuIndex,
+                                        isEnter: event.key === 'Enter',
+                                    });
+                                }
                                 return;
                             } else if (
                                 matchesShortcut({
@@ -1532,7 +1558,6 @@ export const VirAiChatComposer = defineAppElement<{
                                 }
                                 return;
                             }
-                            const isArrowKey = event.key === 'ArrowUp' || event.key === 'ArrowDown';
                             if (
                                 isArrowKey &&
                                 !hasModifier &&
@@ -1545,9 +1570,9 @@ export const VirAiChatComposer = defineAppElement<{
                                 return;
                             }
                             /**
-                             * An on-screen keyboard's return key reports itself as a plain Enter,
-                             * indistinguishable from a hardware one, so touch devices leave it to
-                             * start a new line and send only from the send button.
+                             * An on-screen keyboard's return key reports itself as a plain Enter, indistinguishable
+                             * from a hardware one, so touch devices leave it to start a new line and send only from
+                             * the send button.
                              */
                             const isTouchReturn =
                                 event.key === 'Enter' &&
@@ -1594,7 +1619,12 @@ export const VirAiChatComposer = defineAppElement<{
                 />
                 <div
                     class="footer"
-                    ${onResize(({target}) => {
+                    ${onResize(({target, contentRect}) => {
+                        if (contentRect.width === 0) {
+                            composersWithZeroWidthFooters.add(host);
+                            return;
+                        }
+                        composersWithZeroWidthFooters.delete(host);
                         fitFooterLabels(target);
                     })}
                 >
@@ -1625,7 +1655,7 @@ export const VirAiChatComposer = defineAppElement<{
                                 );
                             })}
                         ></${VirAiChatPermissions}>
-                        ${inputs.mcpTarget ? renderMcpChip(inputs.mcpTarget) : nothing}
+                        ${mcpTarget ? renderMcpChip(mcpTarget) : nothing}
                         <${VirAiChatModelPicker.assign({
                             provider: inputs.provider,
                             customProviderId: inputs.customProviderId,
@@ -1733,7 +1763,7 @@ export const VirAiChatComposer = defineAppElement<{
                                       icon: forkIcon,
                                       color: ViraColorVariant.Neutral,
                                       buttonEmphasis: ViraEmphasis.Subtle,
-                                      isDisabled: inputs.isBusy || inputs.isRunning,
+                                      isDisabled: inputs.isBusy,
                                   })}
                                       class="action"
                                       ${renderActionTooltip('Fork conversation')}
@@ -1772,10 +1802,10 @@ export const VirAiChatComposer = defineAppElement<{
                                       ${listen('click', stop)}
                                   ></${ViraButton}>
                               `
-                            : inputs.questionAction
+                            : questionActionLabel
                               ? html`
                                     <${ViraButton.assign({
-                                        text: inputs.questionAction.label,
+                                        text: questionActionLabel,
                                         color: ViraColorVariant.Brand,
                                         isDisabled: !canSend,
                                     })}

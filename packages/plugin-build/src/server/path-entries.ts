@@ -1,3 +1,4 @@
+import {createKeyedSingleFlight} from '@agent-storm/common';
 import {doesPathContain} from '@augment-vir/node';
 import {hasErrorCode} from 'agent-storm-util';
 import {readdir, stat} from 'node:fs/promises';
@@ -13,8 +14,10 @@ const unreadableFolderCodes = [
     'EPERM',
 ];
 
+const pathReads = createKeyedSingleFlight<string, ComposerPathEntry[]>();
+
 function resolveHome(path: string) {
-    return path.replace(/^~(?=\/|$)/, homedir());
+    return path.replace(/^~(?=\/|$)/, homedir);
 }
 
 /**
@@ -47,6 +50,11 @@ export async function readPathEntries({
     ) {
         return [];
     }
+
+    return await pathReads.run(folderPath, () => readDirectoryEntries(folderPath));
+}
+
+async function readDirectoryEntries(folderPath: string) {
     try {
         const entries = await readdir(folderPath, {
             withFileTypes: true,

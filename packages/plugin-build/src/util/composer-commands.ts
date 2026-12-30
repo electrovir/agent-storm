@@ -38,6 +38,12 @@ export type ComposerPathTrigger = Readonly<{
     rangeEnd: number;
 }>;
 
+const whitespacePattern = /\s/;
+const wordSuffixPattern = /\S*/y;
+const pathSeparatorPattern = /[/\\]/;
+const currencySignPattern = /\p{Sc}/uy;
+const currencyAmountPattern = /^\.?\d/;
+
 /**
  * The command, skill, or `@` path typed through `cursor`, if the word opens a menu: `trigger` for a
  * command or skill, `pathTrigger` for a path. A `/` word with another slash in it is a path, and a
@@ -54,9 +60,8 @@ export function detectComposerMenuTrigger({
     | Readonly<{pathTrigger: ComposerPathTrigger}>
     | undefined {
     const caret = Math.min(cursor, text.length);
-    const whitespace = /\s/;
     let wordStart = caret;
-    while (wordStart > 0 && !whitespace.test(text.charAt(wordStart - 1))) {
+    while (wordStart > 0 && !whitespacePattern.test(text.charAt(wordStart - 1))) {
         wordStart--;
     }
     if (wordStart === caret) {
@@ -76,10 +81,9 @@ export function detectComposerMenuTrigger({
             },
         };
     } else if (prefix === '/') {
-        const remainingWord = /\S*/y;
-        remainingWord.lastIndex = caret;
-        const wordEnd = cursor + (remainingWord.exec(text)?.[0].length || 0);
-        return /[/\\]/.test(text.slice(rangeStart + 1, wordEnd))
+        wordSuffixPattern.lastIndex = caret;
+        const wordEnd = cursor + (wordSuffixPattern.exec(text)?.[0].length || 0);
+        return pathSeparatorPattern.test(text.slice(rangeStart + 1, wordEnd))
             ? undefined
             : {
                   trigger: {
@@ -90,13 +94,12 @@ export function detectComposerMenuTrigger({
                   },
               };
     } else {
-        const currencySign = /\p{Sc}/uy;
-        currencySign.lastIndex = wordStart;
-        if (!currencySign.test(text) || currencySign.lastIndex > caret) {
+        currencySignPattern.lastIndex = wordStart;
+        if (!currencySignPattern.test(text) || currencySignPattern.lastIndex > caret) {
             return undefined;
         }
-        const query = text.slice(currencySign.lastIndex, caret);
-        return /^\.?\d/.test(query)
+        const query = text.slice(currencySignPattern.lastIndex, caret);
+        return currencyAmountPattern.test(query)
             ? undefined
             : {
                   trigger: {
@@ -117,12 +120,14 @@ export function parseShellCommand(text: string) {
     return /^\s*!(.*)$/s.exec(text)?.[1]?.trim() || undefined;
 }
 
+const shellCommandPrefixPattern = /^\s*!/;
+
 /**
  * The length of a shell command's leading `!` and any whitespace before it, or `0` for any other
  * message. Unlike {@link parseShellCommand}, counts a bare `!`, since typing it starts a command.
  */
 export function measureShellCommandPrefix(text: string) {
-    return /^\s*!/.exec(text)?.[0].length || 0;
+    return shellCommandPrefixPattern.exec(text)?.[0].length || 0;
 }
 
 const matchBoundaryCharacters = '-_/: ';
@@ -182,7 +187,7 @@ function scoreMatch(
         return undefined;
     }
     const firstMatch = value.indexOf(query.charAt(0));
-    if (firstMatch === -1) {
+    if (firstMatch === -1 || firstMatch > extraLength) {
         return undefined;
     }
     let lastMatch = firstMatch;
@@ -372,6 +377,11 @@ export function includesComposerMenuCommands(trigger: ComposerTrigger) {
     return trigger.kind === ComposerCommandKind.Command && !trigger.rangeStart;
 }
 
+const skillsByCommandList = new WeakMap<
+    ReadonlyArray<Readonly<ComposerCommand>>,
+    ReadonlyArray<Readonly<ComposerCommand>>
+>();
+
 /**
  * The commands `trigger`'s menu lists, best match first. A `$` menu lists only skills. A `/` menu
  * lists skills anywhere but commands only at the start of the message, where Claude Code runs
@@ -396,12 +406,14 @@ export function listComposerMenuCommands({
                 );
             });
     }
+    const candidates = includesCommands
+        ? commands
+        : getOrSetFromMap(skillsByCommandList, commands, () => {
+              return commands.filter((command) => command.kind === ComposerCommandKind.Skill);
+          });
     return filterMap(
-        commands,
+        candidates,
         (command) => {
-            if (!includesCommands && command.kind !== ComposerCommandKind.Skill) {
-                return undefined;
-            }
             const score = scoreCommand(command);
             return score == undefined
                 ? undefined
@@ -478,6 +490,10 @@ export function listComposerMenuPaths({
         .map(({entry}) => entry);
 }
 
+export function hasComposerCommandSign(text: string) {
+    return mentionSigns.some((sign) => text.includes(sign));
+}
+
 /**
  * Splits `text` into the words that name one of `commands`, each paired with its command, and the
  * unbroken runs of text between them. Matching follows the menu: a skill matches after either sign
@@ -490,7 +506,7 @@ export function splitComposerCommandMentions({
     text: string;
     commands: ReadonlyArray<Readonly<ComposerCommand>>;
 }>) {
-    if (!commands.length || !mentionSigns.some((sign) => text.includes(sign))) {
+    if (!commands.length || !text) {
         return [
             {
                 text,

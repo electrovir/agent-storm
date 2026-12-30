@@ -1,4 +1,4 @@
-import {type SelectFrom} from '@augment-vir/common';
+import {getOrSetFromMap, type SelectFrom} from '@augment-vir/common';
 import {ThreadItemKind, type ThreadItem} from '../build-api.js';
 import {stripMessageAttachments} from './message-attachments.js';
 
@@ -15,6 +15,11 @@ export type MinimapTurn = {
     replyText: string;
 };
 
+type MinimapTurnList = ReadonlyArray<Readonly<MinimapTurn>>;
+
+/** Lists derived by editing a reply share an identity for their ordered IDs. */
+const turnOrderKeys = new WeakMap<MinimapTurnList, object>();
+
 /** Skips re-trimming and clipping the same assistant message on every turn rebuild. */
 const replyTextByItem = new WeakMap<Readonly<ThreadItem>, string>();
 /** Reuses a turn object while its user message, id, and reply text are unchanged. */
@@ -24,23 +29,61 @@ function clipMinimapPreview(text: string) {
     return text.trim().slice(0, maxPreviewSourceLength);
 }
 
-/**
- * Sets the last turn's reply preview from `text`. Returns `turns` itself, not a copy, when `text`
- * is blank or is already the preview.
- */
+/** Updates the last turn's preview after text is appended to its latest assistant item. */
 export function updateLastMinimapReply({
     turns,
-    text,
-}: Readonly<{turns: ReadonlyArray<Readonly<MinimapTurn>>; text: string}>) {
+    previousItem,
+    nextItem,
+}: Readonly<{
+    turns: MinimapTurnList;
+    previousItem: Readonly<ThreadItem>;
+    nextItem: Readonly<ThreadItem>;
+}>) {
     const lastTurn = turns.at(-1);
-    const replyText = lastTurn && clipMinimapPreview(text);
+    if (!lastTurn) {
+        return turns;
+    }
+    const previousPreview = replyTextByItem.get(previousItem);
+    const replyText =
+        previousPreview?.length === maxPreviewSourceLength
+            ? previousPreview
+            : clipMinimapPreview(nextItem.text);
+    replyTextByItem.set(nextItem, replyText);
     /** A blank reply leaves the last non-empty reply in the preview. */
-    return lastTurn && replyText && lastTurn.replyText !== replyText
-        ? turns.with(-1, {
-              ...lastTurn,
-              replyText,
-          })
-        : turns;
+    if (!replyText || lastTurn.replyText === replyText) {
+        return turns;
+    }
+    const nextTurns = turns.with(-1, {
+        ...lastTurn,
+        replyText,
+    });
+    turnOrderKeys.set(
+        nextTurns,
+        getOrSetFromMap(turnOrderKeys, turns, () => {
+            return {};
+        }),
+    );
+    return nextTurns;
+}
+
+export function haveSameMinimapTurnIds({
+    previous,
+    next,
+}: Readonly<{
+    previous: MinimapTurnList;
+    next: MinimapTurnList;
+}>) {
+    const orderKey = turnOrderKeys.get(previous);
+    if (orderKey && orderKey === turnOrderKeys.get(next)) {
+        return true;
+    } else {
+        return (
+            previous.length === next.length &&
+            next.every((nextTurn, index) => {
+                return previous[index] === nextTurn || previous[index]?.id === nextTurn.id;
+            })
+        );
+    }
 }
 
 /** A minimap entry for each user message in `items`, in timeline order. */
@@ -52,10 +95,6 @@ export function buildMinimapTurns(items: ReadonlyArray<Readonly<ThreadItem>>) {
         return [];
     }
 
-    /**
-     * One backwards pass pairs each user message with its reply, since this reruns whenever the
-     * chat's items change, including each streamed update.
-     */
     const turns: MinimapTurn[] = [];
     let replyText = '';
     for (let index = items.length - 1; index >= firstUserIndex; index--) {

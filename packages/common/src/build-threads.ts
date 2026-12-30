@@ -1,4 +1,9 @@
-import {getEnumValues, type MaybePromise, type PartialWithUndefined} from '@augment-vir/common';
+import {
+    getEnumValues,
+    type MaybePromise,
+    type PartialWithUndefined,
+    type SelectFrom,
+} from '@augment-vir/common';
 import {defineShape, recordShape} from 'object-shape-tester';
 import {type UserAccess} from './auth-api.js';
 import {canAccessActivity, canAccessPane} from './member-access.js';
@@ -116,10 +121,12 @@ export const threadTabNames: Readonly<Record<ThreadOrigin, string>> = {
     [ThreadOrigin.Bot]: aiChatTabLabel,
 };
 
-/** The origins of the threads the sidebar lists. Any other thread shows only in a tab. */
-export const sidebarThreadOrigins = getEnumValues(ThreadOrigin).filter((origin) => {
+export function isSidebarThreadOrigin(origin: `${ThreadOrigin}`) {
     return isSidebarOrigin[origin];
-});
+}
+
+/** The origins of the threads the sidebar lists. Any other thread shows only in a tab. */
+export const sidebarThreadOrigins = getEnumValues(ThreadOrigin).filter(isSidebarThreadOrigin);
 
 /** The origin of a thread started from an AI Chat tab. */
 export function findNewThreadOrigin({
@@ -214,6 +221,14 @@ export type PluginThread = Readonly<{
     origin: ThreadOrigin;
 }>;
 
+export type PluginThreadReference = SelectFrom<
+    PluginThread,
+    {
+        id: true;
+        origin: true;
+    }
+>;
+
 /**
  * The tools a plugin's thread may use, as a bot's AI run sets them. Empty lists and no servers
  * leave the thread's tools as its runtime mode and the folder's config give them.
@@ -259,6 +274,9 @@ export type BuildServerExports = Readonly<{
      * database query.
      */
     findPluginThreads(target: PluginThreadsTarget): Promise<(PluginThread | undefined)[]>;
+    findPluginThreadReferences(
+        target: PluginThreadsTarget,
+    ): Promise<(PluginThreadReference | undefined)[]>;
     /**
      * Sends `text` to the target thread, or starts one when there's none. The origin's model
      * setting wins over the folder's default model, and moves an existing thread onto it too. A new
@@ -293,13 +311,13 @@ export type BuildServerExports = Readonly<{
                 runtimeMode: RuntimeMode;
                 isInWorktree: boolean;
                 /**
-                 * The new thread's id, which the plugin's `registerThreadOwner` reader gets, so the
-                 * plugin can have the thread's variables ready before its provider starts.
+                 * The new thread's id, which the plugin's `registerThreadOwner` reader gets, so the plugin
+                 * can have the thread's variables ready before its provider starts.
                  */
                 threadId: string;
                 /**
-                 * The plugin starting the thread, whose `registerThreadOwner` reader gives more
-                 * variables for it.
+                 * The plugin starting the thread, whose `registerThreadOwner` reader gives more variables
+                 * for it.
                  */
                 pluginId: string;
                 /** What in that plugin the thread belongs to, such as a bot's id. */
@@ -315,10 +333,7 @@ export type BuildServerExports = Readonly<{
                 authMethodId: string;
                 /** Runs the thread in this folder while it stays grouped under `cwd`. */
                 workingDirectory: string;
-                /**
-                 * Declines every approval and question the thread raises instead of waiting on the
-                 * user.
-                 */
+                /** Declines every approval and question the thread raises instead of waiting on the user. */
                 isUnattended: boolean;
                 /** Saved with the thread, for its life. */
                 tools: PluginThreadTools;

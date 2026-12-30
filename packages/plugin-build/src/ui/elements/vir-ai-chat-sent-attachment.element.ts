@@ -1,5 +1,5 @@
 import {defineAppElement} from '@agent-storm/core/frontend';
-import {asyncProp, classMap, css, defineElementEvent, html, listen} from 'element-vir';
+import {asyncProp, classMap, css, defineElementEvent, html, listen, onIntersect} from 'element-vir';
 import {tooltip} from 'vira';
 import {buildClient} from '../../util/build-client.js';
 import {toImageThumbnailUrl} from '../../util/file-drop.js';
@@ -8,7 +8,13 @@ import {
     attachmentThumbnailSize,
     type MessageAttachment,
 } from '../../util/message-attachments.js';
+import {decodeBase64Text} from '../../util/viewer-document.js';
 import {attachmentCardStyles, renderAttachmentCardContent} from './attachment-card.js';
+
+const pendingImageThumbnails = new Map<
+    string,
+    Readonly<{dataBase64: string; thumbnail: Promise<string>}>
+>();
 
 async function loadPreview({path, name, isImage, isPastedText}: Readonly<MessageAttachment>) {
     if (!isImage && !isPastedText) {
@@ -21,25 +27,45 @@ async function loadPreview({path, name, isImage, isPastedText}: Readonly<Message
         uploadPath: path,
         isTextPreview: !isImage,
     });
-    const blob = await (await fetch(`data:application/octet-stream;base64,${dataBase64}`)).blob();
-
-    return isImage
-        ? {
-              imageUrl: await toImageThumbnailUrl({
-                  file: new File(
-                      [
-                          blob,
-                      ],
-                      name,
-                  ),
-                  size: attachmentThumbnailSize,
-              }),
-              textPreview: undefined,
-          }
-        : {
-              imageUrl: undefined,
-              textPreview: (await blob.text()).slice(0, attachmentPreviewLength),
-          };
+    if (!isImage) {
+        return {
+            imageUrl: undefined,
+            textPreview: decodeBase64Text(dataBase64).slice(0, attachmentPreviewLength),
+        };
+    }
+    async function createThumbnail() {
+        const blob = await (
+            await fetch(`data:application/octet-stream;base64,${dataBase64}`)
+        ).blob();
+        return await toImageThumbnailUrl({
+            file: new File(
+                [
+                    blob,
+                ],
+                name,
+            ),
+            size: attachmentThumbnailSize,
+        });
+    }
+    const pending = pendingImageThumbnails.get(path);
+    const thumbnail =
+        pending?.dataBase64 === dataBase64
+            ? pending.thumbnail
+            : createThumbnail().finally(() => {
+                  if (pendingImageThumbnails.get(path)?.thumbnail === thumbnail) {
+                      pendingImageThumbnails.delete(path);
+                  }
+              });
+    if (pending?.thumbnail !== thumbnail) {
+        pendingImageThumbnails.set(path, {
+            dataBase64,
+            thumbnail,
+        });
+    }
+    return {
+        imageUrl: await thumbnail,
+        textPreview: undefined,
+    };
 }
 
 /**
@@ -56,6 +82,7 @@ export const VirAiChatSentAttachment = defineAppElement<{
     },
     state() {
         return {
+            hasEnteredViewport: false,
             preview: asyncProp({
                 updateCallback: loadPreview,
             }),
@@ -72,8 +99,10 @@ export const VirAiChatSentAttachment = defineAppElement<{
             cursor: pointer;
         }
     `,
-    render({inputs, state, dispatch, events}) {
-        state.preview.update(inputs.attachment);
+    render({inputs, state, updateState, dispatch, events}) {
+        if (state.hasEnteredViewport) {
+            state.preview.update(inputs.attachment);
+        }
         const preview = state.preview.isResolved() ? state.preview.value : undefined;
 
         function open() {
@@ -94,6 +123,16 @@ export const VirAiChatSentAttachment = defineAppElement<{
                 tabindex="0"
                 aria-label="Open ${inputs.attachment.name}"
                 ${tooltip(inputs.attachment.name)}
+                ${onIntersect({}, ({allEntries}) => {
+                    if (
+                        !state.hasEnteredViewport &&
+                        allEntries.some(({isIntersecting}) => isIntersecting)
+                    ) {
+                        updateState({
+                            hasEnteredViewport: true,
+                        });
+                    }
+                })}
                 ${listen('click', open)}
                 ${listen('keydown', (event) => {
                     if (event.key === 'Enter' || event.key === ' ') {

@@ -1,6 +1,7 @@
+import {createKeyedSingleFlight} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {type AnyDuration} from 'date-vir';
-import {asyncProp, css, defineElementEvent, html, listen} from 'element-vir';
+import {asyncProp, css, defineElementEvent, html, listen, onIntersect} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
 import {buildClient} from '../../util/build-client.js';
 import {type MessageAttachment} from '../../util/message-attachments.js';
@@ -14,44 +15,44 @@ const imageReuseDuration = {
 } as const satisfies AnyDuration;
 
 const recentImages = new Map<string, Readonly<{imageUrl: string; expiresAt: number}>>();
-const pendingImageLoads = new Map<string, Promise<string>>();
-let earliestImageExpiry = Infinity;
+const imageLoads = createKeyedSingleFlight<string, string>();
+let imagePruneTimer: ReturnType<typeof globalThis.setTimeout> | undefined;
+
+function isRecentImage({expiresAt}: Readonly<{expiresAt: number}>, now: number) {
+    return now < expiresAt && expiresAt <= now + imageReuseDuration.milliseconds;
+}
+
+function pruneRecentImages() {
+    const now = Date.now();
+    let earliestExpiry = Infinity;
+    recentImages.forEach((recent, path) => {
+        if (isRecentImage(recent, now)) {
+            earliestExpiry = Math.min(earliestExpiry, recent.expiresAt);
+        } else {
+            recentImages.delete(path);
+        }
+    });
+    imagePruneTimer = recentImages.size
+        ? globalThis.setTimeout(pruneRecentImages, earliestExpiry - now)
+        : undefined;
+}
 
 function loadImageUrl(path: string) {
-    const pending = pendingImageLoads.get(path);
-    if (pending) {
-        return pending;
-    }
-    const loading = buildClient
-        .call('readImage', {
+    return imageLoads.run(path, async () => {
+        const {mimeType, dataBase64} = await buildClient.call('readImage', {
             imagePath: path,
-        })
-        .then(({mimeType, dataBase64}) => {
-            const imageUrl = `data:${mimeType};base64,${dataBase64}`;
-            const now = Date.now();
-            if (now >= earliestImageExpiry) {
-                earliestImageExpiry = Infinity;
-                recentImages.forEach(({expiresAt}, recentPath) => {
-                    if (now >= expiresAt) {
-                        recentImages.delete(recentPath);
-                    } else {
-                        earliestImageExpiry = Math.min(earliestImageExpiry, expiresAt);
-                    }
-                });
-            }
-            const expiresAt = now + imageReuseDuration.milliseconds;
-            recentImages.set(path, {
-                imageUrl,
-                expiresAt,
-            });
-            earliestImageExpiry = Math.min(earliestImageExpiry, expiresAt);
-            return imageUrl;
-        })
-        .finally(() => {
-            pendingImageLoads.delete(path);
         });
-    pendingImageLoads.set(path, loading);
-    return loading;
+        const imageUrl = `data:${mimeType};base64,${dataBase64}`;
+        recentImages.set(path, {
+            imageUrl,
+            expiresAt: Date.now() + imageReuseDuration.milliseconds,
+        });
+        imagePruneTimer ||= globalThis.setTimeout(
+            pruneRecentImages,
+            imageReuseDuration.milliseconds,
+        );
+        return imageUrl;
+    });
 }
 
 /** The attachment a `VirAiChatLocalImage` shows, read from its attributes. */
@@ -84,12 +85,16 @@ export const VirAiChatLocalImage = defineAppElement()({
             vertical-align: top;
         }
 
+        .image-control {
+            max-width: 100%;
+            cursor: zoom-in;
+        }
+
         img {
             display: block;
             max-width: 100%;
             max-height: min(32rem, 70dvh);
             border-radius: 8px;
-            cursor: zoom-in;
         }
 
         .message {
@@ -100,17 +105,18 @@ export const VirAiChatLocalImage = defineAppElement()({
     `,
     state() {
         return {
+            hasEnteredViewport: false,
             image: asyncProp({
                 updateCallback: loadImageUrl,
             }),
         };
     },
-    render({host, state, dispatch, events}) {
+    render({host, state, updateState, dispatch, events}) {
         const path = host.getAttribute('path') || '';
         const alt = host.getAttribute('alt') || '';
         const recent = recentImages.get(path);
-        const recentUrl = recent && Date.now() < recent.expiresAt ? recent.imageUrl : undefined;
-        if (!recentUrl) {
+        const recentUrl = recent && isRecentImage(recent, Date.now()) ? recent.imageUrl : undefined;
+        if (!recentUrl && state.hasEnteredViewport) {
             state.image.update(path);
         }
 
@@ -119,35 +125,50 @@ export const VirAiChatLocalImage = defineAppElement()({
         function open() {
             dispatch(
                 new events.opened({
-                    detail: toLocalImageAttachment(host),
+                    detail: {
+                        ...toLocalImageAttachment(host),
+                        fullImageUrl: imageUrl,
+                    },
                 }),
             );
         }
 
-        if (imageUrl) {
-            return html`
-                <img
-                    src=${imageUrl}
-                    alt=${alt || path}
-                    role="button"
-                    tabindex="0"
-                    ${listen('click', open)}
-                    ${listen('keydown', (event) => {
-                        if (event.key === 'Enter' || event.key === ' ') {
-                            event.preventDefault();
-                            open();
-                        }
-                    })}
-                />
-            `;
-        } else if (state.image.isError()) {
-            return html`
-                <span class="message">Couldn't show the image at ${path}.</span>
-            `;
-        } else {
-            return html`
-                <span class="message">Loading image…</span>
-            `;
-        }
+        return html`
+            <span
+                class="image-control"
+                role="button"
+                tabindex="0"
+                aria-label=${alt || path}
+                ${onIntersect({}, ({allEntries}) => {
+                    if (
+                        !state.hasEnteredViewport &&
+                        allEntries.some(({isIntersecting}) => isIntersecting)
+                    ) {
+                        updateState({
+                            hasEnteredViewport: true,
+                        });
+                    }
+                })}
+                ${listen('click', open)}
+                ${listen('keydown', (event) => {
+                    if (event.key === 'Enter' || event.key === ' ') {
+                        event.preventDefault();
+                        open();
+                    }
+                })}
+            >
+                ${imageUrl
+                    ? html`
+                          <img src=${imageUrl} alt=${alt || path} />
+                      `
+                    : state.image.isError()
+                      ? html`
+                            <span class="message">Couldn't show the image at ${path}.</span>
+                        `
+                      : html`
+                            <span class="message">Loading image…</span>
+                        `}
+            </span>
+        `;
     },
 });

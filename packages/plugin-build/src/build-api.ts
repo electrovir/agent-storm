@@ -1166,10 +1166,10 @@ export const buildApi = definePluginApi({
             responseShape: okResponseShape,
         },
         /**
-         * Copies an idle thread, its timeline included, into a new thread that continues the
-         * conversation on its own. The copy is a `ThreadOrigin.SideChat` in the tabs of the thread
-         * that holds the original, or a `ThreadOrigin.PaneChat` beside an original outside Build's
-         * threads.
+         * Copies a thread, its finished timeline items included, into a new thread that continues
+         * the conversation on its own. A running original keeps working. The copy is a
+         * `ThreadOrigin.SideChat` in the tabs of the thread that holds the original, or a
+         * `ThreadOrigin.PaneChat` beside an original outside Build's threads.
          */
         forkThread: {
             requestShape: threadRequestShape,

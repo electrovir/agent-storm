@@ -11,6 +11,7 @@ import {assert} from '@augment-vir/assert';
 import {getObjectTypedEntries, removeNullishValues, type SelectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {RuntimeMode, ThreadOrigin, threadShape, type buildApi} from '../build-api.js';
+import {buildClient} from './build-client.js';
 import {buildMemory, toComposerDraftKey} from './build-memory.js';
 import {
     buildActivityId,
@@ -24,6 +25,7 @@ import {
     loadThreads,
     openThreadDraft,
     removeThread,
+    startThreadSync,
     storeThread,
 } from './build-state.js';
 
@@ -40,12 +42,13 @@ const baseThread = {
 
 async function withThreadListResponse({
     response,
-    test,
+    verify,
 }: Readonly<{
     response: PluginCallResponse<typeof buildApi, 'listThreads'> | Error;
-    test: () => Promise<void>;
+    verify: (readRequestCount: () => number) => Promise<void>;
 }>) {
     const originalFetch = globalThis.fetch;
+    let requestCount = 0;
     /**
      * Every request but the login check needs the login's CSRF token, which lives in this cookie.
      * WebKit has no `cookieStore`, so the cookie is stubbed on this document instead.
@@ -58,9 +61,13 @@ async function withThreadListResponse({
     });
     globalThis.fetch = (input) => {
         const url = input instanceof Request ? input.url : String(input);
+        const isLoginCheck = url.includes(authStatusEndpoint.path);
+        if (!isLoginCheck) {
+            requestCount++;
+        }
         return Promise.resolve(
             Response.json(
-                url.includes(authStatusEndpoint.path)
+                isLoginCheck
                     ? {
                           hasUsers: true,
                           user: {
@@ -80,7 +87,7 @@ async function withThreadListResponse({
         );
     };
     try {
-        await test();
+        await verify(() => requestCount);
     } finally {
         globalThis.fetch = originalFetch;
         /** Uncovers `Document.prototype`'s own `cookie` accessor again. */
@@ -229,7 +236,7 @@ describe(storeThread.name, () => {
 });
 
 describe(loadThreads.name, () => {
-    it('keeps live updates and archives received during a list request', async () => {
+    it('shares concurrent list requests and keeps live updates and archives', async () => {
         const thread = {
             ...baseThread,
             id: 'updated-thread',
@@ -260,10 +267,11 @@ describe(loadThreads.name, () => {
                 paneThreads: [],
                 sideChats: [],
             },
-            async test() {
+            async verify(readRequestCount) {
                 const loading = loadThreads(state);
                 storeThread(state, updated);
                 removeThread(state, archived.id);
+                const overlapping = loadThreads(state);
                 const redirectWhileLoading = findBuildRedirect({
                     state,
                     subPaths: [
@@ -271,6 +279,8 @@ describe(loadThreads.name, () => {
                     ],
                 });
                 await loading;
+                await overlapping;
+                assert.strictEquals(readRequestCount(), 1);
 
                 assert.deepEquals(
                     {
@@ -545,6 +555,40 @@ describe(findThreadRepos.name, () => {
             );
         } finally {
             folderData.destroy();
+        }
+    });
+});
+
+describe(startThreadSync.name, () => {
+    it('reads the threads again after a reconnect during a read', async () => {
+        const state = createBuildState();
+        const originalClient = {
+            ...buildClient,
+        };
+        const reconnectListeners: (() => void)[] = [];
+        buildClient.listen = () => () => Promise.resolve();
+        buildClient.listenToReconnect = (listener) => {
+            reconnectListeners.push(listener);
+            return () => undefined;
+        };
+        try {
+            await withThreadListResponse({
+                response: {
+                    threads: [],
+                    paneThreads: [],
+                    sideChats: [],
+                },
+                async verify(readRequestCount) {
+                    const stop = startThreadSync(state);
+                    reconnectListeners.forEach((listener) => listener());
+                    await loadThreads(state);
+                    stop();
+
+                    assert.strictEquals(readRequestCount(), 2);
+                },
+            });
+        } finally {
+            Object.assign(buildClient, originalClient);
         }
     });
 });

@@ -10,7 +10,7 @@ import {
 } from '@agent-storm/core/frontend';
 import {isReviewFolder} from '@agent-storm/plugin-review';
 import {extractErrorMessage} from '@augment-vir/common';
-import {html, keyed, listen} from 'element-vir';
+import {guard, html, keyed, listen, type HtmlInterpolation} from 'element-vir';
 import {defineShape} from 'object-shape-tester';
 import {createSizedIcon, LucideMessageSquareIcon} from 'vira';
 import {aiChatPaneId, aiChatTabLabel, parseThreadScope} from '../../build-api.js';
@@ -37,12 +37,20 @@ const aiChatTabStateShape = defineShape({
     parentThreadId: '',
 });
 
+const chatTabTitleBindings = new WeakMap<
+    Readonly<typeof aiChatTabStateShape.runtimeType>,
+    Readonly<{
+        source: (typeof VirAiChatTabTitle.InputsType)['source'];
+        binding: HtmlInterpolation;
+    }>
+>();
+
 const chatTabIconBindings = new WeakMap<
     Readonly<typeof aiChatTabStateShape.runtimeType>,
     Readonly<{
         state: BuildState;
         threadId: string;
-        binding: ReturnType<typeof html>;
+        binding: HtmlInterpolation;
     }>
 >();
 
@@ -146,14 +154,42 @@ export const aiChatPane: PaneDefinition<typeof aiChatTabStateShape> = {
     icon: aiChatIcon,
     renderTabLabel({tabState, context}) {
         const state = findBuildState(context);
-        return state && tabState.threadId && tabState.parentThreadId
-            ? html`
-                  <${VirAiChatTabTitle.assign({
-                      sideChats: state.sideChats,
-                      threadId: tabState.threadId,
-                  })}></${VirAiChatTabTitle}>
-              `
-            : aiChatTabLabel;
+        if (!state || !tabState.threadId || !tabState.parentThreadId) {
+            return aiChatTabLabel;
+        }
+        const cached = chatTabTitleBindings.get(tabState);
+        if (
+            cached?.source.sideChats === state.sideChats &&
+            cached.source.threadId === tabState.threadId
+        ) {
+            return cached.binding;
+        }
+        const source = {
+            sideChats: state.sideChats,
+            threadId: tabState.threadId,
+        };
+        const binding = guard(
+            [
+                source.sideChats,
+                source.threadId,
+            ],
+            () => {
+                /** The element subscribes to its inputs only in init, so new inputs need a new element. */
+                return keyed(
+                    source,
+                    html`
+                        <${VirAiChatTabTitle.assign({
+                            source,
+                        })}></${VirAiChatTabTitle}>
+                    `,
+                );
+            },
+        );
+        chatTabTitleBindings.set(tabState, {
+            source,
+            binding,
+        });
+        return binding;
     },
     renderTabIcon({tabState, context}) {
         const state = findBuildState(context);
@@ -164,15 +200,18 @@ export const aiChatPane: PaneDefinition<typeof aiChatTabStateShape> = {
         if (cached?.state === state && cached.threadId === tabState.threadId) {
             return cached.binding;
         }
-        const binding = html`
-            <${VirAiChatTabIcon.assign({
-                threads: state.threads,
-                sideChats: state.sideChats,
-                paneThreads: state.paneThreads,
-                threadId: tabState.threadId,
-                icon: aiChatIcon,
-            })}></${VirAiChatTabIcon}>
-        `;
+        const inputs = {
+            threadLists: state,
+            threadId: tabState.threadId,
+            icon: aiChatIcon,
+        };
+        /** The element subscribes to its inputs only in init, so new inputs need a new element. */
+        const binding = keyed(
+            inputs,
+            html`
+                <${VirAiChatTabIcon.assign(inputs)}></${VirAiChatTabIcon}>
+            `,
+        );
         chatTabIconBindings.set(tabState, {
             state,
             threadId: tabState.threadId,

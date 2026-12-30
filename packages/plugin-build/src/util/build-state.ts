@@ -225,7 +225,13 @@ export async function confirmThreadArchive({
     }
 }
 
-const pendingThreadLoads = new WeakMap<Readonly<BuildState>, Set<string>>();
+const pendingThreadLoads = new WeakMap<
+    Readonly<BuildState>,
+    Readonly<{
+        changedThreadIds: Set<string>;
+        reading: Promise<void>;
+    }>
+>();
 
 function mergeThreadChanges({
     snapshot,
@@ -268,44 +274,56 @@ function mergeThreadChanges({
 }
 
 /** Loads the active thread lists, keeping changes received while the request is in flight. */
-export async function loadThreads(state: Readonly<BuildState>) {
+export function loadThreads(state: Readonly<BuildState>) {
+    const pending = pendingThreadLoads.get(state);
+    if (pending) {
+        return pending.reading;
+    }
     const changedThreadIds = new Set<string>();
-    pendingThreadLoads.set(state, changedThreadIds);
-    try {
-        const {threads, sideChats, paneThreads} = await buildClient.call('listThreads', {});
-        if (pendingThreadLoads.get(state) !== changedThreadIds) {
-            return;
-        }
-        state.threads.setValue(
-            mergeThreadChanges({
-                snapshot: threads,
-                current: state.threads.value || [],
-                changedThreadIds,
-            }),
-        );
-        state.sideChats.setValue(
-            mergeThreadChanges({
-                snapshot: sideChats,
-                current: state.sideChats.value,
-                changedThreadIds,
-            }),
-        );
-        state.paneThreads.setValue(
-            mergeThreadChanges({
-                snapshot: paneThreads,
-                current: state.paneThreads.value,
-                changedThreadIds,
-            }),
-        );
-        state.loadError.setValue(undefined);
-        state.hasLoadedInitialThreads.setValue(true);
-    } catch (error) {
-        if (pendingThreadLoads.get(state) === changedThreadIds) {
-            state.loadError.setValue(extractErrorMessage(error));
-        }
-    } finally {
-        if (pendingThreadLoads.get(state) === changedThreadIds) {
-            pendingThreadLoads.delete(state);
+    const reading = readSnapshot();
+    pendingThreadLoads.set(state, {
+        changedThreadIds,
+        reading,
+    });
+    return reading;
+
+    async function readSnapshot() {
+        try {
+            const {threads, sideChats, paneThreads} = await buildClient.call('listThreads', {});
+            if (pendingThreadLoads.get(state)?.changedThreadIds !== changedThreadIds) {
+                return;
+            }
+            state.threads.setValue(
+                mergeThreadChanges({
+                    snapshot: threads,
+                    current: state.threads.value || [],
+                    changedThreadIds,
+                }),
+            );
+            state.sideChats.setValue(
+                mergeThreadChanges({
+                    snapshot: sideChats,
+                    current: state.sideChats.value,
+                    changedThreadIds,
+                }),
+            );
+            state.paneThreads.setValue(
+                mergeThreadChanges({
+                    snapshot: paneThreads,
+                    current: state.paneThreads.value,
+                    changedThreadIds,
+                }),
+            );
+            state.loadError.setValue(undefined);
+            state.hasLoadedInitialThreads.setValue(true);
+        } catch (error) {
+            if (pendingThreadLoads.get(state)?.changedThreadIds === changedThreadIds) {
+                state.loadError.setValue(extractErrorMessage(error));
+            }
+        } finally {
+            if (pendingThreadLoads.get(state)?.changedThreadIds === changedThreadIds) {
+                pendingThreadLoads.delete(state);
+            }
         }
     }
 }
@@ -320,7 +338,7 @@ export function storeThread(state: Readonly<BuildState>, thread: Readonly<Thread
         removeThread(state, thread.id);
         return;
     }
-    pendingThreadLoads.get(state)?.add(thread.id);
+    pendingThreadLoads.get(state)?.changedThreadIds.add(thread.id);
     const threadGroup =
         thread.origin === ThreadOrigin.SideChat
             ? state.sideChats
@@ -412,7 +430,7 @@ export function findActiveThread(
 
 /** Drops one thread from the state's list, such as one archived or one that failed to create. */
 export function removeThread(state: Readonly<BuildState>, threadId: string) {
-    pendingThreadLoads.get(state)?.add(threadId);
+    pendingThreadLoads.get(state)?.changedThreadIds.add(threadId);
     [
         state.threads,
         state.sideChats,
@@ -437,6 +455,8 @@ export function startThreadSync(state: Readonly<BuildState>) {
         }),
     ];
     const removeReconnectListener = buildClient.listenToReconnect(() => {
+        /** The in-flight response may predate events missed while the socket was closed. */
+        pendingThreadLoads.delete(state);
         void loadThreads(state);
     });
     return () => {

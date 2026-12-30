@@ -1,8 +1,13 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {ThreadItemKind, ThreadItemStatus, type ThreadItem} from '../build-api.js';
-import {buildMinimapTurns, getMinimapViewport, updateLastMinimapReply} from './chat-minimap.js';
-import {applyItemDelta} from './thread-timeline.js';
+import {
+    buildMinimapTurns,
+    getMinimapViewport,
+    haveSameMinimapTurnIds,
+    updateLastMinimapReply,
+} from './chat-minimap.js';
+import {applyItemDelta, readMinimapTurns} from './thread-timeline.js';
 
 function createItem(overrides: Readonly<Partial<ThreadItem>>): ThreadItem {
     return {
@@ -22,7 +27,71 @@ function createItem(overrides: Readonly<Partial<ThreadItem>>): ThreadItem {
 }
 
 describe(updateLastMinimapReply.name, () => {
+    it('reuses the turn order across reply updates and detects a reordered list', () => {
+        const reply = createItem({
+            kind: ThreadItemKind.AssistantMessage,
+            text: 'Checking',
+        });
+        const reads = {
+            count: 0,
+        };
+        const turns = new Proxy(
+            buildMinimapTurns([
+                createItem({
+                    id: 'first',
+                    kind: ThreadItemKind.UserMessage,
+                }),
+                createItem({
+                    id: 'second',
+                    kind: ThreadItemKind.UserMessage,
+                }),
+                reply,
+            ]),
+            {
+                get(target, property, receiver) {
+                    reads.count++;
+                    return Reflect.get(target, property, receiver);
+                },
+            },
+        );
+        const nextItem = {
+            ...reply,
+            text: 'Checking the build.',
+        };
+        const updated = updateLastMinimapReply({
+            turns,
+            previousItem: reply,
+            nextItem,
+        });
+        const finalTurns = updateLastMinimapReply({
+            turns: updated,
+            previousItem: nextItem,
+            nextItem: {
+                ...nextItem,
+                text: 'Checking the build. It passes.',
+            },
+        });
+        reads.count = 0;
+        assert.isTrue(
+            haveSameMinimapTurnIds({
+                previous: turns,
+                next: finalTurns,
+            }),
+        );
+        assert.strictEquals(reads.count, 0);
+        assert.isFalse(
+            haveSameMinimapTurnIds({
+                previous: turns,
+                next: finalTurns.toReversed(),
+            }),
+        );
+    });
+
     it('keeps the previous preview until the final reply has text', () => {
+        const previousItem = createItem({
+            kind: ThreadItemKind.AssistantMessage,
+            text: ' \n ',
+        });
         const turns = [
             {
                 id: 'request',
@@ -33,14 +102,22 @@ describe(updateLastMinimapReply.name, () => {
         assert.strictEquals(
             updateLastMinimapReply({
                 turns,
-                text: ' \n ',
+                previousItem,
+                nextItem: {
+                    ...previousItem,
+                    text: `${previousItem.text} `,
+                },
             }),
             turns,
         );
         assert.deepEquals(
             updateLastMinimapReply({
                 turns,
-                text: '  The build passes.  ',
+                previousItem,
+                nextItem: {
+                    ...previousItem,
+                    text: `${previousItem.text}The build passes.  `,
+                },
             }),
             [
                 {
@@ -129,8 +206,8 @@ describe(buildMinimapTurns.name, () => {
                 text: 'The build',
             }),
         ];
-        const initialTurns = buildMinimapTurns(items);
-        const turns = buildMinimapTurns(
+        const initialTurns = readMinimapTurns(items);
+        const turns = readMinimapTurns(
             applyItemDelta(items, {
                 itemId: 'assistant-reply',
                 delta: ' passes.',
@@ -160,6 +237,43 @@ describe(buildMinimapTurns.name, () => {
                 userTextReads: 1,
             },
         );
+    });
+
+    it('keeps a full preview through more deltas and updates it for a new reply', () => {
+        const items = [
+            createItem({
+                id: 'question',
+                kind: ThreadItemKind.UserMessage,
+                text: 'Check the build.',
+            }),
+            createItem({
+                id: 'long-reply',
+                kind: ThreadItemKind.AssistantMessage,
+                text: 'Build details. '.repeat(130),
+            }),
+        ];
+        const turns = readMinimapTurns(items);
+        const streamed = applyItemDelta(items, {
+            itemId: 'long-reply',
+            delta: 'More details.',
+        }).items;
+        assert.strictEquals(readMinimapTurns(streamed), turns);
+
+        const nextReply = [
+            ...streamed,
+            createItem({
+                id: 'follow-up',
+                kind: ThreadItemKind.AssistantMessage,
+            }),
+        ];
+        assert.strictEquals(readMinimapTurns(nextReply)[0]?.replyText, turns[0]?.replyText);
+        const nextTurns = readMinimapTurns(
+            applyItemDelta(nextReply, {
+                itemId: 'follow-up',
+                delta: 'Build finished.',
+            }).items,
+        );
+        assert.strictEquals(nextTurns[0]?.replyText, 'Build finished.');
     });
 
     it('drops attachment paths and ignores items before the first user message', () => {

@@ -1,4 +1,3 @@
-import {getOrSetFromMap} from '@augment-vir/common';
 import {classMap, css, guard, html, nothing, unsafeHTML} from 'element-vir';
 import {micromark} from 'micromark';
 import {viraThemeByKeys} from 'vira';
@@ -30,9 +29,25 @@ function markWords({
     marks: ReadonlyArray<Readonly<ChatMarkdownMark>>;
 }>) {
     /** Marks are consumed as they match, so scanning stops once none are left. */
-    const marksByText = new Map<string, Set<Readonly<ChatMarkdownMark>>>();
+    const marksByText = new Map<
+        string,
+        Readonly<ChatMarkdownMark> | Set<Readonly<ChatMarkdownMark>>
+    >();
     marks.forEach((mark) => {
-        getOrSetFromMap(marksByText, mark.text, () => new Set()).add(mark);
+        const previousMarks = marksByText.get(mark.text);
+        if (previousMarks instanceof Set) {
+            previousMarks.add(mark);
+        } else if (previousMarks !== mark) {
+            marksByText.set(
+                mark.text,
+                previousMarks
+                    ? new Set([
+                          previousMarks,
+                          mark,
+                      ])
+                    : mark,
+            );
+        }
     });
     const hasWhitespaceMarks = marks.some(({text}) => whitespaceOnlyPattern.test(text));
     const whitespace = /\s+/g;
@@ -40,12 +55,13 @@ function markWords({
 
     function markWord(word: string) {
         const wordMarks = marksByText.get(word);
-        const mark = wordMarks?.values().next().value;
-        if (!wordMarks || !mark) {
+        const mark = wordMarks instanceof Set ? wordMarks.values().next().value : wordMarks;
+        if (!mark) {
             return word;
         }
-        wordMarks.delete(mark);
-        if (!wordMarks.size) {
+        if (wordMarks instanceof Set && wordMarks.size > 1) {
+            wordMarks.delete(mark);
+        } else {
             marksByText.delete(word);
         }
         return `<mark style="background-color: ${mark.color}; box-shadow: 0 0 0 2px ${mark.color};">${word}</mark>`;
@@ -416,6 +432,14 @@ export function renderChatMarkdown({
         );
     }
 
+    const dependencies = [
+        text,
+        hasLineBreaks,
+        hasLocalImages,
+    ];
+    marks?.forEach(({text: markText, color}) => {
+        dependencies.push(markText, color);
+    });
     return html`
         <div
             class=${classMap({
@@ -428,20 +452,7 @@ export function renderChatMarkdown({
                     : {}),
             })}
         >
-            ${guard(
-                [
-                    text,
-                    hasLineBreaks,
-                    hasLocalImages,
-                    ...(marks?.flatMap(({text: markText, color}) => {
-                        return [
-                            markText,
-                            color,
-                        ];
-                    }) || []),
-                ],
-                renderMarkdownContent,
-            )}
+            ${guard(dependencies, renderMarkdownContent)}
         </div>
     `;
 }

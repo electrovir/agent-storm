@@ -7,27 +7,38 @@ import {type AttachmentGallery, type MessageAttachment} from '../../util/message
 
 const closeIcon = createSizedIcon(LucideXIcon, 16);
 
-async function loadContent({path, isImage}: Readonly<MessageAttachment>) {
-    /** `readUpload` only reads uploads, and an image can also be one a chat message shows. */
-    if (isImage) {
-        const {mimeType, dataBase64} = await buildClient.call('readImage', {
-            imagePath: path,
-        });
+function loadContent({path, isImage, fullImageUrl}: Readonly<MessageAttachment>) {
+    if (fullImageUrl) {
         return {
-            imageUrl: `data:${mimeType};base64,${dataBase64}`,
+            imageUrl: fullImageUrl,
             text: undefined,
         };
+    } else if (isImage) {
+        /** `readUpload` only reads uploads, and an image can also be one a chat message shows. */
+        return buildClient
+            .call('readImage', {
+                imagePath: path,
+            })
+            .then(({mimeType, dataBase64}) => {
+                return {
+                    imageUrl: `data:${mimeType};base64,${dataBase64}`,
+                    text: undefined,
+                };
+            });
+    } else {
+        return buildClient
+            .call('readUpload', {
+                uploadPath: path,
+            })
+            .then(async ({dataBase64}) => {
+                const text = await (await fetch(`data:text/plain;base64,${dataBase64}`)).text();
+                return {
+                    imageUrl: undefined,
+                    /** A NUL character marks a binary file, which has no readable text. */
+                    text: text.includes('\0') ? undefined : text,
+                };
+            });
     }
-
-    const {dataBase64} = await buildClient.call('readUpload', {
-        uploadPath: path,
-    });
-    const text = await (await fetch(`data:text/plain;base64,${dataBase64}`)).text();
-    return {
-        imageUrl: undefined,
-        /** A NUL character marks a binary file, which has no readable text. */
-        text: text.includes('\0') ? undefined : text,
-    };
 }
 
 /**
@@ -45,7 +56,10 @@ export const VirAiChatAttachmentViewer = defineAppElement<{
     },
     state() {
         return {
-            content: asyncProp({
+            content: asyncProp<
+                Awaited<ReturnType<typeof loadContent>>,
+                Readonly<MessageAttachment>
+            >({
                 updateCallback: loadContent,
             }),
         };

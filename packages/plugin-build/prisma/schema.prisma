@@ -1,6 +1,7 @@
 generator client {
-  provider = "prisma-client"
-  output   = "../src/server/generated"
+  provider        = "prisma-client"
+  output          = "../src/server/generated"
+  previewFeatures = ["partialIndexes"]
 }
 
 datasource db {
@@ -142,6 +143,7 @@ model Thread {
 
   @@index([deactivatedAt, updatedAt])
   @@index([ownerUserId])
+  @@index([cwd, origin, deactivatedAt, createdAt(sort: Desc)])
 }
 
 model ThreadItem {
@@ -164,7 +166,9 @@ model ThreadItem {
 
   @@unique([threadId, providerItemId])
   @@index([threadId, order])
+  @@index([threadId, order], map: "ThreadItem_userMessage_threadId_order_idx", where: { kind: "userMessage" })
   @@index([kind, threadId])
+  @@index([kind, threadId, createdAt], where: { kind: "userMessage" })
   @@index([status])
 }
 

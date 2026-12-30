@@ -1,3 +1,4 @@
+import {createKeyedSingleFlight} from '@agent-storm/common';
 import {defineAppElement, formatLocalTime, type HourCycle} from '@agent-storm/core/frontend';
 import {type PlanLimits} from '@agent-storm/plugin-usage/src/usage-api.js';
 import {check} from '@augment-vir/assert';
@@ -56,9 +57,18 @@ const historyAge = {
     milliseconds: 604_800_000,
 } as const satisfies AnyDuration;
 
-async function readLimits({authMethodId}: Readonly<{authMethodId: string; readCount: number}>) {
-    return await buildClient.call('readAuthPlanLimits', {
-        authMethodId,
+const planLimitReads = createKeyedSingleFlight<string, PlanLimits>();
+/**
+ * Only mounted elements hear what makes a pending read stale, so the last to unmount drops them
+ * all.
+ */
+let mountedPlanUsageCount = 0;
+
+function readLimits({authMethodId}: Readonly<{authMethodId: string; readCount: number}>) {
+    return planLimitReads.run(authMethodId, () => {
+        return buildClient.call('readAuthPlanLimits', {
+            authMethodId,
+        });
     });
 }
 
@@ -113,6 +123,7 @@ export const VirAiChatPlanUsage = defineAppElement<{
         };
     },
     init({state, updateState}) {
+        mountedPlanUsageCount++;
         const readTimer = setInterval(() => {
             updateState({
                 readCount: state.readCount + 1,
@@ -122,6 +133,7 @@ export const VirAiChatPlanUsage = defineAppElement<{
             removers: [
                 () => clearInterval(readTimer),
                 buildClient.listen('authPlanLimitsChanged', ({authMethodId, planLimits}) => {
+                    planLimitReads.discard(authMethodId);
                     updateState({
                         planLoginLimits: {
                             ...state.planLoginLimits,
@@ -130,6 +142,7 @@ export const VirAiChatPlanUsage = defineAppElement<{
                     });
                 }),
                 buildClient.listenToReconnect(() => {
+                    planLimitReads.discardAll();
                     updateState({
                         readCount: state.readCount + 1,
                     });
@@ -138,6 +151,9 @@ export const VirAiChatPlanUsage = defineAppElement<{
         });
     },
     cleanup({state}) {
+        if (--mountedPlanUsageCount === 0) {
+            planLimitReads.discardAll();
+        }
         void Promise.all(state.removers.map(async (remove) => await remove()));
     },
     styles() {

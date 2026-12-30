@@ -19,6 +19,8 @@ import {
     findPathName,
     findTurnTimings,
     groupThreadsByRepo,
+    readComposerSummary,
+    readMinimapTurns,
     readTimelineImagePaths,
     summarizeWork,
     TimelineEntryKind,
@@ -300,6 +302,100 @@ describe(upsertItems.name, () => {
         );
     });
 
+    it('replaces the last saved item without scanning earlier IDs', () => {
+        const reads = {
+            ids: 0,
+        };
+        const earlier = new Proxy(
+            createItem({
+                id: 'earlier',
+                order: 1,
+            }),
+            {
+                get(target, key, receiver) {
+                    if (key === 'id') {
+                        reads.ids++;
+                    }
+                    return Reflect.get(target, key, receiver);
+                },
+            },
+        );
+        const prompt = createItem({
+            id: 'prompt',
+            kind: ThreadItemKind.UserMessage,
+            order: 2,
+            text: 'Request.',
+        });
+        const items = upsertItems({
+            items: [earlier],
+            changedItems: [prompt],
+        });
+        const streamed = applyItemDelta(items, {
+            itemId: prompt.id,
+            delta: ' More text.',
+        }).items;
+        readComposerSummary(streamed);
+        const readsBeforeSave = reads.ids;
+        const replacement = {
+            ...prompt,
+            kind: ThreadItemKind.Command,
+            order: 0,
+        };
+        const saved = upsertItems({
+            items: streamed,
+            changedItems: [replacement],
+        });
+
+        assert.strictEquals(reads.ids, readsBeforeSave);
+        assert.deepEquals(
+            {
+                items: saved,
+                history: readComposerSummary(saved).history,
+            },
+            {
+                items: [
+                    replacement,
+                    earlier,
+                ],
+                history: [],
+            },
+        );
+    });
+
+    it('sorts again when an item receives a valid order', () => {
+        const items = upsertItems({
+            items: [],
+            changedItems: [
+                3,
+                NaN,
+                1,
+                4,
+            ].map((order, index) => {
+                return createItem({
+                    id: `item-${index}`,
+                    order,
+                });
+            }),
+        });
+        assert.deepEquals(
+            upsertItems({
+                items,
+                changedItems: [
+                    createItem({
+                        id: 'item-1',
+                        order: 5,
+                    }),
+                ],
+            }).map(({order}) => order),
+            [
+                1,
+                3,
+                4,
+                5,
+            ],
+        );
+    });
+
     it('reuses timeline order after sorting a replacement for an older item', () => {
         const reads = {
             firstOrder: 0,
@@ -366,7 +462,179 @@ describe(upsertItems.name, () => {
     });
 });
 
+describe(readComposerSummary.name, () => {
+    it('reuses composer history and minimap turns through tool changes', () => {
+        const tool = createItem({
+            id: 'first-tool',
+            kind: ThreadItemKind.ToolCall,
+            order: 2,
+        });
+        const items = [
+            createItem({
+                id: 'prompt',
+                kind: ThreadItemKind.UserMessage,
+                order: 1,
+                text: 'First request.',
+            }),
+            tool,
+            createItem({
+                id: 'reply',
+                kind: ThreadItemKind.AssistantMessage,
+                order: 3,
+            }),
+        ];
+        const summary = readComposerSummary(items);
+        const turns = readMinimapTurns(items);
+        const added = upsertItems({
+            items,
+            changedItems: [
+                {
+                    ...tool,
+                    id: 'next-tool',
+                    order: 4,
+                },
+            ],
+        });
+        const replaced = upsertItems({
+            items: added,
+            changedItems: [
+                {
+                    ...tool,
+                    text: 'Updated output.',
+                },
+            ],
+        });
+        assert.strictEquals(readComposerSummary(added), summary);
+        assert.strictEquals(readComposerSummary(replaced), summary);
+        assert.strictEquals(readMinimapTurns(added), turns);
+        assert.strictEquals(readMinimapTurns(replaced), turns);
+    });
+
+    it('rebuilds history after a reorder or replacement of a contributing item', () => {
+        const earlier = createItem({
+            id: 'earlier',
+            kind: ThreadItemKind.UserMessage,
+            order: 1,
+            text: 'Earlier request.',
+        });
+        const later = {
+            ...earlier,
+            id: 'later',
+            order: 3,
+            text: 'Later request.',
+        };
+        const reply = createItem({
+            id: 'reply',
+            kind: ThreadItemKind.AssistantMessage,
+            order: 2,
+        });
+        const items = [
+            later,
+            earlier,
+            reply,
+        ];
+        readComposerSummary(items);
+        readMinimapTurns(items);
+        const sorted = upsertItems({
+            items,
+            changedItems: [
+                createItem({
+                    id: 'tool',
+                    kind: ThreadItemKind.ToolCall,
+                    order: 4,
+                }),
+            ],
+        });
+        const replaced = upsertItems({
+            items: sorted,
+            changedItems: [
+                earlier,
+                reply,
+            ].map((item) => {
+                return {
+                    ...item,
+                    kind: ThreadItemKind.ToolCall,
+                };
+            }),
+        });
+        assert.deepEquals(
+            [
+                sorted,
+                replaced,
+            ].map(readComposerSummary),
+            [
+                {
+                    history: [
+                        'Earlier request.',
+                        'Later request.',
+                    ],
+                    hasReply: true,
+                },
+                {
+                    history: ['Later request.'],
+                    hasReply: false,
+                },
+            ],
+        );
+        assert.deepEquals(
+            [
+                sorted,
+                replaced,
+            ].map((timeline) => readMinimapTurns(timeline).map(({id}) => id)),
+            [
+                [
+                    'earlier',
+                    'later',
+                ],
+                ['later'],
+            ],
+        );
+    });
+});
+
 describe(applyItemDelta.name, () => {
+    it('keeps the previous command lookup through a delta to the last item', () => {
+        const command = createItem({
+            id: 'command',
+            text: 'start',
+        });
+        const reply = createItem({
+            id: 'reply',
+            kind: ThreadItemKind.AssistantMessage,
+            text: 'hello',
+        });
+        const firstDelta = applyItemDelta(
+            [
+                command,
+                reply,
+            ],
+            {
+                itemId: command.id,
+                delta: ' next',
+            },
+        );
+        const secondDelta = applyItemDelta(firstDelta.items, {
+            itemId: reply.id,
+            delta: ' world',
+        });
+        Object.assign(secondDelta.items, {
+            findLastIndex() {
+                throw new Error('Searched the timeline again.');
+            },
+        });
+        const lastDelta = applyItemDelta(secondDelta.items, {
+            itemId: command.id,
+            delta: ' done',
+        });
+        assert.deepEquals(
+            lastDelta.items.map(({text}) => text),
+            [
+                'start next done',
+                'hello world',
+            ],
+        );
+    });
+
     it('appends to the matching item only', () => {
         assert.deepEquals(
             applyItemDelta(
@@ -599,6 +867,158 @@ describe(buildTimeline.name, () => {
             ],
         );
     });
+    it('reuses earlier rows when the final work item is saved', () => {
+        const reads = {
+            promptKind: 0,
+        };
+        const command = createItem({
+            id: 'command',
+            order: 2,
+            text: 'Running',
+        });
+        const tool = createItem({
+            id: 'tool',
+            order: 3,
+            kind: ThreadItemKind.ToolCall,
+            status: ThreadItemStatus.InProgress,
+            imagePaths: [
+                '/work/old.png',
+            ],
+        });
+        const items = upsertItems({
+            items: [],
+            changedItems: [
+                {
+                    ...createItem({
+                        id: 'prompt',
+                        order: 1,
+                    }),
+                    get kind() {
+                        reads.promptKind++;
+                        return ThreadItemKind.UserMessage;
+                    },
+                },
+                command,
+                tool,
+            ],
+        });
+        const initial = buildTimeline(items);
+        const work = assertWrap.isDefined(initial[1]);
+        readTimelineImagePaths(work.items);
+        findLastLiveTimelineItem(work.items);
+        summarizeWork(work.items);
+
+        const streamed = applyItemDelta(items, {
+            itemId: command.id,
+            delta: ' checks',
+        });
+        const saved = buildTimeline(
+            upsertItems({
+                items: streamed.items,
+                changedItems: [
+                    {
+                        ...tool,
+                        kind: ThreadItemKind.FileChange,
+                        status: ThreadItemStatus.Completed,
+                        imagePaths: [
+                            '/work/new.png',
+                        ],
+                    },
+                ],
+            }),
+        );
+        const savedWork = assertWrap.isDefined(saved[1]);
+        assert.strictEquals(saved[0], assertWrap.isDefined(initial[0]));
+        assert.deepEquals(
+            {
+                promptKindReads: reads.promptKind,
+                commandText: savedWork.items[0]?.text,
+                images: readTimelineImagePaths(savedWork.items),
+                liveItem: findLastLiveTimelineItem(savedWork.items),
+                summary: summarizeWork(savedWork.items),
+            },
+            {
+                promptKindReads: 1,
+                commandText: 'Running checks',
+                images: [
+                    '/work/new.png',
+                ],
+                liveItem: undefined,
+                summary: 'Ran 1 command, Changed 1 file',
+            },
+        );
+    });
+
+    it('reuses earlier rows when a new item extends the final work log', () => {
+        const reads = {
+            promptKind: 0,
+        };
+        const items = upsertItems({
+            items: [],
+            changedItems: [
+                {
+                    ...createItem({
+                        id: 'prompt',
+                        order: 1,
+                    }),
+                    get kind() {
+                        reads.promptKind++;
+                        return ThreadItemKind.UserMessage;
+                    },
+                },
+                createItem({
+                    id: 'command',
+                    order: 2,
+                    text: 'Running',
+                }),
+            ],
+        });
+        const previous = buildTimeline(items);
+        const work = assertWrap.isDefined(previous[1]);
+        readTimelineImagePaths(work.items);
+        findLastLiveTimelineItem(work.items);
+
+        const appended = upsertItems({
+            items,
+            changedItems: [
+                createItem({
+                    id: 'tool',
+                    order: 3,
+                    kind: ThreadItemKind.ToolCall,
+                    status: ThreadItemStatus.InProgress,
+                    imagePaths: [
+                        '/work/new.png',
+                    ],
+                }),
+            ],
+        });
+        const streamed = applyItemDelta(appended, {
+            itemId: 'command',
+            delta: ' checks',
+        });
+        const timeline = buildTimeline(streamed.items);
+        const updatedWork = assertWrap.isDefined(timeline[1]);
+        assert.strictEquals(timeline[0], assertWrap.isDefined(previous[0]));
+        assert.deepEquals(
+            {
+                promptKindReads: reads.promptKind,
+                commandText: updatedWork.items[0]?.text,
+                images: readTimelineImagePaths(updatedWork.items),
+                liveItemId: findLastLiveTimelineItem(updatedWork.items)?.id,
+                summary: summarizeWork(updatedWork.items),
+            },
+            {
+                promptKindReads: 1,
+                commandText: 'Running checks',
+                images: [
+                    '/work/new.png',
+                ],
+                liveItemId: 'tool',
+                summary: 'Ran 1 command, Used 1 tool',
+            },
+        );
+    });
+
     it('rebuilds every row when two rows stream before rendering', () => {
         const items = [
             createItem({
@@ -886,6 +1306,119 @@ describe(findTurnTimings.name, () => {
                 isLatestTurnOpen: false,
             })[lastItem.id]?.endedAt,
             updatedAt,
+        );
+    });
+
+    it('reuses finished-turn timings for saves in the same open turn', () => {
+        const orderedItems = upsertItems({
+            items: [],
+            changedItems: items,
+        });
+        buildTimeline(orderedItems);
+        const lastItem = assertWrap.isDefined(orderedItems.at(-1));
+        const priorTimings = findTurnTimings({
+            items: orderedItems,
+            isLatestTurnOpen: true,
+        });
+        findTurnTimings({
+            items: orderedItems,
+            isLatestTurnOpen: false,
+        });
+
+        const savedItem = {
+            ...lastItem,
+            updatedAt: 30_000,
+        };
+        const saved = upsertItems({
+            items: orderedItems,
+            changedItems: [
+                savedItem,
+            ],
+        });
+        assert.strictEquals(
+            findTurnTimings({
+                items: saved,
+                isLatestTurnOpen: true,
+            }),
+            priorTimings,
+        );
+        assert.strictEquals(
+            findTurnTimings({
+                items: saved,
+                isLatestTurnOpen: false,
+            })[lastItem.id]?.endedAt,
+            savedItem.updatedAt,
+        );
+
+        const reassigned = upsertItems({
+            items: saved,
+            changedItems: [
+                {
+                    ...savedItem,
+                    turnId: 'first',
+                },
+            ],
+        });
+        assert.deepEquals(
+            findTurnTimings({
+                items: reassigned,
+                isLatestTurnOpen: true,
+            }),
+            {
+                'second-message': {
+                    startedAt: 20_000,
+                    endedAt: 20_000,
+                },
+            },
+        );
+    });
+
+    it('keeps finished-turn timings when work is appended to the open turn', () => {
+        const firstCommand = createItem({
+            id: 'second-command',
+            turnId: 'second',
+            createdAt: 26_000,
+            updatedAt: 27_000,
+        });
+        const orderedItems = upsertItems({
+            items,
+            changedItems: [
+                firstCommand,
+            ],
+        });
+        buildTimeline(orderedItems);
+        const finishedTimings = findTurnTimings({
+            items: orderedItems,
+            isLatestTurnOpen: true,
+        });
+        const appendedCommand = {
+            ...firstCommand,
+            id: 'final-command',
+            updatedAt: 30_000,
+        };
+        const appended = upsertItems({
+            items: orderedItems,
+            changedItems: [
+                appendedCommand,
+            ],
+        });
+
+        assert.strictEquals(
+            findTurnTimings({
+                items: appended,
+                isLatestTurnOpen: true,
+            }),
+            finishedTimings,
+        );
+        assert.deepEquals(
+            findTurnTimings({
+                items: appended,
+                isLatestTurnOpen: false,
+            })[appendedCommand.id],
+            {
+                startedAt: 20_000,
+                endedAt: appendedCommand.updatedAt,
+            },
         );
     });
 

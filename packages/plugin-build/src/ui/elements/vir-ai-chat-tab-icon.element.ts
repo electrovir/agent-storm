@@ -30,12 +30,11 @@ const unreadTabIcon = html`
 `;
 
 /** An AI Chat tab's icon: its thread's spinner, question, or new-reply dot, else `icon`. */
-export const VirAiChatTabIcon = defineAppElement<
-    Readonly<ActiveThreadLists> & {
-        threadId: string;
-        icon: ViraIconSvg;
-    }
->()({
+export const VirAiChatTabIcon = defineAppElement<{
+    threadLists: Readonly<ActiveThreadLists>;
+    threadId: string;
+    icon: ViraIconSvg;
+}>()({
     tagName: 'vir-ai-chat-tab-icon',
     styles: css`
         :host {
@@ -64,21 +63,52 @@ export const VirAiChatTabIcon = defineAppElement<
 
         ${spinKeyframesCss}
     `,
-    render({inputs}) {
-        const thread = findActiveThread(inputs, inputs.threadId);
-
-        if (thread && isThreadWorking(thread)) {
-            return workingTabIcon;
-        } else if (thread?.isAskingQuestion) {
-            return questionTabIcon;
-        } else if (thread?.hasUnreadReply) {
-            return unreadTabIcon;
-        } else {
-            return html`
+    state() {
+        return {
+            statusIcon: undefined as ReturnType<typeof html> | undefined,
+            stopListening: undefined as (() => void) | undefined,
+        };
+    },
+    init({inputs: {threadLists, threadId}, state, updateState}) {
+        function updateIcon() {
+            const thread = findActiveThread(threadLists, threadId);
+            const statusIcon =
+                thread && isThreadWorking(thread)
+                    ? workingTabIcon
+                    : thread?.isAskingQuestion
+                      ? questionTabIcon
+                      : thread?.hasUnreadReply
+                        ? unreadTabIcon
+                        : undefined;
+            if (state.statusIcon !== statusIcon) {
+                updateState({
+                    statusIcon,
+                });
+            }
+        }
+        const removers = [
+            threadLists.threads.listen(false, updateIcon),
+            threadLists.sideChats.listen(false, updateIcon),
+            threadLists.paneThreads.listen(false, updateIcon),
+        ];
+        updateIcon();
+        updateState({
+            stopListening() {
+                removers.forEach((remove) => remove());
+            },
+        });
+    },
+    cleanup({state}) {
+        state.stopListening?.();
+    },
+    render({inputs, state}) {
+        return (
+            state.statusIcon ||
+            html`
                 <${ViraIcon.assign({
                     icon: inputs.icon,
                 })}></${ViraIcon}>
-            `;
-        }
+            `
+        );
     },
 });

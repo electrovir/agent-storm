@@ -1,3 +1,4 @@
+import {createKeyedSingleFlight} from '@agent-storm/common';
 import {convertByteSize, type AnyByteSize} from '@augment-vir/common';
 import {readFile, stat} from 'node:fs/promises';
 import {extname, isAbsolute} from 'node:path';
@@ -19,6 +20,8 @@ const imageMimeTypes: Readonly<Record<string, string>> = {
 const maxChatImageSize = {
     megabytes: 20,
 } as const satisfies AnyByteSize;
+
+const imageReads = createKeyedSingleFlight<string, {mimeType: string; dataBase64: string}>();
 
 /**
  * Checks that `path` is an absolute path to an image file the chat can show, and returns its MIME
@@ -50,10 +53,11 @@ export async function checkChatImage(path: string) {
 }
 
 /** Reads an image file for the chat to show, as base64 with its MIME type. */
-export async function readChatImage(path: string) {
-    const mimeType = await checkChatImage(path);
-    return {
-        mimeType,
-        dataBase64: (await readFile(path)).toString('base64'),
-    };
+export function readChatImage(path: string) {
+    return imageReads.run(path, async () => {
+        return {
+            mimeType: await checkChatImage(path),
+            dataBase64: (await readFile(path)).toString('base64'),
+        };
+    });
 }

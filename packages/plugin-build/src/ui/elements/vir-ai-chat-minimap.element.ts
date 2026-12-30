@@ -23,7 +23,11 @@ import {
     viraShadows,
     viraThemeByKeys,
 } from 'vira';
-import {getMinimapViewport, type MinimapTurn} from '../../util/chat-minimap.js';
+import {
+    getMinimapViewport,
+    haveSameMinimapTurnIds,
+    type MinimapTurn,
+} from '../../util/chat-minimap.js';
 import {markdownOptions} from '../../util/markdown-options.js';
 import {VirAiChatTimeline} from './vir-ai-chat-timeline.element.js';
 
@@ -54,27 +58,6 @@ const previewsByTurn = new WeakMap<
     Readonly<{userText: string; replyText: string | undefined}>
 >();
 const previewTurnsByMinimap = new WeakMap<HTMLElement, Readonly<MinimapTurn>>();
-
-function haveSameTurnIds({
-    previous,
-    next,
-}: Readonly<{
-    previous: ReadonlyArray<Readonly<MinimapTurn>>;
-    next: ReadonlyArray<Readonly<MinimapTurn>>;
-}>) {
-    if (previous.length !== next.length) {
-        return false;
-    }
-    let index = 0;
-    for (const nextTurn of next) {
-        const previousTurn = previous[index];
-        if (previousTurn !== nextTurn && previousTurn?.id !== nextTurn.id) {
-            return false;
-        }
-        index++;
-    }
-    return true;
-}
 
 /** Pixels between neighboring ticks while the rail has room for them. */
 const tickSpacing = 8;
@@ -430,7 +413,7 @@ export const VirAiChatMinimap = defineAppElement<{
             const canReuseTicks =
                 cachedLayout?.inViewIds === state.inViewIds &&
                 (cachedLayout.turns === inputs.turns ||
-                    haveSameTurnIds({
+                    haveSameMinimapTurnIds({
                         previous: cachedLayout.turns,
                         next: inputs.turns,
                     }));

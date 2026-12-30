@@ -35,12 +35,21 @@ export async function runUserShellCommand({
     };
     function collect(chunk: string) {
         const text = stripVTControlCharacters(chunk);
-        /** Drop a trailing high surrogate so the cutoff never splits an astral character. */
         const remaining = collected.omittedCount
             ? 0
             : maxOutputCharacters - collected.output.length;
-        const end = (text.codePointAt(remaining - 1) ?? 0) > 0xff_ff ? remaining - 1 : remaining;
-        const kept = text.slice(0, end);
+        if (!remaining) {
+            collected.omittedCount += text.length;
+            return;
+        }
+        /** Drop a trailing high surrogate so the cutoff never splits an astral character. */
+        const kept =
+            text.length <= remaining
+                ? text
+                : text.slice(
+                      0,
+                      (text.codePointAt(remaining - 1) ?? 0) > 0xff_ff ? remaining - 1 : remaining,
+                  );
         collected.output += kept;
         collected.omittedCount += text.length - kept.length;
         if (kept) {
@@ -101,10 +110,7 @@ export async function runUserShellCommand({
                     },
                 );
             }
-            /**
-             * A process that left the group can still hold the pipes open, so `close` may never
-             * come.
-             */
+            /** A process that left the group can still hold the pipes open, so `close` may never come. */
             child.stdout.destroy();
             child.stderr.destroy();
             ending.resolve({

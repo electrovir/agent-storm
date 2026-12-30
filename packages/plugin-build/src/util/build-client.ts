@@ -1,9 +1,35 @@
+import {
+    createKeyedSingleFlight,
+    type PluginCallRequest,
+    type PluginCallResponse,
+} from '@agent-storm/common';
 import {createPluginApiClient} from '@agent-storm/core/frontend';
 import {extractErrorMessage} from '@augment-vir/common';
 import {buildApi} from '../build-api.js';
 
 /** Calls the Build plugin's server part. */
 export const buildClient = createPluginApiClient(buildApi);
+
+const modelListingReads = createKeyedSingleFlight<
+    string,
+    PluginCallResponse<typeof buildApi, 'listModels'>
+>();
+
+export const buildModelListings = {
+    read(request: Readonly<PluginCallRequest<typeof buildApi, 'listModels'>>) {
+        return modelListingReads.run(
+            JSON.stringify([
+                request.provider,
+                request.customProviderId || '',
+                request.authMethodId || '',
+            ]),
+            () => buildClient.call('listModels', request),
+        );
+    },
+    invalidate() {
+        modelListingReads.discardAll();
+    },
+};
 
 /**
  * Defines a list subscription. Every subscription from one definition shares one read and one
@@ -138,7 +164,10 @@ export const listenToAuthMethods = defineBuildListSubscription({
         return buildClient.call('listAuthMethods', {});
     },
     listen(onChange) {
-        return buildClient.listen('authMethodsChanged', onChange);
+        return buildClient.listen('authMethodsChanged', (snapshot) => {
+            buildModelListings.invalidate();
+            onChange(snapshot);
+        });
     },
 });
 
@@ -147,7 +176,10 @@ export const listenToCustomProviders = defineBuildListSubscription({
         return buildClient.call('listCustomProviders', {});
     },
     listen(onChange, readAgain) {
-        return buildClient.listen('customProvidersChanged', readAgain);
+        return buildClient.listen('customProvidersChanged', () => {
+            buildModelListings.invalidate();
+            return readAgain();
+        });
     },
 });
 

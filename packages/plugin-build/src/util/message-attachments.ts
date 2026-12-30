@@ -10,10 +10,13 @@ export const attachmentThumbnailSize = 224;
 export const attachmentPreviewLength = 1000;
 
 /** An attachment card's short label: "Pasted" for a long paste, else the file's extension. */
-export function toAttachmentTag(name: string) {
+export function toAttachmentTag(
+    name: string,
+    pathParts?: Readonly<{extension: string}> | undefined,
+) {
     return name === pastedTextFilename
         ? 'Pasted'
-        : extractExtension(name).extension.slice(1).toUpperCase();
+        : (pathParts || extractExtension(name)).extension.slice(1).toUpperCase();
 }
 
 const imageExtensions: ReadonlyArray<string> = [
@@ -44,6 +47,8 @@ export type MessageAttachment = {
     tag: string;
     isImage: boolean;
     isPastedText: boolean;
+    /** The full-size image the user clicked in the timeline. */
+    fullImageUrl?: string | undefined;
 };
 
 /** Attachments the viewer steps through with the arrow keys, and which of them it shows. */
@@ -55,11 +60,12 @@ export type AttachmentGallery = {
 /** Reads an upload's name and kind back out of its path. */
 export function toMessageAttachment(path: string): MessageAttachment {
     const name = path.replace(uploadPathRegExp, '$1');
+    const fileExtension = extractExtension(name);
     return {
         path,
         name,
-        tag: toAttachmentTag(name),
-        isImage: imageExtensions.includes(extractExtension(name).extension.toLowerCase()),
+        tag: toAttachmentTag(name, fileExtension),
+        isImage: imageExtensions.includes(fileExtension.extension.toLowerCase()),
         isPastedText: name === pastedTextFilename,
     };
 }

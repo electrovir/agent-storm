@@ -29,6 +29,28 @@ describe(readChatImage.name, () => {
         });
     });
 
+    it('shares a pending read and reloads the image after it settles', async () => {
+        await withImagesDir(async (imagesDir) => {
+            const path = join(imagesDir, 'chart.png');
+            await assert.throws(readChatImage(path));
+            await writeFile(path, 'png bytes');
+
+            const firstRead = readChatImage(path);
+            const overlappingRead = readChatImage(path);
+            await Promise.all([
+                firstRead,
+                overlappingRead,
+            ]);
+            assert.strictEquals(overlappingRead, firstRead);
+
+            await writeFile(path, 'updated png bytes');
+            assert.deepEquals(await readChatImage(path), {
+                mimeType: 'image/png',
+                dataBase64: Buffer.from('updated png bytes').toString('base64'),
+            });
+        });
+    });
+
     it('rejects a file that is not an image', async () => {
         await withImagesDir(async (imagesDir) => {
             const path = join(imagesDir, 'secret.txt');
