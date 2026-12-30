@@ -73,13 +73,33 @@ function createFakeProvider({
     };
 }
 
+function trackSyncChanges() {
+    const changes: string[] = [];
+    const backfillEnds: number[] = [];
+    return {
+        changes,
+        backfillEnds,
+        listeners: {
+            onSourcesChanged() {
+                changes.push('sourcesChanged');
+            },
+            onUsageSynced(backfillEndAt?: number | undefined) {
+                changes.push('keyUsageSynced');
+                if (backfillEndAt != undefined) {
+                    backfillEnds.push(backfillEndAt);
+                }
+            },
+        },
+    };
+}
+
 describe(createKeyUsageSync.name, () => {
     it('backfills kept history once, then only syncs recent usage', async () => {
         await withKeyUsageStore(async (store) => {
             const {provider, calls} = createFakeProvider({
                 failure: undefined,
             });
-            const changes: boolean[] = [];
+            const {changes, backfillEnds, listeners} = trackSyncChanges();
             const sync = createKeyUsageSync({
                 store,
                 findSyncTarget() {
@@ -88,9 +108,7 @@ describe(createKeyUsageSync.name, () => {
                         secret: 'test-secret',
                     });
                 },
-                onChange({hasNewUsage}) {
-                    changes.push(hasNewUsage);
-                },
+                ...listeners,
             });
             await sync.startSync(sourceId).whole;
             await sync.startSync(sourceId).whole;
@@ -114,18 +132,22 @@ describe(createKeyUsageSync.name, () => {
                     usageReadCount: calls.usageRanges.length,
                     oldestRead: Math.min(...calls.usageRanges.map((range) => range.startAt)),
                     changes,
+                    backfillEnds,
                 },
                 {
                     apiKeyReads: 2,
                     usageReadCount: 5,
                     oldestRead: keptFrom,
                     changes: [
-                        true,
-                        true,
-                        true,
-                        true,
-                        true,
+                        'sourcesChanged',
+                        'keyUsageSynced',
+                        'keyUsageSynced',
+                        'keyUsageSynced',
+                        'keyUsageSynced',
+                        'sourcesChanged',
+                        'keyUsageSynced',
                     ],
+                    backfillEnds: calls.usageRanges.slice(1, -1).map(({endAt}) => endAt),
                 },
             );
             assert.deepEquals(
@@ -147,7 +169,7 @@ describe(createKeyUsageSync.name, () => {
             const {provider} = createFakeProvider({
                 failure: 'Invalid admin key.',
             });
-            const changes: boolean[] = [];
+            const {changes, listeners} = trackSyncChanges();
             const sync = createKeyUsageSync({
                 store,
                 findSyncTarget() {
@@ -156,9 +178,7 @@ describe(createKeyUsageSync.name, () => {
                         secret: 'test-secret',
                     });
                 },
-                onChange({hasNewUsage}) {
-                    changes.push(hasNewUsage);
-                },
+                ...listeners,
             });
             await sync.startSync(sourceId).whole;
             assert.deepEquals(
@@ -169,7 +189,7 @@ describe(createKeyUsageSync.name, () => {
                 {
                     problem: 'Invalid admin key.',
                     changes: [
-                        false,
+                        'sourcesChanged',
                     ],
                 },
             );
@@ -193,7 +213,7 @@ describe(createKeyUsageSync.name, () => {
             const {provider} = createFakeProvider({
                 failure: undefined,
             });
-            const changes: boolean[] = [];
+            const {changes, listeners} = trackSyncChanges();
             const sync = createKeyUsageSync({
                 store,
                 findSyncTarget() {
@@ -208,9 +228,7 @@ describe(createKeyUsageSync.name, () => {
                         secret: 'test-secret',
                     });
                 },
-                onChange({hasNewUsage}) {
-                    changes.push(hasNewUsage);
-                },
+                ...listeners,
             });
             sync.startSync(sourceId);
             const signal = await started.promise;

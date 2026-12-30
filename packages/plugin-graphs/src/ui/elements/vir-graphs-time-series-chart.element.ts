@@ -31,7 +31,7 @@ type AnnotationOptions = Readonly<{
 
 declare module 'chart.js' {
     interface PluginOptionsByType<TType extends ChartType> {
-        graphsAnnotations?: (TType extends 'line' ? AnnotationOptions : never) | undefined;
+        graphsAnnotations?: (TType extends 'line' ? AnnotationOptions | false : never) | undefined;
     }
 }
 
@@ -356,8 +356,8 @@ function buildValueScale({
         .flatMap((threshold) => {
             return [
                 threshold.value,
-                threshold.endValue,
-            ].filter(check.isDefined);
+                threshold.endValue ?? threshold.value,
+            ];
         });
     return {
         ...theme.scale,
@@ -424,12 +424,11 @@ export const VirGraphsTimeSeriesChart = defineAppElement<{
                         return;
                     }
                     const theme = readChartTheme(canvas);
-                    const aligned = alignSeries(data.series);
                     const format = metricValueFormatters[data.format];
                     drawChart(canvas, {
                         type: 'line',
                         data: {
-                            datasets: aligned.series.map((series, index) => {
+                            datasets: alignSeries(data.series).map((series, index) => {
                                 const seriesColor = getPanelSeriesColor({
                                     color: series.color,
                                     index,
@@ -439,12 +438,7 @@ export const VirGraphsTimeSeriesChart = defineAppElement<{
                                 return {
                                     label: series.label,
                                     yAxisID: series.axis,
-                                    data: aligned.times.map((at, timeIndex) => {
-                                        return {
-                                            x: at,
-                                            y: series.values[timeIndex] ?? null,
-                                        };
-                                    }),
+                                    data: series.points,
                                     borderColor: seriesColor,
                                     backgroundColor: inputs.display.isStacked
                                         ? toTranslucent({
@@ -457,8 +451,7 @@ export const VirGraphsTimeSeriesChart = defineAppElement<{
                                     borderJoinStyle: 'round',
                                     spanGaps: true,
                                     /** A lone point draws no line, so it needs a dot. */
-                                    pointRadius:
-                                        series.values.filter(check.isDefined).length < 2 ? 4 : 0,
+                                    pointRadius: series.hasMultiplePoints ? 0 : 4,
                                     pointHoverRadius: 4,
                                     pointHoverBorderColor: theme.colors.surface,
                                     pointHoverBorderWidth: 2,
@@ -467,6 +460,8 @@ export const VirGraphsTimeSeriesChart = defineAppElement<{
                         },
                         options: {
                             ...theme.options,
+                            /** Chart.js can use the sorted coordinates from `alignSeries` as-is. */
+                            parsing: false,
                             interaction: {
                                 mode: 'index',
                                 axis: 'x',
@@ -539,13 +534,17 @@ export const VirGraphsTimeSeriesChart = defineAppElement<{
                                         },
                                     },
                                 },
-                                graphsAnnotations: {
-                                    thresholds: inputs.display.thresholds,
-                                    timeMarkers: inputs.display.timeMarkers,
-                                    defaultColor: theme.colors.axis,
-                                    labelColor: theme.colors.axis,
-                                    labelFont: `${theme.scale.ticks.font.size}px ${theme.scale.ticks.font.family}`,
-                                },
+                                graphsAnnotations:
+                                    inputs.display.thresholds.length ||
+                                    inputs.display.timeMarkers.length
+                                        ? {
+                                              thresholds: inputs.display.thresholds,
+                                              timeMarkers: inputs.display.timeMarkers,
+                                              defaultColor: theme.colors.axis,
+                                              labelColor: theme.colors.axis,
+                                              labelFont: `${theme.scale.ticks.font.size}px ${theme.scale.ticks.font.family}`,
+                                          }
+                                        : false,
                             },
                         },
                         plugins: [

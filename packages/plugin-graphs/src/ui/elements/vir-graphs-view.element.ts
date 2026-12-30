@@ -14,7 +14,7 @@ import {
     groupArrayBy,
     omitObjectKeys,
 } from '@augment-vir/common';
-import {convertDuration} from 'date-vir';
+import {type AnyDuration, convertDuration} from 'date-vir';
 import {
     css,
     defineElementEvent,
@@ -58,7 +58,12 @@ import {
 } from '../../graphs-api.js';
 import {findOpenLayout} from '../../util/dashboard-layout.js';
 import {graphsClient} from '../../util/graphs-client.js';
-import {GraphsTimeRange, graphsTimeRanges} from '../../util/graphs-time.js';
+import {
+    alignDown,
+    GraphsTimeRange,
+    graphsTimeRanges,
+    maxKeyUsageBucketDuration,
+} from '../../util/graphs-time.js';
 import {VirGraphsDashboardModal} from './vir-graphs-dashboard-modal.element.js';
 import {VirGraphsImportModal} from './vir-graphs-import-modal.element.js';
 import {VirGraphsPanelEditor} from './vir-graphs-panel-editor.element.js';
@@ -74,12 +79,22 @@ enum GraphsModal {
     Import = 'import',
 }
 
+const panelRefreshInterval = {
+    milliseconds: 5 * 60_000,
+} as const satisfies AnyDuration;
+
+function createPanelEndTimes(endAt = Date.now()) {
+    return {
+        [GraphsPanelKind.KeyUsage]: endAt,
+        [GraphsPanelKind.CloudWatch]: endAt,
+    } satisfies Record<DataPanel['kind'], number>;
+}
+
 function createGraphsViewState() {
     return {
         sources: [] as ReadonlyArray<Readonly<GraphsSource>>,
         apiKeys: [] as ReadonlyArray<Readonly<ApiKey>>,
-        /** Epoch milliseconds the charts end at. Moving it reloads every panel. */
-        endAt: Date.now(),
+        panelEndTimes: createPanelEndTimes(),
         error: undefined as string | undefined,
         notice: undefined as string | undefined,
         isDark: isDarkMode(),
@@ -98,38 +113,9 @@ function createGraphsViewState() {
     };
 }
 
-function isCloudWatchPanelOf({
-    panel,
-    source,
-}: Readonly<{
-    panel: Readonly<GraphsPanel>;
-    source: Readonly<GraphsSource>;
-}>) {
-    return panel.kind === GraphsPanelKind.CloudWatch && panel.sourceId === source.id;
-}
+type SourcesRead = Promise<PluginCallResponse<typeof graphsApi, 'readSourcesAndApiKeys'>>;
 
-type UpdateGraphsViewState = (newState: Partial<ReturnType<typeof createGraphsViewState>>) => void;
-
-/** Loads the sources and the API keys synced from them. */
-async function loadSources({updateState}: Readonly<{updateState: UpdateGraphsViewState}>) {
-    try {
-        const [
-            {sources},
-            {apiKeys},
-        ] = await Promise.all([
-            graphsClient.call('readSources', {}),
-            graphsClient.call('readApiKeys', {}),
-        ]);
-        updateState({
-            sources,
-            apiKeys,
-        });
-    } catch (error) {
-        updateState({
-            error: extractErrorMessage(error),
-        });
-    }
-}
+let queuedSourcesRead: SourcesRead | undefined;
 
 function describeImport({
     dashboard,
@@ -332,52 +318,108 @@ export const VirGraphsView = defineAppElement<{
         }
     `,
     state: createGraphsViewState,
-    init({updateState}) {
-        void loadSources({
-            updateState,
-        });
-        const removers = [
-            graphsClient.listen('sourcesChanged', async () => {
-                await loadSources({
-                    updateState,
-                });
-            }),
-            graphsClient.listen('keyUsageSynced', () => {
+    init({host, state, updateState}) {
+        let latestSourcesRead: SourcesRead | undefined;
+        const panelRefresh: {
+            timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+            hasPendingKeyUsageRefresh: boolean;
+        } = {
+            timer: undefined,
+            hasPendingKeyUsageRefresh: false,
+        };
+
+        function refreshVisiblePanels() {
+            globalThis.clearTimeout(panelRefresh.timer);
+            if (document.hidden) {
+                return;
+            }
+            const now = Date.now();
+            const nextRefreshAt =
+                state.panelEndTimes[GraphsPanelKind.CloudWatch] + panelRefreshInterval.milliseconds;
+            const refreshAll =
+                now >= nextRefreshAt || now < state.panelEndTimes[GraphsPanelKind.CloudWatch];
+            if (refreshAll || panelRefresh.hasPendingKeyUsageRefresh) {
+                panelRefresh.hasPendingKeyUsageRefresh = false;
                 updateState({
-                    endAt: Date.now(),
+                    panelEndTimes: refreshAll
+                        ? createPanelEndTimes(now)
+                        : {
+                              ...state.panelEndTimes,
+                              [GraphsPanelKind.KeyUsage]: now,
+                          },
                 });
+            }
+            panelRefresh.timer = globalThis.setTimeout(
+                refreshVisiblePanels,
+                refreshAll ? panelRefreshInterval.milliseconds : nextRefreshAt - now,
+            );
+        }
+
+        /** Loads the sources and the API keys synced from them. */
+        async function loadSources() {
+            if (!host.isConnected) {
+                return;
+            }
+            const read = (queuedSourcesRead ||= Promise.resolve().then(() => {
+                /** A notification arriving during a request can describe a newer snapshot. */
+                queuedSourcesRead = undefined;
+                return graphsClient.call('readSourcesAndApiKeys', {});
+            }));
+            if (latestSourcesRead === read) {
+                return;
+            }
+            latestSourcesRead = read;
+
+            function updateIfCurrent(newState: Parameters<typeof updateState>[0]) {
+                if (host.isConnected && latestSourcesRead === read) {
+                    updateState(newState);
+                }
+            }
+
+            try {
+                updateIfCurrent(await read);
+            } catch (error) {
+                updateIfCurrent({
+                    error: extractErrorMessage(error),
+                });
+            }
+        }
+
+        void loadSources();
+        const removers = [
+            graphsClient.listen('sourcesChanged', loadSources),
+            graphsClient.listen('keyUsageSynced', ({backfillEndAt}) => {
+                panelRefresh.hasPendingKeyUsageRefresh ||=
+                    backfillEndAt == undefined ||
+                    backfillEndAt >
+                        alignDown({
+                            at:
+                                state.panelEndTimes[GraphsPanelKind.KeyUsage] -
+                                convertDuration(
+                                    graphsTimeRanges[host.instanceInputs.timeRange].duration,
+                                    {
+                                        milliseconds: true,
+                                    },
+                                ).milliseconds,
+                            periodMs: maxKeyUsageBucketDuration.milliseconds,
+                        });
+                refreshVisiblePanels();
             }),
             graphsClient.listen('awsSignInEnded', () => {
                 updateState({
                     awsApprovals: {},
-                    endAt: Date.now(),
+                    panelEndTimes: createPanelEndTimes(),
                 });
             }),
         ];
         const stopReconnectListener = graphsClient.listenToReconnect(async () => {
             updateState({
-                endAt: Date.now(),
+                panelEndTimes: createPanelEndTimes(),
             });
-            await loadSources({
-                updateState,
-            });
+            await loadSources();
         });
-        /** CloudWatch panels read live, so they only move forward when asked again. */
-        const refreshInterval = globalThis.setInterval(
-            () => {
-                updateState({
-                    endAt: Date.now(),
-                });
-            },
-            convertDuration(
-                {
-                    minutes: 5,
-                },
-                {
-                    milliseconds: true,
-                },
-            ).milliseconds,
-        );
+        document.addEventListener('visibilitychange', refreshVisiblePanels);
+        refreshVisiblePanels();
         const stopThemeListener = listenToDarkMode((isDark) => {
             updateState({
                 isDark,
@@ -386,7 +428,9 @@ export const VirGraphsView = defineAppElement<{
         updateState({
             isDark: isDarkMode(),
             stopListening() {
-                globalThis.clearInterval(refreshInterval);
+                latestSourcesRead = undefined;
+                globalThis.clearTimeout(panelRefresh.timer);
+                document.removeEventListener('visibilitychange', refreshVisiblePanels);
                 stopThemeListener();
                 stopReconnectListener();
                 void Promise.all(removers.map(async (remove) => await remove()));
@@ -397,11 +441,9 @@ export const VirGraphsView = defineAppElement<{
         state.stopListening?.();
     },
     render({inputs, state, updateState, dispatch, events}) {
-        const startAt =
-            state.endAt -
-            convertDuration(graphsTimeRanges[inputs.timeRange].duration, {
-                milliseconds: true,
-            }).milliseconds;
+        const rangeDuration = convertDuration(graphsTimeRanges[inputs.timeRange].duration, {
+            milliseconds: true,
+        });
 
         function selectDashboard(id: string | undefined) {
             dispatch(
@@ -586,8 +628,8 @@ export const VirGraphsView = defineAppElement<{
             return html`
                 <${VirGraphsPanel.assign({
                     panel,
-                    startAt,
-                    endAt: state.endAt,
+                    startAt: state.panelEndTimes[panel.kind] - rangeDuration.milliseconds,
+                    endAt: state.panelEndTimes[panel.kind],
                     isDark: state.isDark,
                     hourCycle: inputs.hourCycle,
                 })}
@@ -623,20 +665,20 @@ export const VirGraphsView = defineAppElement<{
             `;
         }
 
+        const signedOutSources = state.sources.filter(({isSignedOut}) => isSignedOut);
+        const signedOutSourceIds = signedOutSources.length
+            ? new Set(signedOutSources.map(({id}) => id))
+            : undefined;
+
         /**
          * Panels of a signed-out source hide behind its sign-in banner instead of failing one by
          * one.
          */
         function readsSignedOutSource(panel: Readonly<GraphsPanel>) {
-            return state.sources.some((source) => {
-                return (
-                    source.isSignedOut &&
-                    isCloudWatchPanelOf({
-                        panel,
-                        source,
-                    })
-                );
-            });
+            return (
+                panel.kind === GraphsPanelKind.CloudWatch &&
+                !!signedOutSourceIds?.has(panel.sourceId)
+            );
         }
 
         async function signInToSource(source: Readonly<GraphsSource>) {
@@ -928,7 +970,7 @@ export const VirGraphsView = defineAppElement<{
                                 const timeRange = event.detail[0];
                                 if (check.isEnumValue(timeRange, GraphsTimeRange)) {
                                     updateState({
-                                        endAt: Date.now(),
+                                        panelEndTimes: createPanelEndTimes(),
                                     });
                                     dispatch(
                                         new events.timeRangeChange({
@@ -947,7 +989,7 @@ export const VirGraphsView = defineAppElement<{
                             ${tooltip('Refresh')}
                             ${listen('click', () => {
                                 updateState({
-                                    endAt: Date.now(),
+                                    panelEndTimes: createPanelEndTimes(),
                                 });
                             })}
                         ></${ViraButton}>
@@ -1010,17 +1052,14 @@ export const VirGraphsView = defineAppElement<{
                           },
                       })
                     : nothing}
-                ${state.sources
+                ${signedOutSources
                     .filter((source) => {
-                        return (
-                            source.isSignedOut &&
-                            inputs.dashboard?.panels.some((panel) => {
-                                return isCloudWatchPanelOf({
-                                    panel,
-                                    source,
-                                });
-                            })
-                        );
+                        return inputs.dashboard?.panels.some((panel) => {
+                            return (
+                                panel.kind === GraphsPanelKind.CloudWatch &&
+                                panel.sourceId === source.id
+                            );
+                        });
                     })
                     .map(renderSignInBanner)}
                 ${getObjectTypedEntries(

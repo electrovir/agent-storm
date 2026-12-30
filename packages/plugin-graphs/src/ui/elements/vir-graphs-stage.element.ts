@@ -13,7 +13,6 @@ import {
     renameTab,
     resolvePaneTabState,
     ScreenSize,
-    splitTab,
     type TabHostNewTabOption,
     type TabHostTab,
     type TabLayout,
@@ -22,7 +21,7 @@ import {
     VirTabHost,
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
-import {extractErrorMessage, mapObjectValues} from '@augment-vir/common';
+import {extractErrorMessage, mapObjectValues, PromiseQueue} from '@augment-vir/common';
 import {css, html, keyed, listen, nothing} from 'element-vir';
 import {defineShape, enumShape, optionalShape} from 'object-shape-tester';
 import {createSizedIcon, LucideChartLineIcon, ViraError, viraThemeByKeys} from 'vira';
@@ -75,16 +74,51 @@ type UpdateGraphsStageState = (
     newState: Partial<ReturnType<typeof createGraphsStageState>>,
 ) => void;
 
-async function loadDashboards({updateState}: Readonly<{updateState: UpdateGraphsStageState}>) {
+const dashboardSaveQueue = new PromiseQueue();
+const latestDashboardReads = new WeakMap<HTMLElement, object>();
+const latestDashboardSaves = new WeakMap<HTMLElement, object>();
+
+async function loadDashboards({
+    host,
+    updateState,
+    saveError,
+}: Readonly<{
+    host: HTMLElement;
+    updateState: UpdateGraphsStageState;
+    saveError?: string | undefined;
+}>) {
+    if (!host.isConnected) {
+        return;
+    }
+    const read = {};
+    latestDashboardReads.set(host, read);
+
+    function isCurrentRead() {
+        return host.isConnected && latestDashboardReads.get(host) === read;
+    }
+
+    function updateIfCurrent(newState: Parameters<UpdateGraphsStageState>[0]) {
+        if (isCurrentRead()) {
+            updateState(newState);
+        }
+    }
+
+    if (dashboardSaveQueue.size) {
+        await dashboardSaveQueue.waitUntilEmpty();
+        if (!isCurrentRead()) {
+            return;
+        }
+    }
+
     try {
         const {dashboards} = await graphsClient.call('readDashboards', {});
-        updateState({
+        updateIfCurrent({
             dashboards,
-            error: undefined,
+            error: saveError,
         });
     } catch (error) {
-        updateState({
-            error: extractErrorMessage(error),
+        updateIfCurrent({
+            error: saveError || extractErrorMessage(error),
         });
     }
 }
@@ -119,19 +153,17 @@ export const VirGraphsStage = defineAppElement<{
             color: ${viraThemeByKeys.grey.foreground.placeholder.foreground.value};
         }
     `,
-    init({updateState}) {
-        void loadDashboards({
+    init({host, updateState}) {
+        const readParams = {
+            host,
             updateState,
-        });
+        };
+        void loadDashboards(readParams);
         const removeChangeListener = graphsClient.listen('dashboardsChanged', async () => {
-            await loadDashboards({
-                updateState,
-            });
+            await loadDashboards(readParams);
         });
         const removeReconnectListener = graphsClient.listenToReconnect(async () => {
-            await loadDashboards({
-                updateState,
-            });
+            await loadDashboards(readParams);
         });
         updateState({
             stopListening() {
@@ -140,10 +172,12 @@ export const VirGraphsStage = defineAppElement<{
             },
         });
     },
-    cleanup({state}) {
+    cleanup({host, state}) {
+        latestDashboardReads.delete(host);
+        latestDashboardSaves.delete(host);
         state.stopListening?.();
     },
-    render({inputs, state, updateState}) {
+    render({host, inputs, state, updateState}) {
         const uiLayout = inputs.context.uiLayout;
         const dashboards = state.dashboards;
         const errorTemplate = state.error
@@ -202,25 +236,34 @@ export const VirGraphsStage = defineAppElement<{
 
         /** Shows `changed` right away, then saves them. */
         async function saveDashboards(changed: ReadonlyArray<Readonly<GraphsDashboard>>) {
+            const save = {};
+            latestDashboardSaves.set(host, save);
+            latestDashboardReads.delete(host);
+            const nextDashboards = [
+                ...changed,
+            ];
             updateState({
-                dashboards: changed,
+                dashboards: nextDashboards,
+                error: undefined,
             });
             try {
-                const saved = await graphsClient.call('saveDashboards', {
-                    dashboards: [
-                        ...changed,
-                    ],
-                });
-                updateState({
-                    dashboards: saved.dashboards,
-                    error: undefined,
+                await dashboardSaveQueue.add(() => {
+                    return graphsClient.call('saveDashboards', {
+                        dashboards: nextDashboards,
+                    });
                 });
             } catch (error) {
-                await loadDashboards({
-                    updateState,
-                });
+                if (!host.isConnected || latestDashboardSaves.get(host) !== save) {
+                    return;
+                }
+                const saveError = extractErrorMessage(error);
                 updateState({
-                    error: extractErrorMessage(error),
+                    error: saveError,
+                });
+                await loadDashboards({
+                    host,
+                    updateState,
+                    saveError,
                 });
             }
         }
@@ -342,19 +385,14 @@ export const VirGraphsStage = defineAppElement<{
                     const {kind, groupId, splitEdge} = event.detail;
                     const tabId = createTabId(kind);
                     writeLayout((current) => {
-                        const added = addTab(current, {
+                        return addTab(current, {
                             tab: {
                                 id: tabId,
                                 kind,
                             },
                             groupId,
+                            splitEdge,
                         });
-                        return splitEdge
-                            ? splitTab(added, {
-                                  tabId,
-                                  edge: splitEdge,
-                              })
-                            : added;
                     });
                 })}
             >

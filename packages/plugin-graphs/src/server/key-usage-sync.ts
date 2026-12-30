@@ -17,7 +17,8 @@ import {type createKeyUsageStore} from './key-usage-store.js';
 export function createKeyUsageSync({
     store,
     findSyncTarget,
-    onChange,
+    onSourcesChanged,
+    onUsageSynced,
 }: Readonly<{
     store: ReturnType<typeof createKeyUsageStore>;
     /** Undefined once the source is gone, or when it isn't a key-usage source. */
@@ -28,12 +29,8 @@ export function createKeyUsageSync({
           }>
         | undefined
     >;
-    /** Called after a sync records anything. */
-    onChange: (
-        params: Readonly<{
-            hasNewUsage: boolean;
-        }>,
-    ) => void;
+    onSourcesChanged: () => void;
+    onUsageSynced: (backfillEndAt?: number | undefined) => void;
 }>) {
     const syncs = new Map<
         string,
@@ -62,11 +59,9 @@ export function createKeyUsageSync({
         if (!target) {
             return;
         }
-        function announce(hasNewUsage: boolean) {
+        function announce(...callbacks: ReadonlyArray<() => void>) {
             if (!signal.aborted) {
-                onChange({
-                    hasNewUsage,
-                });
+                callbacks.forEach((callback) => callback());
             }
         }
         try {
@@ -141,7 +136,7 @@ export function createKeyUsageSync({
                     problem: null,
                 },
             });
-            announce(true);
+            announce(onSourcesChanged, onUsageSynced);
             onRecentSynced();
 
             await awaitedForEach(
@@ -187,7 +182,7 @@ export function createKeyUsageSync({
                             fullSyncedFrom: window.startAt,
                         },
                     });
-                    announce(true);
+                    announce(() => onUsageSynced(window.endAt));
                 },
             );
         } catch (error) {
@@ -200,7 +195,7 @@ export function createKeyUsageSync({
                     problem: extractErrorMessage(error),
                 },
             });
-            announce(false);
+            announce(onSourcesChanged);
         }
     }
 

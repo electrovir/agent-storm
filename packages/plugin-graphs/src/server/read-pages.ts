@@ -1,41 +1,54 @@
-import {type PartialWithUndefined} from '@augment-vir/common';
+import {type MaybePromise, type PartialWithUndefined} from '@augment-vir/common';
+
+type PaginationOptions = PartialWithUndefined<{
+    cursor: string;
+    /** Unlimited when unset. */
+    maxPageCount: number;
+}>;
 
 /** Reads a paginated list's pages, first page first, until its last page or `maxPageCount` pages. */
-export function readPages<Page>({
+export async function readPages<Page>({
     readPage,
     findNextCursor,
-    cursor,
-    maxPageCount,
+    ...pagination
 }: Readonly<
     {
         readPage: (cursor: string | undefined) => Promise<Page>;
         /** Undefined after the last page. */
         findNextCursor: (page: Readonly<Page>) => string | undefined;
-    } & PartialWithUndefined<{
-        cursor: string;
-        /** Unlimited when unset. */
-        maxPageCount: number;
-    }>
+    } & PaginationOptions
+>) {
+    const pages: Page[] = [];
+    await followPageCursors({
+        ...pagination,
+        async readNextCursor(cursor) {
+            const page = await readPage(cursor);
+            pages.push(page);
+            return findNextCursor(page);
+        },
+    });
+    return pages;
+}
+
+export async function followPageCursors({
+    readNextCursor,
+    cursor,
+    maxPageCount,
+}: Readonly<
+    {
+        readNextCursor: (cursor: string | undefined) => MaybePromise<string | undefined>;
+    } & PaginationOptions
 >) {
     const seenCursors = new Set<string | undefined>();
+    let pageCursor = cursor;
 
-    async function readFrom(pageCursor: string | undefined): Promise<Page[]> {
-        /** Recursion is why this has a return type. */
+    do {
         if (seenCursors.has(pageCursor)) {
             throw new Error('The service repeated a pagination cursor.');
         }
         seenCursors.add(pageCursor);
-        const page = await readPage(pageCursor);
-        const nextCursor = findNextCursor(page);
-        return [
-            page,
-            ...(nextCursor && (maxPageCount == undefined || seenCursors.size < maxPageCount)
-                ? await readFrom(nextCursor)
-                : []),
-        ];
-    }
-
-    return readFrom(cursor);
+        pageCursor = await readNextCursor(pageCursor);
+    } while (pageCursor && (maxPageCount == undefined || seenCursors.size < maxPageCount));
 }
 
 /**

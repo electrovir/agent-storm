@@ -425,11 +425,14 @@ const dashboardsShape = defineShape({
 export const graphsApi = definePluginApi({
     pluginId: graphsPluginId,
     calls: {
-        readSources: {
+        readSourcesAndApiKeys: {
             requestShape: defineShape({}),
             responseShape: defineShape({
                 sources: [
                     graphsSourceShape,
+                ],
+                apiKeys: [
+                    apiKeyShape,
                 ],
             }),
         },
@@ -478,14 +481,6 @@ export const graphsApi = definePluginApi({
             isAdminOnly: true,
             requestShape: sourceIdShape,
             responseShape: sourceResponseShape,
-        },
-        readApiKeys: {
-            requestShape: defineShape({}),
-            responseShape: defineShape({
-                apiKeys: [
-                    apiKeyShape,
-                ],
-            }),
         },
         readDashboards: {
             requestShape: defineShape({}),
@@ -540,7 +535,10 @@ export const graphsApi = definePluginApi({
         /** A source was added, changed, or removed, or its sync state changed. */
         sourcesChanged: defineShape({}),
         /** New key usage was synced. */
-        keyUsageSynced: defineShape({}),
+        keyUsageSynced: defineShape({
+            /** The exclusive end of a historical batch in epoch milliseconds. */
+            backfillEndAt: nullableShape(0),
+        }),
         dashboardsChanged: defineShape({}),
         /** An `aws sso login` from `startAwsSignIn` finished, signed in or not. */
         awsSignInEnded: defineShape({}),

@@ -1,6 +1,7 @@
 import {type PluginCallRequest} from '@agent-storm/common';
 import {defineAppElement, type HourCycle} from '@agent-storm/core/frontend';
-import {extractErrorMessage} from '@augment-vir/common';
+import {check} from '@augment-vir/assert';
+import {extractErrorMessage, omitObjectKeys} from '@augment-vir/common';
 import {createFullDateInUserTimezone} from 'date-vir';
 import {
     asyncProp,
@@ -35,6 +36,12 @@ import {VirGraphsBarChart} from './vir-graphs-bar-chart.element.js';
 import {VirGraphsSeriesTable} from './vir-graphs-series-table.element.js';
 import {VirGraphsSingleValue} from './vir-graphs-single-value.element.js';
 import {VirGraphsTimeSeriesChart} from './vir-graphs-time-series-chart.element.js';
+
+const panelPresentationFields = [
+    'title',
+    'layout',
+    'display',
+] as const satisfies ReadonlyArray<keyof DataPanel>;
 
 const panelViews: Readonly<
     Record<
@@ -130,33 +137,58 @@ export const VirGraphsPanel = defineAppElement<{
     events: {
         editClick: defineElementEvent<void>(),
         removeClick: defineElementEvent<void>(),
-        /** Fires after each data load: the error's message, or undefined once a load works. */
+        /** Reports the current load's error message, or undefined once it succeeds. */
         loadResult: defineElementEvent<string | undefined>(),
     },
-    state({dispatch, events}) {
-        return {
-            data: asyncProp({
-                async updateCallback(
-                    request: PluginCallRequest<typeof graphsApi, 'readPanelData'>,
-                ) {
-                    try {
-                        const data = await graphsClient.call('readPanelData', request);
+    state({dispatch, events, host}) {
+        const data = asyncProp<PanelData, PluginCallRequest<typeof graphsApi, 'readPanelData'>>({
+            equalityCheck(first, second) {
+                if ('panel' in first && 'panel' in second) {
+                    return (
+                        first.startAt === second.startAt &&
+                        first.endAt === second.endAt &&
+                        (first.panel === second.panel ||
+                            check.deepEquals(
+                                omitObjectKeys<DataPanel, (typeof panelPresentationFields)[number]>(
+                                    first.panel,
+                                    panelPresentationFields,
+                                ),
+                                omitObjectKeys<DataPanel, (typeof panelPresentationFields)[number]>(
+                                    second.panel,
+                                    panelPresentationFields,
+                                ),
+                            ))
+                    );
+                }
+                return check.deepEquals(first, second);
+            },
+            async updateCallback(request) {
+                function reportLoadResult(errorMessage?: string | undefined) {
+                    if (
+                        host.isConnected &&
+                        host.instanceState.data === data &&
+                        data.lastParams === request
+                    ) {
                         dispatch(
                             new events.loadResult({
-                                detail: undefined,
+                                detail: errorMessage,
                             }),
                         );
-                        return data;
-                    } catch (error) {
-                        dispatch(
-                            new events.loadResult({
-                                detail: extractErrorMessage(error),
-                            }),
-                        );
-                        throw error;
                     }
-                },
-            }),
+                }
+
+                try {
+                    const result = await graphsClient.call('readPanelData', request);
+                    reportLoadResult();
+                    return result;
+                } catch (error) {
+                    reportLoadResult(extractErrorMessage(error));
+                    throw error;
+                }
+            },
+        });
+        return {
+            data,
         };
     },
     styles: css`

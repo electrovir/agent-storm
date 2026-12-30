@@ -1,5 +1,5 @@
-import {extractErrorMessage, log, type MaybePromise} from '@augment-vir/common';
-import {hasErrorCode, writeFileAtomically} from 'agent-storm-util';
+import {extractErrorMessage, getOrSetFromMap, log, type MaybePromise} from '@augment-vir/common';
+import {createSingleFlight, hasErrorCode, writeFileAtomically} from 'agent-storm-util';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {
@@ -123,16 +123,27 @@ export function createGraphsStorage(dataDir: string) {
         },
     ];
 
-    async function readSources() {
+    const sourceReads = createSingleFlight(async () => {
         return (await readStored(sourcesParams))?.sources || [];
-    }
+    });
+    const sourceMatchesBySnapshot = new WeakMap<
+        ReadonlyArray<StoredSource>,
+        Map<string, StoredSource | undefined>
+    >();
 
-    async function readDashboards() {
+    const dashboardReads = createSingleFlight(async () => {
         return (await readStored(dashboardsParams))?.dashboards || defaultDashboards;
-    }
+    });
 
     return {
-        readSources,
+        readSources: sourceReads.run.bind(sourceReads),
+        async findSource(sourceId: string) {
+            const sources = await sourceReads.run();
+            const matches = getOrSetFromMap(sourceMatchesBySnapshot, sources, () => new Map());
+            return getOrSetFromMap(matches, sourceId, () => {
+                return sources.find((source) => source.id === sourceId);
+            });
+        },
         /** Replaces the saved sources with what `update` makes of them, returning that. */
         async updateSources(
             update: (sources: ReadonlyArray<StoredSource>) => MaybePromise<StoredSource[]>,
@@ -152,10 +163,11 @@ export function createGraphsStorage(dataDir: string) {
                     ),
                     mode: 0o600,
                 });
+                sourceReads.discard();
                 return sources;
             });
         },
-        readDashboards,
+        readDashboards: dashboardReads.run.bind(dashboardReads),
         /** Replaces the saved dashboards with what `update` makes of them, returning that. */
         async updateDashboards(
             update: (dashboards: ReadonlyArray<GraphsDashboard>) => MaybePromise<GraphsDashboard[]>,
@@ -174,6 +186,7 @@ export function createGraphsStorage(dataDir: string) {
                         4,
                     ),
                 });
+                dashboardReads.discard();
                 return dashboards;
             });
         },

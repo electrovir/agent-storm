@@ -1,6 +1,7 @@
-import {removeDuplicates} from '@augment-vir/common';
-import {hasErrorCode} from 'agent-storm-util';
-import {readFile} from 'node:fs/promises';
+import {extractExtension, removeDuplicates} from '@augment-vir/common';
+import {hasErrorCode, normalizePath} from 'agent-storm-util';
+import {type AnyDuration} from 'date-vir';
+import {readdir, readFile, stat} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
 
@@ -53,14 +54,93 @@ async function readOptionalFile(path: string) {
     }
 }
 
+function findAwsCredentialPaths() {
+    const awsDir = join(process.env.HOME || homedir(), '.aws');
+    return {
+        configPath: normalizePath(process.env.AWS_CONFIG_FILE || join(awsDir, 'config')),
+        credentialsPath: normalizePath(
+            process.env.AWS_SHARED_CREDENTIALS_FILE || join(awsDir, 'credentials'),
+        ),
+        ssoCacheDir: join(awsDir, 'sso', 'cache'),
+    };
+}
+
 /** The profiles in the AWS config and credentials files, read from where the AWS SDK reads them. */
 export async function readAwsProfiles() {
+    const {configPath, credentialsPath} = findAwsCredentialPaths();
     return parseAwsProfiles({
-        config: await readOptionalFile(
-            process.env.AWS_CONFIG_FILE || join(homedir(), '.aws', 'config'),
-        ),
-        credentials: await readOptionalFile(
-            process.env.AWS_SHARED_CREDENTIALS_FILE || join(homedir(), '.aws', 'credentials'),
-        ),
+        config: await readOptionalFile(configPath),
+        credentials: await readOptionalFile(credentialsPath),
     });
+}
+
+export async function readAwsCredentialRevision(
+    {
+        configPath,
+        credentialsPath,
+        ssoCacheDir,
+    }: Readonly<ReturnType<typeof findAwsCredentialPaths>> = findAwsCredentialPaths(),
+) {
+    try {
+        const cacheNames = await readdir(ssoCacheDir).catch((error: unknown) => {
+            if (!hasErrorCode(error, 'ENOENT')) {
+                throw error;
+            }
+            return [];
+        });
+        const paths = [
+            configPath,
+            credentialsPath,
+            ...cacheNames
+                .filter((name) => extractExtension(name).extension === '.json')
+                .toSorted()
+                .map((name) => join(ssoCacheDir, name)),
+        ];
+        /** The SDK can overwrite a token in place, which leaves the directory timestamp unchanged. */
+        return JSON.stringify(
+            await Promise.all(
+                paths.map(async (path) => {
+                    const file = await stat(path).catch((error: unknown) => {
+                        if (!hasErrorCode(error, 'ENOENT')) {
+                            throw error;
+                        }
+                    });
+                    return [
+                        path,
+                        file?.ino,
+                        file?.size,
+                        file?.mtimeMs,
+                        file?.ctimeMs,
+                    ];
+                }),
+            ),
+        );
+    } catch {
+        return undefined;
+    }
+}
+
+const expiredSsoRetryInterval = {
+    milliseconds: 60 * 60 * 1000,
+} as const satisfies AnyDuration;
+
+export type AwsSignInCheck = Readonly<{
+    credentialRevision: string | undefined;
+    checkedAt: number;
+}>;
+
+export function isExpiredSsoRetryPaused({
+    lastCheck,
+    currentCheck,
+}: Readonly<{
+    lastCheck: AwsSignInCheck | undefined;
+    currentCheck: AwsSignInCheck;
+}>) {
+    return (
+        !!lastCheck &&
+        currentCheck.credentialRevision != undefined &&
+        lastCheck.credentialRevision === currentCheck.credentialRevision &&
+        currentCheck.checkedAt >= lastCheck.checkedAt &&
+        currentCheck.checkedAt - lastCheck.checkedAt < expiredSsoRetryInterval.milliseconds
+    );
 }

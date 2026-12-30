@@ -78,6 +78,10 @@ export const graphsTimeRanges = {
     >
 >;
 
+export const maxKeyUsageBucketDuration = {
+    milliseconds: 24 * 60 * 60_000,
+} as const satisfies AnyDuration;
+
 /** The periods a chart's points can be apart, shortest first. */
 const displayPeriods = [
     {

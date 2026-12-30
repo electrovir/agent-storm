@@ -1,8 +1,17 @@
-import {createArray, getOrSetFromMap, groupArrayBy} from '@augment-vir/common';
+import {createKeyedSingleFlight} from '@agent-storm/common';
+import {check} from '@augment-vir/assert';
+import {
+    chunkArray,
+    createArray,
+    getOrSetFromMap,
+    removeDuplicates,
+    type SelectFrom,
+} from '@augment-vir/common';
+import {createSingleFlight} from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
-import {type KeyRef, KeyUsageMeasure, keyUsageMeasures} from '../graphs-api.js';
-import {alignDown, selectPeriodSeconds} from '../util/graphs-time.js';
-import {type PrismaClient, type SourceSyncState} from './generated/client.js';
+import {ChartAxis, type KeyRef, KeyUsageMeasure, keyUsageMeasures} from '../graphs-api.js';
+import {alignDown, maxKeyUsageBucketDuration, selectPeriodSeconds} from '../util/graphs-time.js';
+import {type KeyUsageBucket, type PrismaClient, type SourceSyncState} from './generated/client.js';
 import {
     type KeyCostRow,
     type KeyUsageRow,
@@ -17,26 +26,86 @@ const bucketSelect = {
     endAt: true,
 } as const;
 
+const syncStateSelect = {
+    sourceId: true,
+    syncedAt: true,
+    fullSyncStartedAt: true,
+    fullSyncedFrom: true,
+    dataRefreshedAt: true,
+    problem: true,
+} as const;
+
+/** Leave two parameters for the bucket range under Prisma's SQLite bind limit. */
+const sqliteKeyFilterParameterLimit = 997;
+
 function buildKeyFilter(keys: ReadonlyArray<Readonly<KeyRef>>) {
-    return keys.map((key) => {
-        return {
-            sourceId: key.sourceId,
-            apiKeyId: key.apiKeyId,
-        };
+    const keyIdsBySource = new Map<string, Set<string>>();
+    keys.forEach(({sourceId, apiKeyId}) => {
+        getOrSetFromMap(keyIdsBySource, sourceId, () => new Set()).add(apiKeyId);
+    });
+    return Array.from(
+        keyIdsBySource,
+        ([
+            sourceId,
+            apiKeyIds,
+        ]) => {
+            return {
+                sourceId,
+                apiKeyId: {
+                    in: Array.from(apiKeyIds).sort(),
+                },
+            };
+        },
+    ).sort(({sourceId: firstSourceId}, {sourceId: secondSourceId}) => {
+        return firstSourceId < secondSourceId ? -1 : firstSourceId > secondSourceId ? 1 : 0;
     });
 }
 
+function buildKeyFilterBatches(keys: ReadonlyArray<Readonly<KeyRef>>) {
+    const keyFilter = buildKeyFilter(keys);
+    const parameterCount = keyFilter.reduce((count, {apiKeyId}) => {
+        return count + 1 + apiKeyId.in.length;
+    }, 0);
+    const sourceIds = keyFilter.map(({sourceId}) => sourceId);
+    if (parameterCount <= sqliteKeyFilterParameterLimit) {
+        return {
+            batches: [keyFilter],
+            sourceIds,
+        };
+    }
+    /**
+     * Splitting disjoint key pairs keeps Prisma's automatic IN batching from repeating other OR
+     * terms.
+     */
+    return {
+        batches: chunkArray(
+            keyFilter.flatMap(({sourceId, apiKeyId}) => {
+                return apiKeyId.in.map((id) => {
+                    return {
+                        sourceId,
+                        apiKeyId: id,
+                    };
+                });
+            }),
+            {
+                chunkSize: Math.floor(sqliteKeyFilterParameterLimit / 2),
+            },
+        ).map(buildKeyFilter),
+        sourceIds,
+    };
+}
+
 function buildBucketWhere({
-    keys,
+    keyFilter,
     startAt,
     endAt,
 }: Readonly<{
-    keys: ReadonlyArray<Readonly<KeyRef>>;
+    keyFilter: ReturnType<typeof buildKeyFilter>;
     startAt: number;
     endAt: number;
 }>) {
     return {
-        OR: buildKeyFilter(keys),
+        OR: keyFilter,
         startAt: {
             gte: startAt,
             lt: endAt,
@@ -44,100 +113,260 @@ function buildBucketWhere({
     };
 }
 
-function toPointKey({sourceId, apiKeyId, at}: Readonly<KeyRef & {at: number}>) {
-    return `${sourceId}\n${apiKeyId}\n${at}`;
+const bucketReaders = {
+    [KeyUsageMeasure.Tokens](prismaClient, where) {
+        return prismaClient.keyUsageBucket.findMany({
+            where,
+            select: {
+                ...bucketSelect,
+                inputTokens: true,
+                outputTokens: true,
+                cacheReadTokens: true,
+                cacheWriteTokens: true,
+            },
+        });
+    },
+    [KeyUsageMeasure.Cost](prismaClient, where) {
+        return prismaClient.keyCostBucket.findMany({
+            where,
+            select: {
+                ...bucketSelect,
+                costUsd: true,
+            },
+        });
+    },
+    [KeyUsageMeasure.Requests](prismaClient, where) {
+        return prismaClient.keyUsageBucket.findMany({
+            where,
+            select: {
+                ...bucketSelect,
+                requests: true,
+            },
+        });
+    },
+} satisfies Record<
+    KeyUsageMeasure,
+    (
+        prismaClient: PrismaClient,
+        where: Readonly<ReturnType<typeof buildBucketWhere>>,
+    ) => Promise<SelectFrom<KeyUsageBucket, typeof bucketSelect>[]>
+>;
+
+type BucketRow = Awaited<ReturnType<(typeof bucketReaders)[KeyUsageMeasure]>>[number];
+
+function readBucketValue(row: Readonly<BucketRow>) {
+    if ('costUsd' in row) {
+        return row.costUsd;
+    } else if ('requests' in row) {
+        return row.requests;
+    } else {
+        return row.inputTokens + row.outputTokens + row.cacheReadTokens + row.cacheWriteTokens;
+    }
+}
+
+function groupBucketRows({
+    rows,
+    startAt,
+    endAt,
+}: Readonly<{rows: ReadonlyArray<Readonly<BucketRow>>; startAt: number; endAt: number}>) {
+    /** Points can't be closer together than the widest bucket under them. */
+    const periodSeconds = selectPeriodSeconds({
+        rangeMs: endAt - startAt,
+        minPeriodSeconds: rows.reduce(
+            (widest, row) => Math.max(widest, (row.endAt - row.startAt) / 1000),
+            convertDuration(
+                {
+                    hours: 1,
+                },
+                {
+                    seconds: true,
+                },
+            ).seconds,
+        ),
+    });
+    const periodMs = periodSeconds * 1000;
+    const firstAt = alignDown({
+        at: startAt,
+        periodMs,
+    });
+    const bucketsBySource = new Map<
+        string,
+        Map<string, {latestStartAt: number; pointValues: Map<number, number>}>
+    >();
+    rows.forEach((row) => {
+        const sourceBuckets = getOrSetFromMap(bucketsBySource, row.sourceId, () => new Map());
+        const buckets = sourceBuckets.get(row.apiKeyId);
+        const pointValues = buckets?.pointValues || new Map<number, number>();
+        if (!buckets || row.startAt > buckets.latestStartAt) {
+            sourceBuckets.set(row.apiKeyId, {
+                latestStartAt: row.startAt,
+                pointValues,
+            });
+        }
+        if (row.startAt >= firstAt) {
+            const at = alignDown({
+                at: row.startAt,
+                periodMs,
+            });
+            pointValues.set(at, (pointValues.get(at) ?? 0) + readBucketValue(row));
+        }
+    });
+    return {
+        periodSeconds,
+        periodMs,
+        firstAt,
+        bucketsBySource,
+    };
 }
 
 /** Synced key usage, and how far each source's sync has gotten. */
 export function createKeyUsageStore(prismaClient: PrismaClient) {
-    const measureReaders: Readonly<
-        Record<
-            KeyUsageMeasure,
-            (where: ReturnType<typeof buildBucketWhere>) => Promise<
-                (KeyRef & {
-                    startAt: number;
-                    endAt: number;
-                    value: number;
-                })[]
-            >
-        >
-    > = {
-        async [KeyUsageMeasure.Tokens](where) {
-            const rows = await prismaClient.keyUsageBucket.findMany({
-                where,
-                select: {
-                    ...bucketSelect,
-                    inputTokens: true,
-                    outputTokens: true,
-                    cacheReadTokens: true,
-                    cacheWriteTokens: true,
-                },
-            });
-            return rows.map(
-                ({inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, ...row}) => {
-                    return {
-                        ...row,
-                        value: inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens,
-                    };
-                },
-            );
-        },
-        async [KeyUsageMeasure.Cost](where) {
-            const rows = await prismaClient.keyCostBucket.findMany({
-                where,
-                select: {
-                    ...bucketSelect,
-                    costUsd: true,
-                },
-            });
-            return rows.map(({costUsd, ...row}) => {
-                return {
-                    ...row,
-                    value: costUsd,
-                };
-            });
-        },
-        async [KeyUsageMeasure.Requests](where) {
-            const rows = await prismaClient.keyUsageBucket.findMany({
-                where,
-                select: {
-                    ...bucketSelect,
-                    requests: true,
-                },
-            });
-            return rows.map(({requests, ...row}) => {
-                return {
-                    ...row,
-                    value: requests,
-                };
-            });
-        },
-    };
-
-    async function readSyncStates(sourceIds: ReadonlyArray<string>) {
-        return await prismaClient.sourceSyncState.findMany({
-            where: {
-                sourceId: {
-                    in: [
-                        ...sourceIds,
-                    ],
-                },
-            },
+    const apiKeyReads = createSingleFlight(() => {
+        return prismaClient.apiKey.findMany({
             select: {
                 sourceId: true,
-                syncedAt: true,
-                fullSyncStartedAt: true,
-                fullSyncedFrom: true,
-                dataRefreshedAt: true,
-                problem: true,
+                apiKeyId: true,
+                name: true,
+                hint: true,
+                isActive: true,
             },
+            orderBy: [
+                {
+                    name: 'asc',
+                },
+            ],
+        });
+    });
+    const keyLabelReads = createKeyedSingleFlight<string, Map<string, Map<string, string>>>();
+    const syncStateReads = createKeyedSingleFlight<
+        string,
+        {
+            bySource: Map<string, SelectFrom<SourceSyncState, typeof syncStateSelect>>;
+            dataRefreshedAt: number | undefined;
+        }
+    >();
+
+    const bucketReads = createKeyedSingleFlight<string, BucketRow[]>();
+    const groupingsByBatch = new WeakMap<
+        ReadonlyArray<BucketRow>,
+        Readonly<{
+            batches: ReadonlyArray<ReadonlyArray<BucketRow>>;
+            startAt: number;
+            endAt: number;
+            grouping: ReturnType<typeof groupBucketRows>;
+        }>
+    >();
+
+    function readBuckets(
+        measure: KeyUsageMeasure,
+        where: Readonly<ReturnType<typeof buildBucketWhere>>,
+    ) {
+        return bucketReads.run(
+            JSON.stringify([
+                measure,
+                where,
+            ]),
+            () => bucketReaders[measure](prismaClient, where),
+        );
+    }
+
+    function readBucketGrouping({
+        batches,
+        startAt,
+        endAt,
+    }: Readonly<{
+        batches: ReadonlyArray<ReadonlyArray<BucketRow>>;
+        startAt: number;
+        endAt: number;
+    }>) {
+        const firstBatch = batches.at(0);
+        const cached = firstBatch && groupingsByBatch.get(firstBatch);
+        if (
+            cached?.startAt === startAt &&
+            cached.endAt === endAt &&
+            cached.batches.length === batches.length &&
+            batches.every((batch, index) => batch === cached.batches[index])
+        ) {
+            return cached.grouping;
+        }
+        const grouping = groupBucketRows({
+            rows: check.isLengthExactly(batches, 1) ? batches[0] : batches.flat(),
+            startAt,
+            endAt,
+        });
+        if (firstBatch) {
+            groupingsByBatch.set(firstBatch, {
+                batches,
+                startAt,
+                endAt,
+                grouping,
+            });
+        }
+        return grouping;
+    }
+
+    function readKeyLabels(batches: ReadonlyArray<ReturnType<typeof buildKeyFilter>>) {
+        return keyLabelReads.run(JSON.stringify(batches), async () => {
+            const keyLists = await Promise.all(
+                batches.map((keyFilter) => {
+                    return prismaClient.apiKey.findMany({
+                        where: {
+                            OR: keyFilter,
+                        },
+                        select: {
+                            sourceId: true,
+                            apiKeyId: true,
+                            name: true,
+                            hint: true,
+                        },
+                    });
+                }),
+            );
+            const labelsBySource = new Map<string, Map<string, string>>();
+            keyLists.forEach((apiKeys) => {
+                apiKeys.forEach(({sourceId, apiKeyId, name, hint}) => {
+                    getOrSetFromMap(labelsBySource, sourceId, () => new Map()).set(
+                        apiKeyId,
+                        name || hint || apiKeyId,
+                    );
+                });
+            });
+            return labelsBySource;
+        });
+    }
+
+    function readSyncStates(sourceIds: ReadonlyArray<string>) {
+        const ids = removeDuplicates(sourceIds).toSorted();
+        return syncStateReads.run(JSON.stringify(ids), async () => {
+            const states = await prismaClient.sourceSyncState.findMany({
+                where: {
+                    sourceId: {
+                        in: ids,
+                    },
+                },
+                select: syncStateSelect,
+            });
+            const bySource = new Map<string, (typeof states)[number]>();
+            let dataRefreshedAt =
+                states.length && states.length === ids.length ? Infinity : undefined;
+            states.forEach((state) => {
+                bySource.set(state.sourceId, state);
+                dataRefreshedAt =
+                    dataRefreshedAt == undefined || state.dataRefreshedAt == undefined
+                        ? undefined
+                        : Math.min(dataRefreshedAt, state.dataRefreshedAt);
+            });
+            return {
+                bySource,
+                dataRefreshedAt,
+            };
         });
     }
 
     return {
         readSyncStates,
         async readSyncState(sourceId: string) {
-            return (await readSyncStates([sourceId]))[0];
+            return (await readSyncStates([sourceId])).bySource.get(sourceId);
         },
         async saveSyncState({
             sourceId,
@@ -159,6 +388,7 @@ export function createKeyUsageStore(prismaClient: PrismaClient) {
                     id: true,
                 },
             });
+            syncStateReads.discardAll();
         },
         /**
          * Marks keys missing from `apiKeys` inactive rather than deleting them, so their usage
@@ -199,23 +429,10 @@ export function createKeyUsageStore(prismaClient: PrismaClient) {
                     });
                 }),
             ]);
+            apiKeyReads.discard();
+            keyLabelReads.discardAll();
         },
-        async readApiKeys() {
-            return await prismaClient.apiKey.findMany({
-                select: {
-                    sourceId: true,
-                    apiKeyId: true,
-                    name: true,
-                    hint: true,
-                    isActive: true,
-                },
-                orderBy: [
-                    {
-                        name: 'asc',
-                    },
-                ],
-            });
-        },
+        readApiKeys: apiKeyReads.run.bind(apiKeyReads),
         /**
          * Replaces the source's buckets that start from `startAt` until `endAt` with the given ones
          * in that range.
@@ -267,6 +484,7 @@ export function createKeyUsageStore(prismaClient: PrismaClient) {
                     }),
                 }),
             ]);
+            bucketReads.discardAll();
         },
         async deleteSource(sourceId: string) {
             const where = {
@@ -286,6 +504,10 @@ export function createKeyUsageStore(prismaClient: PrismaClient) {
                     where,
                 }),
             ]);
+            bucketReads.discardAll();
+            apiKeyReads.discard();
+            keyLabelReads.discardAll();
+            syncStateReads.discardAll();
         },
         /**
          * One series per key, in `keys` order. Each is zero-filled up to when its source's usage is
@@ -302,105 +524,46 @@ export function createKeyUsageStore(prismaClient: PrismaClient) {
             startAt: number;
             endAt: number;
         }>) {
+            const {batches, sourceIds} = buildKeyFilterBatches(keys);
+            /** No bucket is longer than a day, so no point's buckets start before this. */
+            const bucketStartAt = alignDown({
+                at: startAt,
+                periodMs: maxKeyUsageBucketDuration.milliseconds,
+            });
             const [
-                rows,
-                apiKeys,
+                keyResults,
+                labelsBySource,
                 syncStates,
             ] = await Promise.all([
-                measureReaders[measure](
-                    buildBucketWhere({
-                        keys,
-                        /** No bucket is longer than a day, so no point's buckets start before this. */
-                        startAt: alignDown({
-                            at: startAt,
-                            periodMs: convertDuration(
-                                {
-                                    days: 1,
-                                },
-                                {
-                                    milliseconds: true,
-                                },
-                            ).milliseconds,
-                        }),
-                        endAt,
+                Promise.all(
+                    batches.map((keyFilter) => {
+                        return readBuckets(
+                            measure,
+                            buildBucketWhere({
+                                keyFilter,
+                                startAt: bucketStartAt,
+                                endAt,
+                            }),
+                        );
                     }),
                 ),
-                prismaClient.apiKey.findMany({
-                    where: {
-                        OR: buildKeyFilter(keys),
-                    },
-                    select: {
-                        sourceId: true,
-                        apiKeyId: true,
-                        name: true,
-                        hint: true,
-                    },
-                }),
-                readSyncStates(keys.map((key) => key.sourceId)),
+                readKeyLabels(batches),
+                readSyncStates(sourceIds),
             ]);
-            /** Points can't be closer together than the widest bucket under them. */
-            const periodSeconds = selectPeriodSeconds({
-                rangeMs: endAt - startAt,
-                minPeriodSeconds: rows.reduce(
-                    (widest, row) => Math.max(widest, (row.endAt - row.startAt) / 1000),
-                    convertDuration(
-                        {
-                            hours: 1,
-                        },
-                        {
-                            seconds: true,
-                        },
-                    ).seconds,
-                ),
+            const {periodSeconds, periodMs, firstAt, bucketsBySource} = readBucketGrouping({
+                batches: keyResults,
+                startAt,
+                endAt,
             });
-            const periodMs = periodSeconds * 1000;
-            const firstAt = alignDown({
-                at: startAt,
-                periodMs,
-            });
-            const rowsByPoint = groupArrayBy(
-                rows.filter((row) => row.startAt >= firstAt),
-                (row) => {
-                    return toPointKey({
-                        ...row,
-                        at: alignDown({
-                            at: row.startAt,
-                            periodMs,
-                        }),
-                    });
-                },
-            );
-            const latestBucketStartsBySource = new Map<string, Map<string, number>>();
-            rows.forEach(({sourceId, apiKeyId, startAt: bucketStartAt}) => {
-                const latestBucketStarts = getOrSetFromMap(
-                    latestBucketStartsBySource,
-                    sourceId,
-                    () => new Map<string, number>(),
-                );
-                latestBucketStarts.set(
-                    apiKeyId,
-                    Math.max(latestBucketStarts.get(apiKeyId) ?? bucketStartAt, bucketStartAt),
-                );
-            });
-            const refreshTimes = keys.map((key) => {
-                return syncStates.find((syncState) => syncState.sourceId === key.sourceId)
-                    ?.dataRefreshedAt;
-            });
-            const knownRefreshTimes = refreshTimes.filter((at) => at != undefined);
-
             return {
-                series: keys.map((key) => {
-                    const apiKey = apiKeys.find((entry) => {
-                        return entry.sourceId === key.sourceId && entry.apiKeyId === key.apiKeyId;
-                    });
-                    const syncState = syncStates.find((entry) => entry.sourceId === key.sourceId);
+                series: keys.map(({sourceId, apiKeyId}) => {
+                    const syncState = syncStates.bySource.get(sourceId);
                     const knownThrough = Math.min(
                         endAt,
                         syncState?.dataRefreshedAt ?? syncState?.syncedAt ?? startAt,
                     );
-                    const latestBucketStart = latestBucketStartsBySource
-                        .get(key.sourceId)
-                        ?.get(key.apiKeyId);
+                    const buckets = bucketsBySource.get(sourceId)?.get(apiKeyId);
+                    const latestBucketStart = buckets?.latestStartAt;
                     const fillEndAt =
                         latestBucketStart == undefined
                             ? knownThrough
@@ -412,32 +575,23 @@ export function createKeyUsageStore(prismaClient: PrismaClient) {
                                   }) + periodMs,
                               );
                     return {
-                        label: apiKey?.name || apiKey?.hint || key.apiKeyId,
+                        label: labelsBySource.get(sourceId)?.get(apiKeyId) || apiKeyId,
                         points: createArray(
                             Math.max(0, Math.ceil((fillEndAt - firstAt) / periodMs)),
                             (index) => {
                                 const at = firstAt + index * periodMs;
                                 return {
                                     at,
-                                    value: (
-                                        rowsByPoint[
-                                            toPointKey({
-                                                ...key,
-                                                at,
-                                            })
-                                        ] || []
-                                    ).reduce((sum, row) => sum + row.value, 0),
+                                    value: buckets?.pointValues.get(at) ?? 0,
                                 };
                             },
                         ),
+                        axis: ChartAxis.Left,
                     };
                 }),
                 format: keyUsageMeasures[measure].format,
                 periodSeconds,
-                dataRefreshedAt:
-                    knownRefreshTimes.length && knownRefreshTimes.length === refreshTimes.length
-                        ? Math.min(...knownRefreshTimes)
-                        : undefined,
+                dataRefreshedAt: syncStates.dataRefreshedAt,
             };
         },
     };

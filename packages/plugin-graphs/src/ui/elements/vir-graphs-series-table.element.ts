@@ -4,7 +4,7 @@ import {viraThemeByKeys} from 'vira';
 import {type PanelData, type PanelDisplay} from '../../graphs-api.js';
 import {metricValueFormatters} from '../../util/graphs-format.js';
 import {getPanelSeriesColor, seriesOverflowCssColor} from '../../util/series-display.js';
-import {seriesSummaries} from '../../util/series-values.js';
+import {seriesSummaryLabels, summarizeSeries} from '../../util/series-values.js';
 import {VirGraphsSeriesLabel} from './vir-graphs-series-label.element.js';
 
 /** A row for each series with the display's summaries of its points as columns. */
@@ -62,14 +62,16 @@ export const VirGraphsSeriesTable = defineAppElement<{
                         <th>Series</th>
                         ${inputs.display.summaries.map((summary) => {
                             return html`
-                                <th>${seriesSummaries[summary].label}</th>
+                                <th>${seriesSummaryLabels[summary]}</th>
                             `;
                         })}
                     </tr>
                 </thead>
                 <tbody>
                     ${inputs.data.series.map((entry, index) => {
-                        const values = entry.points.map((point) => point.value);
+                        const values = inputs.display.summaries.length
+                            ? summarizeSeries(entry.points)
+                            : undefined;
                         return html`
                             <tr>
                                 <td>
@@ -84,7 +86,7 @@ export const VirGraphsSeriesTable = defineAppElement<{
                                     })}></${VirGraphsSeriesLabel}>
                                 </td>
                                 ${inputs.display.summaries.map((summary) => {
-                                    const value = seriesSummaries[summary].calculate(values);
+                                    const value = values?.[summary];
                                     return html`
                                         <td>${value == undefined ? '–' : format(value)}</td>
                                     `;

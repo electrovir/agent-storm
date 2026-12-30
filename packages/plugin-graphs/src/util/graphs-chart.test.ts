@@ -5,7 +5,7 @@ import {ChartAxis} from '../graphs-api.js';
 import {alignSeries, listTimeTicks} from './graphs-chart.js';
 
 describe(alignSeries.name, () => {
-    it('lines every series up on the times any of them has a point at', () => {
+    it('aligns series on all timestamps and keeps the last value at each time', () => {
         assert.deepEquals(
             alignSeries([
                 {
@@ -13,6 +13,10 @@ describe(alignSeries.name, () => {
                     color: '#1f77b4',
                     axis: ChartAxis.Left,
                     points: [
+                        {
+                            at: 2000,
+                            value: 15,
+                        },
                         {
                             at: 2000,
                             value: 20,
@@ -37,35 +41,81 @@ describe(alignSeries.name, () => {
                         },
                     ],
                 },
+                {
+                    label: 'queue',
+                    axis: ChartAxis.Left,
+                    points: [
+                        {
+                            at: 0,
+                            value: 5,
+                        },
+                        {
+                            at: 0,
+                            value: 0,
+                        },
+                    ],
+                },
             ]),
-            {
-                times: [
-                    0,
-                    2000,
-                    3000,
-                ],
-                series: [
-                    {
-                        label: 'worker',
-                        color: '#1f77b4',
-                        axis: ChartAxis.Left,
-                        values: [
-                            10,
-                            20,
-                            undefined,
-                        ],
-                    },
-                    {
-                        label: 'api',
-                        axis: ChartAxis.Right,
-                        values: [
-                            40,
-                            undefined,
-                            30,
-                        ],
-                    },
-                ],
-            },
+            [
+                {
+                    label: 'worker',
+                    color: '#1f77b4',
+                    axis: ChartAxis.Left,
+                    hasMultiplePoints: true,
+                    points: [
+                        {
+                            x: 0,
+                            y: 10,
+                        },
+                        {
+                            x: 2000,
+                            y: 20,
+                        },
+                        {
+                            x: 3000,
+                            y: null,
+                        },
+                    ],
+                },
+                {
+                    label: 'api',
+                    axis: ChartAxis.Right,
+                    hasMultiplePoints: true,
+                    points: [
+                        {
+                            x: 0,
+                            y: 40,
+                        },
+                        {
+                            x: 2000,
+                            y: null,
+                        },
+                        {
+                            x: 3000,
+                            y: 30,
+                        },
+                    ],
+                },
+                {
+                    label: 'queue',
+                    axis: ChartAxis.Left,
+                    hasMultiplePoints: false,
+                    points: [
+                        {
+                            x: 0,
+                            y: 0,
+                        },
+                        {
+                            x: 2000,
+                            y: null,
+                        },
+                        {
+                            x: 3000,
+                            y: null,
+                        },
+                    ],
+                },
+            ],
         );
     });
 });

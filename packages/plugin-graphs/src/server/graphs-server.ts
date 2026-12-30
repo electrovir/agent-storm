@@ -4,7 +4,6 @@ import {createCuid2, extractErrorMessage, log} from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
 import {
     type AwsApproval,
-    ChartAxis,
     type DataPanel,
     graphsApi,
     GraphsPanelKind,
@@ -16,7 +15,12 @@ import {
 import {GraphsNotificationName, graphsNotificationTypes} from '../notification-types.js';
 import {parseCloudWatchDashboard} from '../util/cloudwatch-dashboard.js';
 import {anthropicAdminProvider} from './anthropic-admin.js';
-import {readAwsProfiles} from './aws-profiles.js';
+import {
+    type AwsSignInCheck,
+    isExpiredSsoRetryPaused,
+    readAwsCredentialRevision,
+    readAwsProfiles,
+} from './aws-profiles.js';
 import {startAwsSignIn} from './aws-sign-in.js';
 import {
     AwsSignInError,
@@ -82,7 +86,7 @@ function toPublicSource(
               problem: string | null;
           }>
         | undefined,
-    signedOutProfiles: ReadonlySet<string>,
+    signedOutProfiles: ReadonlyMap<string, AwsSignInCheck | undefined>,
 ) {
     return {
         id: source.id,
@@ -113,14 +117,20 @@ export default definePluginServer({
         const store = createKeyUsageStore(prismaClient);
         const storage = createGraphsStorage(dataDir);
 
-        /** The AWS profiles the user was last told to sign in to again, so each is told once. */
-        const signedOutProfiles = new Set<string>();
+        /** Signed-out profiles, with the last background check if it found an expired SSO session. */
+        const signedOutProfiles = new Map<string, AwsSignInCheck | undefined>();
         /** How to approve each running `aws sso login`, by profile, so a second request reuses it. */
         const awsSignIns = new Map<string, Promise<AwsApproval>>();
+        const awsSignInNotification = {
+            type: graphsNotificationTypes[GraphsNotificationName.AwsSignIn],
+            paths: [
+                graphsPluginId,
+            ],
+        };
 
         async function readSource(sourceId: string) {
             return assertWrap.isDefined(
-                (await storage.readSources()).find((source) => source.id === sourceId),
+                await storage.findSource(sourceId),
                 `No source has id '${sourceId}'.`,
             );
         }
@@ -131,10 +141,22 @@ export default definePluginServer({
             return sources.map((source) => {
                 return toPublicSource(
                     source,
-                    syncStates.find((syncState) => syncState.sourceId === source.id),
+                    syncStates.bySource.get(source.id),
                     signedOutProfiles,
                 );
             });
+        }
+
+        function markAwsProfileSignedIn(profile: string) {
+            if (!signedOutProfiles.delete(profile)) {
+                return false;
+            }
+            host.rescindNotifications(awsSignInNotification).catch((error: unknown) => {
+                log.warning(
+                    `Taking back the AWS sign-in notification failed: ${extractErrorMessage(error)}`,
+                );
+            });
+            return true;
         }
 
         /**
@@ -144,69 +166,102 @@ export default definePluginServer({
         async function trackAwsSignIn<Result>({
             profile,
             read,
+            backgroundCheck,
         }: Readonly<{
             profile: string;
             read: () => Promise<Result>;
+            backgroundCheck?: AwsSignInCheck | undefined;
         }>) {
-            const type = graphsNotificationTypes[GraphsNotificationName.AwsSignIn];
-            const paths = [
-                graphsPluginId,
-            ];
             try {
                 const result = await read();
-                if (signedOutProfiles.delete(profile)) {
+                if (markAwsProfileSignedIn(profile)) {
                     emit('sourcesChanged', {});
-                    host.rescindNotifications({
-                        type,
-                        paths,
-                    }).catch((error: unknown) => {
-                        log.warning(
-                            `Taking back the AWS sign-in notification failed: ${extractErrorMessage(error)}`,
-                        );
-                    });
                 }
                 return result;
             } catch (error) {
-                if (error instanceof AwsSignInError && !signedOutProfiles.has(profile)) {
-                    signedOutProfiles.add(profile);
-                    emit('sourcesChanged', {});
-                    host.notify({
-                        type,
-                        title: `Sign in to AWS profile '${profile}' again`,
-                        body: "Graphs can't read CloudWatch until you sign in again. Use the Sign in button in Graphs.",
-                        paths,
-                    }).catch((notifyError: unknown) => {
-                        log.warning(
-                            `Sending the AWS sign-in notification failed: ${extractErrorMessage(notifyError)}`,
-                        );
-                    });
+                if (error instanceof AwsSignInError) {
+                    const wasSignedOut = signedOutProfiles.has(profile);
+                    signedOutProfiles.set(
+                        profile,
+                        error.isExpiredSsoSession
+                            ? backgroundCheck || signedOutProfiles.get(profile)
+                            : undefined,
+                    );
+                    if (!wasSignedOut) {
+                        emit('sourcesChanged', {});
+                        host.notify({
+                            ...awsSignInNotification,
+                            title: `Sign in to AWS profile '${profile}' again`,
+                            body: "Graphs can't read CloudWatch until you sign in again. Use the Sign in button in Graphs.",
+                        }).catch((notifyError: unknown) => {
+                            log.warning(
+                                `Sending the AWS sign-in notification failed: ${extractErrorMessage(notifyError)}`,
+                            );
+                        });
+                    }
                 }
                 throw error;
             }
         }
 
-        /**
-         * Checks each CloudWatch source's profile, so an expired one is caught while no panel reads
-         * it.
-         */
-        async function checkAwsSignIns() {
+        /** Checks for expired CloudWatch credentials even when no panel reads the connection. */
+        async function checkAwsSignIns(forceProfile?: string) {
             const sources = (await storage.readSources()).filter(
                 (source) => source.kind === GraphsSourceKind.CloudWatch,
             );
+            if (!sources.length) {
+                return;
+            }
+            const backgroundCheck = {
+                checkedAt: Date.now(),
+                credentialRevision: sources.some(
+                    ({awsProfile}) => awsProfile && signedOutProfiles.get(awsProfile),
+                )
+                    ? await readAwsCredentialRevision()
+                    : undefined,
+            };
+            const checkedConnections = new Set<string>();
             await Promise.all(
                 sources.map(async (source) => {
+                    const wasSignedOut =
+                        !!source.awsProfile && signedOutProfiles.has(source.awsProfile);
                     try {
                         const access = toCloudWatchAccess({
                             source,
                             region: undefined,
                         });
+                        if (
+                            access.profile !== forceProfile &&
+                            isExpiredSsoRetryPaused({
+                                lastCheck: signedOutProfiles.get(access.profile),
+                                currentCheck: backgroundCheck,
+                            })
+                        ) {
+                            return;
+                        }
+                        const connection = JSON.stringify([
+                            access.profile,
+                            access.region,
+                        ]);
+                        if (checkedConnections.has(connection)) {
+                            return;
+                        }
+                        checkedConnections.add(connection);
                         await trackAwsSignIn({
                             profile: access.profile,
+                            backgroundCheck,
                             async read() {
                                 await testCloudWatchConnection(access);
                             },
                         });
                     } catch (error) {
+                        if (
+                            wasSignedOut &&
+                            error instanceof AwsSignInError &&
+                            error.isExpiredSsoSession
+                        ) {
+                            return;
+                        }
                         log.warning(
                             `Checking Graphs source '${source.label}' failed: ${extractErrorMessage(error)}`,
                         );
@@ -218,7 +273,7 @@ export default definePluginServer({
         const sync = createKeyUsageSync({
             store,
             async findSyncTarget(sourceId) {
-                const source = (await storage.readSources()).find((entry) => entry.id === sourceId);
+                const source = await storage.findSource(sourceId);
                 const provider = source && sourceKindHandlers[source.kind].keyUsageProvider;
                 return source && provider
                     ? {
@@ -227,11 +282,15 @@ export default definePluginServer({
                       }
                     : undefined;
             },
-            onChange({hasNewUsage}) {
+            onSourcesChanged() {
                 emit('sourcesChanged', {});
-                if (hasNewUsage) {
-                    emit('keyUsageSynced', {});
-                }
+            },
+            onUsageSynced(backfillEndAt) {
+                emit('keyUsageSynced', {
+                    ...(backfillEndAt != undefined && {
+                        backfillEndAt,
+                    }),
+                });
             },
         });
 
@@ -251,22 +310,13 @@ export default definePluginServer({
                 >
             >;
         }> = {
-            async [GraphsPanelKind.KeyUsage]({panel, startAt, endAt}) {
-                const data = await store.readKeyUsageSeries({
+            [GraphsPanelKind.KeyUsage]({panel, startAt, endAt}) {
+                return store.readKeyUsageSeries({
                     keys: panel.keys,
                     measure: panel.measure,
                     startAt,
                     endAt,
                 });
-                return {
-                    ...data,
-                    series: data.series.map((series) => {
-                        return {
-                            ...series,
-                            axis: ChartAxis.Left,
-                        };
-                    }),
-                };
             },
             async [GraphsPanelKind.CloudWatch]({panel, startAt, endAt}) {
                 const access = toCloudWatchAccess({
@@ -307,9 +357,17 @@ export default definePluginServer({
         refreshInBackground();
 
         const calls: PluginCallHandlers<typeof graphsApi> = {
-            async readSources() {
+            async readSourcesAndApiKeys() {
+                const [
+                    sources,
+                    apiKeys,
+                ] = await Promise.all([
+                    listSources(),
+                    store.readApiKeys(),
+                ]);
                 return {
-                    sources: await listSources(),
+                    sources,
+                    apiKeys,
                 };
             },
             async saveSource({id, kind, label, secret, awsProfile, region}) {
@@ -339,6 +397,9 @@ export default definePluginServer({
                               source,
                           ];
                 });
+                if (source.kind === GraphsSourceKind.CloudWatch && source.awsProfile) {
+                    markAwsProfileSignedIn(source.awsProfile);
+                }
                 emit('sourcesChanged', {});
                 if (sourceKindHandlers[kind].keyUsageProvider) {
                     /** A sync in progress would keep using the old secret. */
@@ -374,7 +435,7 @@ export default definePluginServer({
                         profile,
                         async onExit() {
                             awsSignIns.delete(profile);
-                            await checkAwsSignIns();
+                            await checkAwsSignIns(profile);
                             emit('awsSignInEnded', {});
                         },
                     });
@@ -398,11 +459,6 @@ export default definePluginServer({
             async readAwsProfiles() {
                 return {
                     awsProfiles: await readAwsProfiles(),
-                };
-            },
-            async readApiKeys() {
-                return {
-                    apiKeys: await store.readApiKeys(),
                 };
             },
             async readDashboards() {

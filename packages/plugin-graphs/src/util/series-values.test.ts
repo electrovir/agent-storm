@@ -1,8 +1,7 @@
 import {assert} from '@augment-vir/assert';
-import {mapObjectValues} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {ChartAxis, SeriesSummary} from '../graphs-api.js';
-import {findLatestValue, seriesSummaries} from './series-values.js';
+import {findLatestValue, summarizeSeries} from './series-values.js';
 
 describe(findLatestValue.name, () => {
     it('reads the latest point, whatever order the points are in', () => {
@@ -39,35 +38,32 @@ describe(findLatestValue.name, () => {
     });
 });
 
-describe('seriesSummaries', () => {
-    it('sums up values', () => {
+describe(summarizeSeries.name, () => {
+    it('summarizes the values in the series', () => {
         assert.deepEquals(
-            mapObjectValues(seriesSummaries, (summary, {calculate}) => {
-                return calculate([
-                    3,
-                    1,
-                    2,
-                ]);
-            }),
+            summarizeSeries([
+                {
+                    at: 2000,
+                    value: -3,
+                },
+                {
+                    at: 1000,
+                    value: 1,
+                },
+                {
+                    at: 3000,
+                    value: 8,
+                },
+            ]),
             {
-                [SeriesSummary.Min]: 1,
-                [SeriesSummary.Max]: 3,
+                [SeriesSummary.Min]: -3,
+                [SeriesSummary.Max]: 8,
                 [SeriesSummary.Sum]: 6,
                 [SeriesSummary.Average]: 2,
             },
         );
     });
     it('has nothing to sum up for no values', () => {
-        assert.deepEquals(
-            mapObjectValues(seriesSummaries, (summary, {calculate}) => {
-                return calculate([]);
-            }),
-            {
-                [SeriesSummary.Min]: undefined,
-                [SeriesSummary.Max]: undefined,
-                [SeriesSummary.Sum]: undefined,
-                [SeriesSummary.Average]: undefined,
-            },
-        );
+        assert.isUndefined(summarizeSeries([]));
     });
 });

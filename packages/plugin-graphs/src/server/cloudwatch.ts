@@ -1,22 +1,29 @@
+import {createKeyedSingleFlight} from '@agent-storm/common';
 import {
     extractErrorMessage,
     getObjectTypedEntries,
-    groupArrayBy,
+    getOrSet,
+    getOrSetFromMap,
     PromiseTimeoutError,
     wrapPromiseInTimeout,
 } from '@augment-vir/common';
 import {
     CloudWatchClient,
     GetMetricDataCommand,
+    type GetMetricDataCommandInput,
     type MetricDataQuery,
-    type MetricDataResult,
     ScanBy,
 } from '@aws-sdk/client-cloudwatch';
 import {convertDuration, createUtcFullDate, toJsDate} from 'date-vir';
-import {type CloudWatchQuery, CloudWatchQueryKind, MetricValueFormat} from '../graphs-api.js';
+import {
+    type CloudWatchQuery,
+    CloudWatchQueryKind,
+    MetricValueFormat,
+    type PanelData,
+} from '../graphs-api.js';
 import {selectPeriodSeconds} from '../util/graphs-time.js';
 import {type StoredSource} from './graphs-storage.js';
-import {readPages} from './read-pages.js';
+import {followPageCursors} from './read-pages.js';
 
 /** The client config for reading `source`'s metrics in `region`, or in the source's region. */
 export function toCloudWatchAccess({
@@ -41,6 +48,7 @@ export type CloudWatchAccess = ReturnType<typeof toCloudWatchAccess>;
 /** Thrown when an AWS profile's credentials are missing or expired, so its user must sign in again. */
 export class AwsSignInError extends Error {
     public override readonly name = 'AwsSignInError';
+    public readonly isExpiredSsoSession: boolean;
 
     constructor(
         public readonly profile: string,
@@ -49,6 +57,11 @@ export class AwsSignInError extends Error {
         super(
             `AWS profile '${profile}' needs you to sign in again. Run \`aws sso login --profile ${profile}\`, then refresh. (${reason})`,
         );
+        /**
+         * `@aws-sdk/token-providers`' message for an expired session. Its error class also covers
+         * other token problems.
+         */
+        this.isExpiredSsoSession = reason.includes('Token is expired. To refresh this SSO session');
     }
 }
 
@@ -98,12 +111,25 @@ export function toCredentialLookupError({
     }
 }
 
-/**
- * Runs `callback` with a client that is destroyed after, under one deadline for all its calls.
- * Throws an {@link AwsSignInError} when the profile's credentials need a new sign-in.
- */
+function createCloudWatchReadClient(access: Readonly<CloudWatchAccess>) {
+    return {
+        client: new CloudWatchClient(access),
+        activeReads: 0,
+    };
+}
+
+/** The SDK memoizes credential lookups within each client. */
+const pendingPanelClients = new Map<string, ReturnType<typeof createCloudWatchReadClient>>();
+
+/** Runs a read under one deadline for its requests after resolving the profile's credentials. */
 async function withCloudWatchClient<Result>(
-    access: Readonly<CloudWatchAccess>,
+    {
+        access,
+        sharePendingClient,
+    }: Readonly<{
+        access: Readonly<CloudWatchAccess>;
+        sharePendingClient?: boolean | undefined;
+    }>,
     callback: (
         params: Readonly<{
             client: CloudWatchClient;
@@ -111,7 +137,16 @@ async function withCloudWatchClient<Result>(
         }>,
     ) => Promise<Result>,
 ) {
-    const client = new CloudWatchClient(access);
+    const key = sharePendingClient
+        ? JSON.stringify([
+              access.profile,
+              access.region,
+          ])
+        : undefined;
+    const readClient = key
+        ? getOrSetFromMap(pendingPanelClients, key, () => createCloudWatchReadClient(access))
+        : createCloudWatchReadClient(access);
+    readClient.activeReads++;
     try {
         try {
             /**
@@ -122,16 +157,20 @@ async function withCloudWatchClient<Result>(
                 {
                     seconds: 15,
                 },
-                client.config.credentials(),
+                readClient.client.config.credentials(),
             );
         } catch (error) {
             throw toCredentialLookupError({
                 error,
                 profile: access.profile,
             });
+        } finally {
+            if (key && pendingPanelClients.get(key) === readClient) {
+                pendingPanelClients.delete(key);
+            }
         }
         return await callback({
-            client,
+            client: readClient.client,
             signal: AbortSignal.timeout(
                 convertDuration(
                     {
@@ -149,7 +188,10 @@ async function withCloudWatchClient<Result>(
             profile: access.profile,
         });
     } finally {
-        client.destroy();
+        readClient.activeReads--;
+        if (!readClient.activeReads) {
+            readClient.client.destroy();
+        }
     }
 }
 
@@ -203,17 +245,87 @@ const queryBuilders: Readonly<{
     },
 };
 
-function toPoints(result: Readonly<MetricDataResult>) {
-    return (result.Timestamps || []).flatMap((timestamp, index) => {
-        const value = result.Values?.[index];
-        return value == undefined
-            ? []
-            : [
-                  {
-                      at: timestamp.getTime(),
-                      value,
-                  },
-              ];
+type SeriesPoints = PanelData['series'][number]['points'];
+type MetricLabelPoints = ReadonlyArray<
+    readonly [
+        label: string,
+        points: SeriesPoints,
+    ]
+>;
+
+const metricReads = createKeyedSingleFlight<string, ReadonlyMap<string, MetricLabelPoints>>();
+
+function readPointsByMetricLabel({
+    access,
+    request,
+}: Readonly<{
+    access: Readonly<CloudWatchAccess>;
+    request: Readonly<GetMetricDataCommandInput>;
+}>) {
+    const key = JSON.stringify([
+        access.profile,
+        access.region,
+        request,
+    ]);
+    return metricReads.run(key, () => {
+        return withCloudWatchClient(
+            {
+                access,
+                sharePendingClient: true,
+            },
+            async ({client, signal}) => {
+                const visibleQueryIds = new Set<string>();
+                request.MetricDataQueries?.forEach(({Id: id, ReturnData: returnData}) => {
+                    if (id != undefined && returnData !== false) {
+                        visibleQueryIds.add(id);
+                    }
+                });
+                /** A long result arrives split across pages. */
+                const pointsByQuery = new Map<string, Record<string, SeriesPoints>>();
+                await followPageCursors({
+                    async readNextCursor(nextToken) {
+                        const page = await client.send(
+                            new GetMetricDataCommand({
+                                ...request,
+                                NextToken: nextToken,
+                            }),
+                            {
+                                abortSignal: signal,
+                            },
+                        );
+                        page.MetricDataResults?.forEach(
+                            ({Id: id, Label: label, Timestamps: timestamps, Values: values}) => {
+                                if (id == undefined || !visibleQueryIds.has(id)) {
+                                    return;
+                                }
+                                const pointsByLabel = getOrSetFromMap(pointsByQuery, id, () => {
+                                    return {};
+                                });
+                                const points = getOrSet(pointsByLabel, label || id, () => []);
+                                if (!timestamps || !values?.length) {
+                                    return;
+                                }
+                                timestamps.forEach((timestamp, index) => {
+                                    const value = values[index];
+                                    if (value != undefined) {
+                                        points.push({
+                                            at: timestamp.getTime(),
+                                            value,
+                                        });
+                                    }
+                                });
+                            },
+                        );
+                        return page.NextToken;
+                    },
+                });
+                const labeledPointsByQuery = new Map<string, MetricLabelPoints>();
+                pointsByQuery.forEach((pointsByLabel, id) => {
+                    labeledPointsByQuery.set(id, getObjectTypedEntries(pointsByLabel));
+                });
+                return labeledPointsByQuery;
+            },
+        );
     });
 }
 
@@ -240,8 +352,9 @@ export async function readCloudWatchPanelData({
               rangeMs: endAt - startAt,
               minPeriodSeconds: 60,
           });
-    const pages = await withCloudWatchClient(access, async ({client, signal}) => {
-        const request = {
+    const pointsByQuery = await readPointsByMetricLabel({
+        access,
+        request: {
             MetricDataQueries: queries.map((query) => {
                 return (
                     queryBuilders[
@@ -255,51 +368,28 @@ export async function readCloudWatchPanelData({
             StartTime: toJsDate(createUtcFullDate(startAt)),
             EndTime: toJsDate(createUtcFullDate(endAt)),
             ScanBy: ScanBy.TIMESTAMP_ASCENDING,
-        };
-        return await readPages({
-            async readPage(nextToken) {
-                return await client.send(
-                    new GetMetricDataCommand({
-                        ...request,
-                        NextToken: nextToken,
-                    }),
-                    {
-                        abortSignal: signal,
-                    },
-                );
-            },
-            findNextCursor(page) {
-                return page.NextToken;
-            },
-        });
+        },
     });
-    /** A long result arrives split across pages. */
-    const resultsById = Map.groupBy(
-        pages.flatMap((page) => page.MetricDataResults || []),
-        (result) => result.Id,
-    );
 
     return {
         series: queries
             .filter((query) => query.isVisible)
             .flatMap((query) => {
-                const labelGroups = getObjectTypedEntries(
-                    groupArrayBy(
-                        resultsById.get(query.id) || [],
-                        (result) => result.Label || query.id,
-                    ),
-                );
-                return labelGroups.map(
+                const labelPoints = pointsByQuery.get(query.id);
+                if (!labelPoints) {
+                    return [];
+                }
+                return labelPoints.map(
                     ([
                         label,
-                        labelResults,
+                        points,
                     ]) => {
                         return {
                             label,
                             /** A `SEARCH` finding several metrics colors each apart. */
-                            color: labelGroups.length === 1 ? query.color : undefined,
+                            color: labelPoints.length === 1 ? query.color : undefined,
                             axis: query.axis,
-                            points: labelResults.flatMap(toPoints),
+                            points,
                         };
                     },
                 );
@@ -313,40 +403,45 @@ export async function readCloudWatchPanelData({
 /** Reads one small metric, which needs the same permission panels do. */
 export async function testCloudWatchConnection(access: Readonly<CloudWatchAccess>) {
     const endAt = Date.now();
-    await withCloudWatchClient(access, async ({client, signal}) => {
-        await client.send(
-            new GetMetricDataCommand({
-                MetricDataQueries: [
-                    {
-                        Id: 'test',
-                        MetricStat: {
-                            Metric: {
-                                Namespace: 'AWS/EC2',
-                                MetricName: 'CPUUtilization',
+    await withCloudWatchClient(
+        {
+            access,
+        },
+        async ({client, signal}) => {
+            await client.send(
+                new GetMetricDataCommand({
+                    MetricDataQueries: [
+                        {
+                            Id: 'test',
+                            MetricStat: {
+                                Metric: {
+                                    Namespace: 'AWS/EC2',
+                                    MetricName: 'CPUUtilization',
+                                },
+                                Period: 300,
+                                Stat: 'Average',
                             },
-                            Period: 300,
-                            Stat: 'Average',
                         },
-                    },
-                ],
-                StartTime: toJsDate(
-                    createUtcFullDate(
-                        endAt -
-                            convertDuration(
-                                {
-                                    minutes: 5,
-                                },
-                                {
-                                    milliseconds: true,
-                                },
-                            ).milliseconds,
+                    ],
+                    StartTime: toJsDate(
+                        createUtcFullDate(
+                            endAt -
+                                convertDuration(
+                                    {
+                                        minutes: 5,
+                                    },
+                                    {
+                                        milliseconds: true,
+                                    },
+                                ).milliseconds,
+                        ),
                     ),
-                ),
-                EndTime: toJsDate(createUtcFullDate(endAt)),
-            }),
-            {
-                abortSignal: signal,
-            },
-        );
-    });
+                    EndTime: toJsDate(createUtcFullDate(endAt)),
+                }),
+                {
+                    abortSignal: signal,
+                },
+            );
+        },
+    );
 }

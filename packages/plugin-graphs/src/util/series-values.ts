@@ -8,42 +8,25 @@ export function findLatestValue(series: Readonly<PanelData['series'][number]>) {
     )?.value;
 }
 
-function sumValues(values: ReadonlyArray<number>) {
-    return values.reduce((sum, value) => sum + value, 0);
-}
+export const seriesSummaryLabels = {
+    [SeriesSummary.Min]: 'Min',
+    [SeriesSummary.Max]: 'Max',
+    [SeriesSummary.Sum]: 'Sum',
+    [SeriesSummary.Average]: 'Average',
+} as const satisfies Readonly<Record<SeriesSummary, string>>;
 
-/** Each table column that sums up a series' values. Each is `undefined` for a series with none. */
-export const seriesSummaries: Readonly<
-    Record<
-        SeriesSummary,
-        Readonly<{
-            label: string;
-            calculate: (values: ReadonlyArray<number>) => number | undefined;
-        }>
-    >
-> = {
-    [SeriesSummary.Min]: {
-        label: 'Min',
-        calculate(values) {
-            return values.length ? values.reduce((min, value) => Math.min(min, value)) : undefined;
-        },
-    },
-    [SeriesSummary.Max]: {
-        label: 'Max',
-        calculate(values) {
-            return values.length ? values.reduce((max, value) => Math.max(max, value)) : undefined;
-        },
-    },
-    [SeriesSummary.Sum]: {
-        label: 'Sum',
-        calculate(values) {
-            return values.length ? sumValues(values) : undefined;
-        },
-    },
-    [SeriesSummary.Average]: {
-        label: 'Average',
-        calculate(values) {
-            return values.length ? sumValues(values) / values.length : undefined;
-        },
-    },
-};
+export function summarizeSeries(
+    points: ReadonlyArray<Readonly<PanelData['series'][number]['points'][number]>>,
+) {
+    if (!points.length) {
+        return undefined;
+    }
+    const values = points.map(({value}) => value);
+    const sum = values.reduce((total, value) => total + value, 0);
+    return {
+        [SeriesSummary.Min]: values.reduce((first, second) => Math.min(first, second)),
+        [SeriesSummary.Max]: values.reduce((first, second) => Math.max(first, second)),
+        [SeriesSummary.Sum]: sum,
+        [SeriesSummary.Average]: sum / values.length,
+    } satisfies Record<SeriesSummary, number>;
+}
