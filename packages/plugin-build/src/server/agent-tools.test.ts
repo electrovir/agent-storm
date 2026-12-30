@@ -18,6 +18,8 @@ import {
     ReasoningEffort,
     RuntimeMode,
     type Thread,
+    ThreadItemKind,
+    ThreadItemStatus,
     ThreadOrigin,
     ThreadStatus,
 } from '../build-api.js';
@@ -97,11 +99,27 @@ function createTestContext(
     const calls: Partial<PluginCallHandlers<typeof buildApi>> = {
         listThreads() {
             return {
-                threads: [
-                    ...threads,
-                ],
-                sideChats: [],
+                threads: threads.filter((thread) => !thread.parentThreadId),
+                sideChats: threads.filter((thread) => !!thread.parentThreadId),
                 paneThreads: [],
+            };
+        },
+        readThread({threadId}) {
+            return {
+                thread: assertWrap.isDefined(threads.find(({id}) => id === threadId)),
+                items: [],
+                requests: [],
+                hasEarlierItems: false,
+            };
+        },
+        interrupt(request) {
+            requests.push({
+                call: 'interrupt',
+                request,
+            });
+            return {
+                ok: true,
+                withdrawnText: '',
             };
         },
         archiveThread(request) {
@@ -899,6 +917,235 @@ describe('list_threads', () => {
             ],
         );
     });
+
+    it('nests active AI Chat tabs under their parent threads', async () => {
+        const childTab: Thread = {
+            ...baseThread,
+            id: 'side-chat-1',
+            parentThreadId: otherThread.id,
+            origin: ThreadOrigin.SideChat,
+            title: 'Review Tab',
+            provider: AiProvider.Codex,
+            model: 'gpt-5.4',
+            status: ThreadStatus.Idle,
+            authMethodId: 'work-plan',
+        };
+        const orphanedTab: Thread = {
+            ...childTab,
+            id: 'orphaned-tab',
+            parentThreadId: 'archived-parent',
+        };
+        const {context} = createTestContext([
+            baseThread,
+            otherThread,
+            childTab,
+            orphanedTab,
+        ]);
+        const result = await runTool({
+            name: 'list_threads',
+            input: {},
+            context,
+        });
+        const listedThreads = assertWrap.isArray(assertWrap.hasKey(result, 'threads').threads);
+        assert.deepEquals(
+            listedThreads.map((thread) => {
+                const entry = assertWrap.hasKeys(thread, [
+                    'id',
+                    'aiChatTabs',
+                ]);
+                return {
+                    id: entry.id,
+                    aiChatTabs: assertWrap.isArray(entry.aiChatTabs).map((tab) => {
+                        return selectFrom(
+                            assertWrap.hasKeys(tab, [
+                                'id',
+                                'parentThreadId',
+                                'title',
+                                'status',
+                                'provider',
+                                'model',
+                                'authMethodName',
+                            ]),
+                            {
+                                id: true,
+                                parentThreadId: true,
+                                title: true,
+                                status: true,
+                                provider: true,
+                                model: true,
+                                authMethodName: true,
+                            },
+                        );
+                    }),
+                };
+            }),
+            [
+                {
+                    id: baseThread.id,
+                    aiChatTabs: [],
+                },
+                {
+                    id: otherThread.id,
+                    aiChatTabs: [
+                        {
+                            id: childTab.id,
+                            parentThreadId: otherThread.id,
+                            title: 'Review Tab',
+                            status: ThreadStatus.Idle,
+                            provider: AiProvider.Codex,
+                            model: 'gpt-5.4',
+                            authMethodName: 'Work plan',
+                        },
+                    ],
+                },
+            ],
+        );
+    });
+});
+
+describe('read_thread', () => {
+    const childTab: Thread = {
+        ...baseThread,
+        id: 'side-chat-1',
+        parentThreadId: otherThread.id,
+        origin: ThreadOrigin.SideChat,
+        title: 'Helper Tab',
+        status: ThreadStatus.Idle,
+    };
+
+    it("lists a parent thread's nested AI Chat tabs", async () => {
+        const {context} = createTestContext([
+            baseThread,
+            otherThread,
+            childTab,
+            {
+                ...childTab,
+                id: 'caller-tab',
+                parentThreadId: baseThread.id,
+            },
+        ]);
+        const result = await runTool({
+            name: 'read_thread',
+            input: {
+                threadId: otherThread.id,
+            },
+            context,
+        });
+        assert.deepEquals(
+            assertWrap.isArray(assertWrap.hasKey(result, 'aiChatTabs').aiChatTabs).map((tab) => {
+                return selectFrom(
+                    assertWrap.hasKeys(tab, [
+                        'id',
+                        'parentThreadId',
+                        'title',
+                    ]),
+                    {
+                        id: true,
+                        parentThreadId: true,
+                        title: true,
+                    },
+                );
+            }),
+            [
+                {
+                    id: childTab.id,
+                    parentThreadId: otherThread.id,
+                    title: 'Helper Tab',
+                },
+            ],
+        );
+    });
+
+    it('reads an individual AI Chat tab by its id', async () => {
+        const {context} = createTestContext([
+            baseThread,
+            otherThread,
+            childTab,
+        ]);
+        const result = await runTool({
+            name: 'read_thread',
+            input: {
+                threadId: childTab.id,
+            },
+            context: {
+                ...context,
+                calls: {
+                    ...context.calls,
+                    readThread({threadId}) {
+                        assert.strictEquals(threadId, childTab.id);
+                        return {
+                            thread: childTab,
+                            items: [
+                                {
+                                    id: 'item-1',
+                                    threadId: childTab.id,
+                                    turnId: 'turn-1',
+                                    kind: ThreadItemKind.AssistantMessage,
+                                    status: ThreadItemStatus.Completed,
+                                    title: '',
+                                    text: 'Tab reply.',
+                                    order: 1,
+                                    imagePaths: [],
+                                    createdAt: 0,
+                                    updatedAt: 0,
+                                },
+                            ],
+                            requests: [],
+                            hasEarlierItems: false,
+                        };
+                    },
+                },
+            },
+        });
+        const thread = assertWrap.hasKeys(assertWrap.hasKey(result, 'thread').thread, [
+            'id',
+            'parentThreadId',
+            'title',
+        ]);
+        assert.deepEquals(
+            {
+                id: thread.id,
+                parentThreadId: thread.parentThreadId,
+                title: thread.title,
+                aiChatTabs: assertWrap.hasKey(result, 'aiChatTabs').aiChatTabs,
+                items: assertWrap.hasKey(result, 'items').items,
+            },
+            {
+                id: childTab.id,
+                parentThreadId: otherThread.id,
+                title: 'Helper Tab',
+                aiChatTabs: [],
+                items: [
+                    {
+                        kind: ThreadItemKind.AssistantMessage,
+                        status: ThreadItemStatus.Completed,
+                        title: '',
+                        text: 'Tab reply.',
+                    },
+                ],
+            },
+        );
+    });
+
+    it('omits nested AI Chat tabs when reading an archived thread', async () => {
+        const archivedParent: Thread = {
+            ...otherThread,
+            archivedAt: 123,
+        };
+        const {context} = createTestContext([
+            baseThread,
+            archivedParent,
+            childTab,
+        ]);
+        const result = await runTool({
+            name: 'read_thread',
+            input: {
+                threadId: archivedParent.id,
+            },
+            context,
+        });
+        assert.deepEquals(assertWrap.hasKey(result, 'aiChatTabs').aiChatTabs, []);
+    });
 });
 
 describe('send_to_thread', () => {
@@ -953,6 +1200,41 @@ describe('send_to_thread', () => {
                 matchMessage: 'other threads only',
             },
         );
+    });
+
+    it('sends a message to a nested AI Chat tab by its id', async () => {
+        const childTab: Thread = {
+            ...baseThread,
+            id: 'side-chat-1',
+            parentThreadId: otherThread.id,
+            origin: ThreadOrigin.SideChat,
+            title: 'Helper Tab',
+        };
+        const {context, requests} = createTestContext([
+            baseThread,
+            otherThread,
+            childTab,
+        ]);
+        await runTool({
+            name: 'send_to_thread',
+            input: {
+                threadId: childTab.id,
+                text: 'Check the diff.',
+            },
+            context,
+        });
+        assert.deepEquals(requests, [
+            {
+                call: 'sendMessage',
+                request: {
+                    threadId: childTab.id,
+                    text: [
+                        'From thread caller, "Caller", which send_to_thread reaches.',
+                        'Check the diff.',
+                    ].join('\n\n'),
+                },
+            },
+        ]);
     });
 
     it("refuses a thread in a mode above the caller's", async () => {
@@ -1056,6 +1338,36 @@ describe('ask_user', () => {
 });
 
 describe('interrupt_thread', () => {
+    it('interrupts a nested AI Chat tab by its id', async () => {
+        const childTab: Thread = {
+            ...baseThread,
+            id: 'side-chat-1',
+            parentThreadId: otherThread.id,
+            origin: ThreadOrigin.SideChat,
+            title: 'Helper Tab',
+        };
+        const {context, requests} = createTestContext([
+            baseThread,
+            otherThread,
+            childTab,
+        ]);
+        await runTool({
+            name: 'interrupt_thread',
+            input: {
+                threadId: childTab.id,
+            },
+            context,
+        });
+        assert.deepEquals(requests, [
+            {
+                call: 'interrupt',
+                request: {
+                    threadId: childTab.id,
+                },
+            },
+        ]);
+    });
+
     it("refuses a thread in a mode above the caller's", async () => {
         const {context} = createTestContext();
         await assert.throws(

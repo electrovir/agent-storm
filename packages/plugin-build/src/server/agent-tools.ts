@@ -389,6 +389,7 @@ async function summarizeThread({
     return {
         ...selectFrom(thread, {
             id: true,
+            parentThreadId: true,
             title: true,
             repoPath: true,
             cwd: true,
@@ -406,6 +407,23 @@ async function summarizeThread({
     };
 }
 
+async function summarizeThreads({
+    threads,
+    context,
+}: Readonly<{
+    threads: ReadonlyArray<Readonly<Thread>>;
+    context: AgentToolContext;
+}>) {
+    return await Promise.all(
+        threads.map((thread) => {
+            return summarizeThread({
+                thread,
+                context,
+            });
+        }),
+    );
+}
+
 /** The item kinds `read_thread` returns unless asked for the thread's activity too. */
 const conversationItemKinds = [
     ThreadItemKind.UserMessage,
@@ -416,12 +434,14 @@ const conversationItemKinds = [
 
 const otherThreadIdSchema = {
     type: 'string',
-    description: "The thread's id, from list_threads.",
+    description:
+        "The thread's or AI Chat tab's id, from list_threads (including a thread's aiChatTabs) or read_thread.",
 } as const;
 
 const optionalThreadIdSchema = {
     type: 'string',
-    description: "The thread's id, from list_threads. Omit for this thread.",
+    description:
+        "The thread's or AI Chat tab's id, from list_threads (including a thread's aiChatTabs) or read_thread. Omit for this thread.",
 } as const;
 
 const providerSchema = {
@@ -635,7 +655,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
     defineAgentTool({
         name: 'list_threads',
         description:
-            "Lists Agent Storm's chat threads that aren't archived, latest activity first, and says which one is this thread. Each has its provider, model, and authMethodName: the name of the saved login its provider uses, empty for none.",
+            "Lists Agent Storm's chat threads that aren't archived, latest activity first, and says which one is this thread. Each thread includes its nested AI Chat tabs in aiChatTabs (each with its own id, parentThreadId, title, status, provider, model, and authMethodName), which can be passed as threadId to read_thread, send_to_thread, interrupt_thread, and other thread tools. Each entry has its provider, model, and authMethodName: the name of the saved login its provider uses, empty for none.",
         isReadOnly: true,
         inputSchema: {
             type: 'object',
@@ -643,15 +663,25 @@ export const agentTools: ReadonlyArray<AgentTool> = [
             properties: {},
         },
         async run({callerId, context}) {
-            const {threads} = await context.calls.listThreads({});
+            const {threads, sideChats} = await context.calls.listThreads({});
+            const sideChatsByParentId = Object.groupBy(
+                sideChats.filter((sideChat) => !!sideChat.parentThreadId),
+                (sideChat) => sideChat.parentThreadId || '',
+            );
             return {
                 thisThreadId: callerId,
                 threads: await Promise.all(
-                    threads.map((thread) => {
-                        return summarizeThread({
-                            thread,
-                            context,
-                        });
+                    threads.map(async (thread) => {
+                        return {
+                            ...(await summarizeThread({
+                                thread,
+                                context,
+                            })),
+                            aiChatTabs: await summarizeThreads({
+                                threads: sideChatsByParentId[thread.id] || [],
+                                context,
+                            }),
+                        };
                     }),
                 ),
             };
@@ -660,7 +690,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
     defineAgentTool({
         name: 'read_thread',
         description:
-            "Reads a thread's settings, its messages, and any requests waiting on the user.",
+            "Reads a thread's or AI Chat tab's settings, its nested AI Chat tabs (aiChatTabs), its messages, and any requests waiting on the user.",
         isReadOnly: true,
         inputSchema: {
             type: 'object',
@@ -678,9 +708,19 @@ export const agentTools: ReadonlyArray<AgentTool> = [
             const {thread, items, requests} = await context.calls.readThread({
                 threadId: input.threadId || callerId,
             });
+            const aiChatTabs =
+                thread.parentThreadId || thread.archivedAt
+                    ? []
+                    : (await context.calls.listThreads({})).sideChats.filter(
+                          (sideChat) => sideChat.parentThreadId === thread.id,
+                      );
             return {
                 thread: await summarizeThread({
                     thread,
+                    context,
+                }),
+                aiChatTabs: await summarizeThreads({
+                    threads: aiChatTabs,
                     context,
                 }),
                 items: items
@@ -1216,7 +1256,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
     defineAgentTool({
         name: 'send_to_thread',
         description:
-            "Sends a message to another thread, whatever its provider or model, as if the user typed it, under a line naming this thread. Starts the thread's agent if it isn't running.",
+            "Sends a message to another thread or a specific AI Chat tab nested in a thread, whatever its provider or model, as if the user typed it, under a line naming this thread. Pass an AI Chat tab's id from list_threads or read_thread to message that tab directly. Starts the thread's agent if it isn't running.",
         isReadOnly: false,
         inputSchema: {
             type: 'object',
@@ -1269,7 +1309,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
     defineAgentTool({
         name: 'interrupt_thread',
         description:
-            "Stops another thread's running turn, declining every request it has waiting on the user.",
+            "Stops another thread's or AI Chat tab's running turn, declining every request it has waiting on the user.",
         isReadOnly: false,
         inputSchema: {
             type: 'object',
