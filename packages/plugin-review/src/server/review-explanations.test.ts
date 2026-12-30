@@ -1,7 +1,7 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {execFile} from 'node:child_process';
-import {mkdtemp, realpath, rm, writeFile} from 'node:fs/promises';
+import {mkdtemp, realpath, rm, utimes, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {promisify} from 'node:util';
@@ -57,6 +57,29 @@ describe(readReviewExplanations.name, () => {
                 }),
             );
             assert.deepEquals(await readReviewExplanations(folder), explanations);
+        });
+    });
+    it('reads same-size edits with the original timestamp and returns independent results', async () => {
+        await withRepo('review__feature/one', async (folder) => {
+            const notePath = join(folder, '.git', 'reviewer-review-explanations-feature-one.json');
+            const explanations = {
+                'src/a.ts': 'Adds the parser.',
+            };
+            await writeFile(notePath, JSON.stringify(explanations));
+            await utimes(notePath, 1, 1);
+            const read = await readReviewExplanations(folder);
+            assert.isTrue(Reflect.set(read, 'src/a.ts', 'Local edit.'));
+            assert.deepEquals(await readReviewExplanations(folder), explanations);
+
+            const updated = {
+                'src/a.ts': 'Adds the writer.',
+            };
+            await writeFile(notePath, JSON.stringify(updated));
+            await utimes(notePath, 1, 1);
+            assert.deepEquals(await readReviewExplanations(folder), updated);
+
+            await rm(notePath);
+            assert.deepEquals(await readReviewExplanations(folder), {});
         });
     });
     it('preserves trailing whitespace in the Git directory path', async () => {

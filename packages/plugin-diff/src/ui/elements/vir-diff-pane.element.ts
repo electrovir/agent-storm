@@ -239,12 +239,10 @@ export const VirDiffPane = defineAppElement<{
     },
     cleanup({state, updateState}) {
         state.stopThemeListener?.();
-        if (state.refreshTimer) {
-            clearInterval(state.refreshTimer);
-        }
+        state.stopRefreshing?.();
         updateState({
             armedFolder: undefined,
-            refreshTimer: undefined,
+            stopRefreshing: undefined,
         });
     },
     render({inputs, state, updateState, dispatch, events}) {
@@ -738,7 +736,9 @@ export const VirDiffPane = defineAppElement<{
                 ? html`
                       <${ViraModal.assign({
                           open: true,
-                          modalTitle: reviewPullRequest ? 'Trust this repo?' : 'Trust this folder?',
+                          modalTitle: reviewPullRequest
+                              ? 'Allow this PR to run code?'
+                              : 'Trust this folder?',
                           modalSubtitle: reviewPullRequest
                               ? `Review of ${reviewPullRequest.owner}/${reviewPullRequest.repoName} #${reviewPullRequest.number}`
                               : inputs.folder,

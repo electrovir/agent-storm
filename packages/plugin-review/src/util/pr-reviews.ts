@@ -216,7 +216,7 @@ export function createPrReviews() {
         verdict,
         refreshFolders,
     }: Readonly<{
-        pullRequest: Readonly<ReviewedBranch & SelectFrom<ReviewQueuePr, {url: true}>>;
+        pullRequest: Readonly<SelectFrom<ReviewQueuePr, {url: true}>>;
         verdict: ReviewVerdict;
         /** Fetches the app's folder list, which carries each folder's PR status. */
         refreshFolders: () => Promise<void>;
@@ -236,18 +236,6 @@ export function createPrReviews() {
             status: reviewVerdicts[verdict].prStatus,
             refreshFolders,
         });
-        try {
-            await reviewClient.call('closeEditorWindow', {
-                owner: pullRequest.owner,
-                repoName: pullRequest.repoName,
-                branchName: pullRequest.branchName,
-            });
-        } catch (error) {
-            reportClientError({
-                error,
-                source: 'closeEditorWindow',
-            });
-        }
     }
 
     return Object.assign(observable, {
@@ -303,10 +291,8 @@ export function createPrReviews() {
             }
         },
         /**
-         * Posts the verdict through `sendVerdict`. Meanwhile shows the verdict's status everywhere
-         * the PR is listed, and closes the editor window the review was read in, without waiting
-         * for the post. A verdict that fails to send clears its status again. Resolves to whether
-         * it was sent.
+         * Shows the verdict's status while posting it through `sendVerdict`. Resolves to whether
+         * the verdict was sent, after clearing the displayed status if the post failed.
          */
         async requestVerdict({
             sendVerdict,

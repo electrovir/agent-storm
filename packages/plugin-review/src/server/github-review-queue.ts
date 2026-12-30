@@ -22,7 +22,7 @@ import {
     type GitHubReview,
     type GitHubReviewRequest,
     type ManualReviewState,
-    type PullRequestBranch,
+    type PluginCallRequest,
     type PullRequestRef,
     type ReviewPr,
     type ReviewQueue,
@@ -47,6 +47,7 @@ import {
 import {doesPathContain} from '@augment-vir/node';
 import {isFolderTrusted, manualReviewSkillDir, packGraphqlParts} from 'agent-storm-util';
 import {convertDuration, type AnyDuration} from 'date-vir';
+import {randomUUID} from 'node:crypto';
 import {mkdir, readdir} from 'node:fs/promises';
 import {join} from 'node:path';
 import {
@@ -58,9 +59,8 @@ import {
     recordShape,
     unknownShape,
 } from 'object-shape-tester';
-import {type ManualReviewTarget} from '../review-api.js';
+import {type ManualReviewTarget, type reviewApi} from '../review-api.js';
 import {isSafeBranchName} from './branch-name.js';
-import {closeEditorWindow} from './editor-window.js';
 import {
     addReactionGroups,
     canReuseForForcedRefresh,
@@ -79,9 +79,8 @@ import {
     toThread,
 } from './github-pr.js';
 import {
+    folderReviewStatuses,
     isReviewRunning,
-    listenToManualReviewState,
-    postedVerdictStatuses,
     readManualReviewEntry,
     readManualReviewState,
     readManualReviewStateLookup,
@@ -684,17 +683,21 @@ function createPrQueue({
         );
     }
 
-    /** The cached list. The first call starts the auto-refresh loop. */
-    function read() {
+    function startAutoUpdates() {
         cache.lastReadAt = Date.now();
         if (!cache.hasStartedAutoUpdates) {
             cache.hasStartedAutoUpdates = true;
             void runScheduledUpdate();
         }
+    }
+
+    /** The cached list. The first call starts the auto-refresh loop. */
+    function read() {
+        startAutoUpdates();
         return snapshot();
     }
 
-    /** Ends the auto-refresh loop until the next `read`. */
+    /** Ends the auto-refresh loop. */
     function stop() {
         clearTimeout(cache.scheduledUpdate);
         cache.scheduledUpdate = undefined;
@@ -706,6 +709,7 @@ function createPrQueue({
         cache,
         update,
         read,
+        startAutoUpdates,
         stop,
     };
 }
@@ -807,9 +811,9 @@ const reviewableQueues = [
     assigneeQueue,
 ];
 
-function collectQueuedReviewFolders() {
+function collectQueuedReviewFolders(queues: Readonly<typeof reviewableQueues> = reviewableQueues) {
     const folders = new Set<string>();
-    reviewableQueues.forEach((queue) => {
+    queues.forEach((queue) => {
         queue.cache.pullRequests.forEach((pr) => {
             folders.add(readQueuedPrFolder(pr));
         });
@@ -863,6 +867,7 @@ export function combineReviewerQueues([
 }
 
 type PrQueueSnapshot = ReturnType<ReturnType<typeof createPrQueue>['read']>;
+type ReadManualReviewLookup = () => ReturnType<typeof readManualReviewStateLookup>;
 
 const reviewFoldersByPr = new WeakMap<Readonly<ReviewQueuePr>, string>();
 
@@ -877,6 +882,7 @@ function readQueuedPrFolder(pr: Readonly<ReviewQueuePr>) {
 async function resolvePrQueue({
     queue,
     reviewer,
+    readManualReviewLookup = readManualReviewStateLookup,
 }: Readonly<{
     queue: Readonly<PrQueueSnapshot>;
     /** Only the Remote list has these, which it shows alongside `queue`. */
@@ -886,13 +892,14 @@ async function resolvePrQueue({
               assigned: Readonly<PrQueueSnapshot>;
           }>
         | undefined;
+    readManualReviewLookup?: ReadManualReviewLookup | undefined;
 }>) {
     const findManualReview = [
         queue,
         reviewer?.reviewed,
         reviewer?.assigned,
     ].some((snapshot) => snapshot?.pullRequests.length)
-        ? await readManualReviewStateLookup()
+        ? await readManualReviewLookup()
         : undefined;
 
     function withStatuses({
@@ -966,13 +973,26 @@ async function resolvePrQueue({
         : shownQueue;
 }
 
-/** A matching Build checkout puts an assigned PR in Local. Remote shows the rest. */
-async function readAssignedQueue({hasCheckout}: Readonly<{hasCheckout: boolean}>) {
+async function readAssignedCheckouts() {
     const assigned = assigneeQueue.read();
     const checkouts = await findReviewedCheckouts({
         deps: readReviewHost(),
         branches: assigned.pullRequests,
     });
+    return {
+        assigned,
+        checkouts,
+    };
+}
+
+type AssignedCheckoutRead = ReturnType<typeof readAssignedCheckouts>;
+
+/** A matching Build checkout puts an assigned PR in Local. Remote shows the rest. */
+async function readAssignedQueue({
+    hasCheckout,
+    checkoutRead = readAssignedCheckouts(),
+}: Readonly<{hasCheckout: boolean; checkoutRead?: AssignedCheckoutRead | undefined}>) {
+    const {assigned, checkouts} = await checkoutRead;
     return {
         ...assigned,
         pullRequests: assigned.pullRequests.filter((_pr, index) => {
@@ -981,16 +1001,25 @@ async function readAssignedQueue({hasCheckout}: Readonly<{hasCheckout: boolean}>
     };
 }
 
-export async function readReviewQueue() {
+export async function readReviewQueue(
+    checkoutRead?: AssignedCheckoutRead,
+    readManualReviewLookup?: ReadManualReviewLookup,
+) {
     return await resolvePrQueue({
         queue: reviewQueue.read(),
         reviewer: {
             reviewed: reviewedQueue.read(),
             assigned: await readAssignedQueue({
                 hasCheckout: false,
+                checkoutRead,
             }),
         },
+        readManualReviewLookup,
     });
+}
+
+export function startPrQueues() {
+    reviewableQueues.forEach((queue) => queue.startAutoUpdates());
 }
 
 /** Ends every queue's auto-refresh loop. */
@@ -998,12 +1027,79 @@ export function stopPrQueues() {
     reviewableQueues.forEach((queue) => queue.stop());
 }
 
-export async function readLocalQueue() {
+export async function readLocalQueue(
+    checkoutRead?: AssignedCheckoutRead,
+    readManualReviewLookup?: ReadManualReviewLookup,
+) {
     return await resolvePrQueue({
         queue: await readAssignedQueue({
             hasCheckout: true,
+            checkoutRead,
         }),
+        readManualReviewLookup,
     });
+}
+
+async function readQueueResult(queueRead: Promise<ReviewQueue>) {
+    try {
+        return {
+            queue: await queueRead,
+        };
+    } catch (error) {
+        return {
+            loadError: extractErrorMessage(error),
+        };
+    }
+}
+
+export async function readPrQueues() {
+    const checkoutRead = readAssignedCheckouts();
+    const manualReview: {
+        lookup?: ReturnType<ReadManualReviewLookup> | undefined;
+    } = {};
+    function readManualReviewLookup() {
+        manualReview.lookup ||= readManualReviewStateLookup();
+        return manualReview.lookup;
+    }
+    const [
+        review,
+        local,
+    ] = await Promise.all([
+        readQueueResult(readReviewQueue(checkoutRead, readManualReviewLookup)),
+        readQueueResult(readLocalQueue(checkoutRead, readManualReviewLookup)),
+    ]);
+    return {
+        review,
+        local,
+    };
+}
+
+const prQueueResponse: {
+    latest: {queues: Awaited<ReturnType<typeof readPrQueues>>; revision: string} | undefined;
+} = {
+    latest: undefined,
+};
+
+export async function readPrQueuesIfChanged({
+    knownRevision,
+}: Readonly<PluginCallRequest<typeof reviewApi, 'readPrQueues'>>) {
+    const queues = await readPrQueues();
+    const latest =
+        prQueueResponse.latest && check.deepEquals(prQueueResponse.latest.queues, queues)
+            ? prQueueResponse.latest
+            : {
+                  queues,
+                  revision: randomUUID(),
+              };
+    prQueueResponse.latest = latest;
+    return knownRevision === latest.revision
+        ? {
+              unchangedRevision: latest.revision,
+          }
+        : {
+              ...queues,
+              revision: latest.revision,
+          };
 }
 
 async function handleDroppedReviewFolders() {
@@ -1020,7 +1116,7 @@ async function handleDroppedReviewFolders() {
         paneFolders,
         queuedFolders,
     });
-    await deleteClosedReviewFolders(queuedFolders);
+    await deleteFinishedReviewFolders();
 }
 
 /**
@@ -1063,53 +1159,68 @@ const reviewFolderCleanup = {
 };
 
 /**
- * Deletes the review folders whose PR is no longer open. A folder is kept whenever GitHub can't
- * answer for it.
+ * PRs in these lists still wait on the viewer, so their folders are kept. A PR the viewer reviewed
+ * moves to `reviewedQueue`, and a PR can leave every list while still open, as a draft.
  */
-async function deleteClosedReviewFolders(
-    /** Every listed PR's folder. A PR can leave every list while still open, as a draft. */
-    queuedFolders: ReadonlySet<string>,
-) {
+const pendingWorkQueues = [
+    reviewQueue,
+    assigneeQueue,
+];
+
+/**
+ * Deletes the review folders whose PR is no longer open, or that the viewer approved and isn't
+ * requested to review again. A folder is kept whenever GitHub can't answer for it.
+ */
+async function deleteFinishedReviewFolders() {
     const now = Date.now();
     if (
+        readReviewHost().readGitHubPause() ||
         now - reviewFolderCleanup.lastRunAt <
-        convertDuration(reviewFolderCleanupInterval, {
-            milliseconds: true,
-        }).milliseconds
+            convertDuration(reviewFolderCleanupInterval, {
+                milliseconds: true,
+            }).milliseconds
     ) {
         return;
     }
     reviewFolderCleanup.lastRunAt = now;
     try {
+        const queuedFolders = collectQueuedReviewFolders(pendingWorkQueues);
         /** One PR at a time, so a big backlog doesn't spend the rate limit in a burst. */
-        const closedFolders = (
+        const doneFolders = (
             await awaitedBlockingMap(await listReviewFolders(), async (reviewFolder) => {
                 const folder = toReviewFolder(reviewFolder);
-                return !queuedFolders.has(folder) && (await isPrClosed(reviewFolder))
+                return !queuedFolders.has(folder) && (await isReviewFinished(reviewFolder))
                     ? [
                           folder,
                       ]
                     : [];
             })
         ).flat();
-        if (!closedFolders.length) {
+        if (!doneFolders.length) {
             return;
         }
         /** A queue can publish new work for a folder while the GitHub checks are in progress. */
-        const currentQueuedFolders = collectQueuedReviewFolders();
-        const finishedFolders = closedFolders.filter((folder) => {
+        const currentQueuedFolders = collectQueuedReviewFolders(pendingWorkQueues);
+        const finishedFolders = doneFolders.filter((folder) => {
             return !currentQueuedFolders.has(folder);
         });
-        await Promise.all(finishedFolders.map(deleteReviewFolder));
         await Promise.all(
             finishedFolders.map(async (folder) => {
+                /**
+                 * {@link killDroppedReviewPanes} spares a listed PR's panes, and `reviewedQueue`
+                 * lists an approved PR.
+                 */
+                await readReviewHost().killFolderPanes({
+                    folder,
+                });
+                await deleteReviewFolder(folder);
                 await readReviewHost().deleteFolderState(folder);
             }),
         );
         if (finishedFolders.length) {
             log.info(
                 [
-                    'Deleted review folders whose PR closed:',
+                    'Deleted review folders whose PR closed or that you approved:',
                     ...finishedFolders,
                 ].join('\n'),
             );
@@ -1158,29 +1269,70 @@ async function listReviewFolders() {
     ).flat(2);
 }
 
-const prStateResponseShape = defineShape({
+const finishedReviewResponseShape = defineShape({
     repository: nullableShape({
         pullRequest: nullableShape({
             state: enumShape(RawPrState),
+            url: '',
+            headRefName: '',
+            viewerLatestReviewRequest: nullableShape({
+                id: '',
+            }),
+            /**
+             * Each reviewer's latest approval or change request. Comment-only reviews aren't
+             * listed.
+             */
+            latestOpinionatedReviews: {
+                nodes: [
+                    {
+                        state: enumShape(RawReviewState),
+                        viewerDidAuthor: false,
+                    },
+                ],
+            },
         }),
     }),
 });
 
-/** False whenever GitHub can't say, including for a PR it doesn't know. */
-async function isPrClosed({owner, repoName, number}: Readonly<PullRequestRef>) {
+/**
+ * Whether the PR closed, or is open with the viewer's approval and no new request for their review
+ * or manual review in progress. A change request keeps its folder: a request to review again
+ * usually follows, and the folder's reviewed files make that review incremental. False whenever
+ * GitHub can't say, including for a PR it doesn't know.
+ */
+async function isReviewFinished({owner, repoName, number}: Readonly<PullRequestRef>) {
     try {
-        const state = assertWrapValidShape(
-            await runGraphql(
+        const pullRequest = assertWrapValidShape(
+            await runReviewPollingQuery(
                 /** `runGraphql` sends every variable as a string, so the number is written in. */
-                `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { pullRequest(number: ${number}) { state } } }`,
+                `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { pullRequest(number: ${number}) { state url headRefName viewerLatestReviewRequest { id } latestOpinionatedReviews(first: 20) { nodes { state viewerDidAuthor } } } } }`,
                 {
                     owner,
                     name: repoName,
                 },
             ),
-            prStateResponseShape,
-        ).repository?.pullRequest?.state;
-        return !!state && state !== RawPrState.Open;
+            finishedReviewResponseShape,
+        ).repository?.pullRequest;
+        if (!pullRequest) {
+            return false;
+        } else if (pullRequest.state !== RawPrState.Open) {
+            return true;
+        } else if (
+            pullRequest.viewerLatestReviewRequest ||
+            isReviewRunning(pullRequest.url) ||
+            !pullRequest.latestOpinionatedReviews.nodes.some((review) => {
+                return review.viewerDidAuthor && review.state === RawReviewState.Approved;
+            })
+        ) {
+            return false;
+        }
+        const review = await readManualReviewEntry({
+            owner,
+            repoName,
+            branchName: pullRequest.headRefName,
+            number,
+        });
+        return !review?.status || (!review.isPending && !folderReviewStatuses[review.status]);
     } catch {
         return false;
     }
@@ -1253,71 +1405,6 @@ function toManualReviewPrStatus({
         !(review.folder && isWritingReviewExplanations(review.folder))
         ? PrStatus.ReviewStarted
         : prStatus;
-}
-
-/**
- * Closes the editor window the manual review recorded for the branch's review, without waiting for
- * it to post the verdict.
- */
-export async function closeReviewWindow(branch: Readonly<PullRequestBranch>) {
-    const folder = (await readManualReviewEntry(branch))?.folder;
-    if (closeEditorWindow && folder) {
-        await closeEditorWindow({
-            folder,
-        });
-    }
-}
-
-/**
- * Closes the editor window a review was read in once a manual review posts its approval or change
- * request, whether the Review tab's buttons or a terminal asked for it. Verdicts already posted
- * when the server starts are left alone.
- */
-export function startPostedVerdictWatch() {
-    if (!closeEditorWindow) {
-        return () => {};
-    }
-    const closeWindow = closeEditorWindow;
-    return listenToManualReviewState(async (changedEntries) => {
-        const folders = changedEntries.flatMap(({owner, repoName, entry}) => {
-            if (entry.isPending || !entry.status || !postedVerdictStatuses[entry.status]) {
-                return [];
-            } else if (
-                entry.folder &&
-                doesPathContain({
-                    potentialParentPath: manualReviewSkillDir,
-                    potentialChildPath: entry.folder,
-                })
-            ) {
-                return [
-                    entry.folder,
-                ];
-            } else {
-                return entry.prNumber
-                    ? [
-                          toReviewFolder({
-                              owner,
-                              repoName,
-                              number: entry.prNumber,
-                          }),
-                      ]
-                    : [];
-            }
-        });
-        await Promise.all(
-            folders.map(async (folder) => {
-                try {
-                    await closeWindow({
-                        folder,
-                    });
-                } catch (error) {
-                    log.warning(
-                        `Failed to close the editor window for ${folder}: ${extractErrorMessage(error)}`,
-                    );
-                }
-            }),
-        );
-    });
 }
 
 /**

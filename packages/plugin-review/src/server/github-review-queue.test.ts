@@ -1,4 +1,7 @@
+// cspell:word esac
+
 import {
+    GitHubPollingDisableReason,
     GitHubReviewState,
     PrStatus,
     RawActorType,
@@ -8,18 +11,343 @@ import {
     reviewQueuePrShape,
     reviewQueueResponseShape,
 } from '@agent-storm/common';
-import {assert} from '@augment-vir/assert';
+import {assert, assertWrap, waitUntil} from '@augment-vir/assert';
+import {createArray, selectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
-import {
+import {calculateRelativeDate, getNowInUtcTimezone, toTimestamp} from 'date-vir';
+import {mkdtempSync, rmSync} from 'node:fs';
+import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {mock} from 'node:test';
+import {type RawReviewPr} from './github-review-queue.js';
+
+const dataDir = mkdtempSync(join(tmpdir(), 'agent-storm-review-queues-'));
+process.env.AGENT_STORM_DATA_DIR = dataDir;
+process.once('exit', () => {
+    rmSync(dataDir, {
+        recursive: true,
+        force: true,
+    });
+});
+
+const {
     combineReviewerQueues,
     organizeAssigneeQueue,
     organizeReviewQueue,
+    readPrQueues,
+    readPrQueuesIfChanged,
+    stopPrQueues,
     toReviewers,
     toViewerReviewRequests,
-    type RawReviewPr,
-} from './github-review-queue.js';
+} = await import('./github-review-queue.js');
+const {setReviewHost} = await import('./review-host.js');
+const {testReviewHost} = await import('./review-host.mock.js');
 
 const login = 'reviewer';
+
+describe(readPrQueues.name, () => {
+    it('keeps both queues idle during the shared GitHub pause', async () => {
+        mock.timers.enable({
+            apis: ['setTimeout'],
+        });
+        setReviewHost({
+            ...testReviewHost,
+            readGitHubPause() {
+                return {
+                    reason: GitHubPollingDisableReason.RateLimited,
+                    resumeAtMs: toTimestamp(
+                        calculateRelativeDate(getNowInUtcTimezone(), {
+                            minutes: 7,
+                        }),
+                    ),
+                };
+            },
+        });
+        try {
+            const snapshot = await readPrQueuesIfChanged({});
+            if ('unchangedRevision' in snapshot) {
+                throw new Error('The first queue response must include both queues.');
+            }
+            const {review, local, revision} = snapshot;
+            const fields = {
+                error: true,
+                isUpdating: true,
+            } as const;
+            const paused = {
+                error: 'GitHub polling is paused.',
+                isUpdating: false,
+            };
+            assert.deepEquals(
+                [
+                    review.queue && selectFrom(review.queue, fields),
+                    local.queue && selectFrom(local.queue, fields),
+                ],
+                [
+                    paused,
+                    paused,
+                ],
+            );
+            assert.deepEquals(
+                [
+                    await readPrQueuesIfChanged({
+                        knownRevision: revision,
+                    }),
+                    await readPrQueuesIfChanged({}),
+                ],
+                [
+                    {
+                        unchangedRevision: revision,
+                    },
+                    snapshot,
+                ],
+            );
+        } finally {
+            stopPrQueues();
+            setReviewHost(undefined);
+            mock.timers.reset();
+        }
+    });
+
+    it('stops the other searches after the first request hits the GitHub rate limit', async () => {
+        const folder = await mkdtemp(join(tmpdir(), 'agent-storm-review-search-'));
+        const {PATH: previousPath} = process.env;
+        const rateLimitResponses = {
+            count: 0,
+        };
+        setReviewHost({
+            ...testReviewHost,
+            readGitHubPause() {
+                return rateLimitResponses.count
+                    ? {
+                          reason: GitHubPollingDisableReason.RateLimited,
+                          resumeAtMs: toTimestamp(
+                              calculateRelativeDate(getNowInUtcTimezone(), {
+                                  minutes: 7,
+                              }),
+                          ),
+                      }
+                    : undefined;
+            },
+            pauseGitHubForRateLimit() {
+                rateLimitResponses.count++;
+                return Promise.resolve();
+            },
+        });
+        try {
+            await writeFile(
+                join(folder, 'gh'),
+                [
+                    '#!/bin/sh',
+                    String.raw`printf '%s\r\n' 'HTTP/2 403' 'X-RateLimit-Remaining: 0' '' '{}'`,
+                    'exit 1',
+                ].join('\n'),
+                {
+                    mode: 0o700,
+                },
+            );
+            process.env.PATH = folder;
+            await waitUntil.isFalse(async () => {
+                const {review} = await readPrQueues();
+                return assertWrap.isDefined(review.queue).isUpdating;
+            });
+            assert.strictEquals(rateLimitResponses.count, 1);
+        } finally {
+            stopPrQueues();
+            setReviewHost(undefined);
+            if (previousPath == undefined) {
+                delete process.env.PATH;
+            } else {
+                process.env.PATH = previousPath;
+            }
+            await rm(folder, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+
+    it('recovers first pages and continuations from gateway errors', async () => {
+        const folder = await mkdtemp(join(tmpdir(), 'agent-storm-review-gateway-'));
+        const {PATH: previousPath} = process.env;
+        const pullRequests = createArray(35, (index) => {
+            return createPr({
+                number: index + 1,
+            });
+        });
+        const emptyPage = {
+            nodes: [],
+            pageInfo: {
+                endCursor: null,
+                hasNextPage: false,
+            },
+        };
+        const response = {
+            data: {
+                viewer: {
+                    login,
+                },
+                rateLimit: {
+                    cost: 1,
+                },
+                search0: emptyPage,
+                search1: emptyPage,
+                search2: emptyPage,
+                search3: emptyPage,
+            },
+        };
+        const firstPage = JSON.stringify({
+            data: {
+                ...response.data,
+                search0: {
+                    nodes: pullRequests.slice(0, 12),
+                    pageInfo: {
+                        endCursor: 'more',
+                        hasNextPage: true,
+                    },
+                },
+            },
+        });
+        function continuation({
+            start,
+            end,
+            endCursor,
+        }: Readonly<{start: number; end: number; endCursor?: string | undefined}>) {
+            return JSON.stringify({
+                data: {
+                    ...response.data,
+                    search: {
+                        nodes: pullRequests.slice(start, end),
+                        pageInfo: {
+                            endCursor: endCursor || null,
+                            hasNextPage: !!endCursor,
+                        },
+                    },
+                },
+            });
+        }
+        setReviewHost({
+            ...testReviewHost,
+            readGitHubPause() {
+                return undefined;
+            },
+            listFolderPrStatuses() {
+                return [];
+            },
+            readBranchPrStatus() {
+                return undefined;
+            },
+            recordBranchPr() {
+                return Promise.resolve();
+            },
+            listPaneFolders() {
+                return Promise.resolve([]);
+            },
+        });
+        try {
+            await writeFile(
+                join(folder, 'gh'),
+                [
+                    '#!/bin/sh',
+                    'case "$*" in',
+                    '    *"search(first: 25, after:"*" assignee:@me "*)',
+                    String.raw`        printf '%s\n' 'next:25' >> "$0.sizes"`,
+                    '        if [ -f "$0.recovered" ]; then',
+                    String.raw`            printf '%s\r\n' 'HTTP/2 200' '' '${continuation({
+                        start: 12,
+                        end: pullRequests.length,
+                    })}'`,
+                    '            exit 0',
+                    '        fi',
+                    String.raw`        printf '%s\r\n' 'HTTP/2 502' '' 'Bad gateway.'`,
+                    '        exit 1;;',
+                    '    *"search(first: 20, after:"*" assignee:@me "*"afterCursor=more"*)',
+                    String.raw`        printf '%s\n' 'next:20' >> "$0.sizes"`,
+                    String.raw`        printf '%s\r\n' 'HTTP/2 200' '' '${continuation({
+                        start: 12,
+                        end: 32,
+                        endCursor: 'last',
+                    })}'`,
+                    '        exit 0;;',
+                    '    *"search(first: 20, after:"*" assignee:@me "*"afterCursor=last"*)',
+                    String.raw`        printf '%s\n' 'last:20' >> "$0.sizes"`,
+                    String.raw`        printf '%s\r\n' 'HTTP/2 200' '' '${continuation({
+                        start: 32,
+                        end: pullRequests.length,
+                    })}'`,
+                    '        exit 0;;',
+                    '    *"search(first: 25,"*" assignee:@me "*)',
+                    String.raw`        printf '%s\n' 'first:25' >> "$0.sizes"`,
+                    String.raw`        printf '%s\r\n' 'HTTP/2 502' '' 'Bad gateway.'`,
+                    '        exit 1;;',
+                    '    *"search(first: 12,"*" assignee:@me "*)',
+                    String.raw`        printf '%s\n' 'first:12' >> "$0.sizes"`,
+                    String.raw`        printf '%s\r\n' 'HTTP/2 200' '' '${firstPage}'`,
+                    '        exit 0;;',
+                    'esac',
+                    String.raw`printf '%s\r\n' 'HTTP/2 200' '' '${JSON.stringify(response)}'`,
+                ].join('\n'),
+                {
+                    mode: 0o700,
+                },
+            );
+            process.env.PATH = folder;
+            async function readAfterPoll() {
+                await waitUntil.isFalse(async () => {
+                    const {review} = await readPrQueues();
+                    return assertWrap.isDefined(review.queue).isUpdating;
+                });
+                return assertWrap.isDefined((await readPrQueues()).review.queue);
+            }
+            assert.isTruthy((await readAfterPoll()).error);
+            assert.strictEquals(await readFile(join(folder, 'gh.sizes'), 'utf8'), 'first:25\n');
+
+            stopPrQueues();
+            assert.isTruthy((await readAfterPoll()).error);
+            assert.strictEquals(
+                await readFile(join(folder, 'gh.sizes'), 'utf8'),
+                'first:25\nfirst:12\nnext:25\n',
+            );
+
+            stopPrQueues();
+            const queue = await readAfterPoll();
+            assert.strictEquals(queue.error, '');
+            assert.deepEquals(
+                queue.pullRequests.map(({number}) => number),
+                pullRequests.map(({number}) => number),
+            );
+
+            await writeFile(join(folder, 'gh.recovered'), '');
+            stopPrQueues();
+            const followUp = await readAfterPoll();
+            assert.deepEquals(
+                {
+                    error: followUp.error,
+                    numbers: followUp.pullRequests.map(({number}) => number),
+                    pageSizes: await readFile(join(folder, 'gh.sizes'), 'utf8'),
+                },
+                {
+                    error: '',
+                    numbers: pullRequests.map(({number}) => number),
+                    pageSizes:
+                        'first:25\nfirst:12\nnext:25\nfirst:12\nnext:20\nlast:20\nfirst:12\nnext:25\n',
+                },
+            );
+        } finally {
+            stopPrQueues();
+            setReviewHost(undefined);
+            if (previousPath == undefined) {
+                delete process.env.PATH;
+            } else {
+                process.env.PATH = previousPath;
+            }
+            await rm(folder, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+});
 
 describe(toReviewers.name, () => {
     function createVerdict(author: string, state: GitHubReviewState) {

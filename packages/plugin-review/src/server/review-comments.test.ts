@@ -1,3 +1,4 @@
+import {ManualReviewStatus} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {getObjectTypedKeys} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
@@ -5,14 +6,16 @@ import {startPerfTrace} from 'agent-storm-util';
 import {execFile} from 'node:child_process';
 import {mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {join, sep} from 'node:path';
 import {promisify} from 'node:util';
+import {readManualReviewStateLookup} from './manual-review-state.js';
 import {
     addReviewComment,
     deleteReviewComment,
     readReviewComments,
     updateReviewComment,
 } from './review-comments.js';
+import {readReviewDetails} from './review-explanations.js';
 import {setReviewHost} from './review-host.js';
 import {testReviewHost} from './review-host.mock.js';
 
@@ -65,6 +68,180 @@ async function withReviewRepo(
         });
     }
 }
+
+describe(readReviewComments.name, () => {
+    it('uses the first saved entry when two paths name the same checkout', async () => {
+        await withReviewRepo(async ({folder, statePath}) => {
+            const comment = {
+                id: 'first-comment',
+                path: 'src/a.ts',
+                line: 1,
+                body: 'The first checkout entry.',
+            };
+            await writeFile(
+                statePath,
+                JSON.stringify({
+                    'fork-owner/web': {
+                        'feature/one': {
+                            folder: `${folder}${sep}`,
+                            comments: [comment],
+                        },
+                    },
+                    'acme/web': {
+                        'feature/one': {
+                            folder,
+                        },
+                    },
+                }),
+            );
+            assert.deepEquals(
+                await readReviewComments({
+                    folder,
+                    statePath,
+                }),
+                [comment],
+            );
+        });
+    });
+
+    it('keeps origin comment lookup case-sensitive when the status matches a repo alias', async () => {
+        await withReviewRepo(async ({folder, statePath}) => {
+            await writeFile(
+                statePath,
+                JSON.stringify({
+                    'Acme/web': {
+                        'feature/one': {
+                            status: ManualReviewStatus.Started,
+                            isPending: false,
+                            lastUpdatedAt: 1,
+                            comments: [
+                                {
+                                    id: 'alias-comment',
+                                    path: 'src/a.ts',
+                                    line: 1,
+                                    body: 'Saved under a repo alias.',
+                                },
+                            ],
+                        },
+                    },
+                }),
+            );
+            const findStatus = await readManualReviewStateLookup(statePath);
+            assert.strictEquals(
+                findStatus({
+                    owner: 'acme',
+                    repoName: 'web',
+                    branchName: 'feature/one',
+                })?.status,
+                ManualReviewStatus.Started,
+            );
+            assert.isEmpty(
+                await readReviewComments({
+                    folder,
+                    statePath,
+                }),
+            );
+        });
+    });
+
+    it('skips checkout resolution until the current branch has saved comments', async () => {
+        await withReviewRepo(async ({folder, statePath}) => {
+            await writeFile(
+                statePath,
+                JSON.stringify({
+                    'acme/web': {
+                        'feature/one': {
+                            folder,
+                        },
+                        'feature/two': {
+                            comments: [
+                                {
+                                    id: 'other-comment',
+                                    path: 'src/a.ts',
+                                    line: 1,
+                                    body: 'Another branch.',
+                                },
+                            ],
+                        },
+                    },
+                }),
+            );
+            const request = {
+                folder,
+                statePath,
+            };
+            await startPerfTrace(async ({spans}) => {
+                assert.isEmpty(await readReviewComments(request));
+                assert.isEmpty(spans.filter(({name}) => name === 'git rev-parse'));
+            });
+
+            const added = await addReviewComment({
+                ...request,
+                path: 'src/a.ts',
+                line: 1,
+                body: 'This branch.',
+            });
+            const read = await readReviewComments(request);
+            assert.isLengthExactly(read, 1);
+            read[0].body = 'Local edit.';
+            assert.deepEquals(await readReviewComments(request), added);
+        });
+    });
+});
+
+describe(readReviewDetails.name, () => {
+    it('reads the branch once for comments and explanations from a nested path', async () => {
+        await withReviewRepo(async ({folder, statePath}) => {
+            const nestedFolder = join(folder, 'src');
+            await mkdir(nestedFolder);
+            const comments = [
+                {
+                    id: 'first-comment',
+                    path: 'src/a.ts',
+                    line: 1,
+                    body: 'This branch.',
+                },
+            ];
+            const fileExplanations = {
+                'src/a.ts': 'Adds the parser.',
+            };
+            await Promise.all([
+                writeFile(
+                    statePath,
+                    JSON.stringify({
+                        'acme/web': {
+                            'feature/one': {
+                                folder,
+                                comments,
+                            },
+                        },
+                    }),
+                ),
+                writeFile(
+                    join(folder, '.git', 'reviewer-review-explanations-feature-one.json'),
+                    JSON.stringify(fileExplanations),
+                ),
+            ]);
+
+            await startPerfTrace(async ({spans}) => {
+                assert.deepEquals(
+                    await readReviewDetails({
+                        folder: nestedFolder,
+                        statePath,
+                    }),
+                    {
+                        comments,
+                        fileExplanations,
+                    },
+                );
+                assert.isLengthExactly(
+                    spans.filter(({name}) => name === 'git rev-parse' || name === 'git branch'),
+                    2,
+                );
+            });
+        });
+    });
+});
 
 describe(addReviewComment.name, () => {
     it('stores comments under the head branch of the review the folder holds, keeping its status', async () => {

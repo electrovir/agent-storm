@@ -5,7 +5,7 @@ import {
     type ReviewTrustKind,
 } from '@agent-storm/common';
 import {definePluginServer} from '@agent-storm/core/server';
-import {assert, check} from '@augment-vir/assert';
+import {assert} from '@augment-vir/assert';
 import {pickObjectKeys} from '@augment-vir/common';
 import {instanceName, normalizePath, saveReviewTrust, type ReviewTrustKey} from 'agent-storm-util';
 import {reviewApi} from '../review-api.js';
@@ -19,13 +19,10 @@ import {
 } from './github-pr.js';
 import {
     applyManualReviewStatus,
-    closeReviewWindow,
     fetchPrAuthorProfile,
-    readLocalQueue,
+    readPrQueuesIfChanged,
     readReviewPr,
-    readReviewQueue,
     resolveReviewFolder,
-    startPostedVerdictWatch,
     stopPrQueues,
 } from './github-review-queue.js';
 import {
@@ -40,16 +37,12 @@ import {
     ReviewBusyError,
 } from './manual-review-state.js';
 import {startReviewAutoStart} from './review-auto-start.js';
-import {
-    addReviewComment,
-    deleteReviewComment,
-    readReviewComments,
-    updateReviewComment,
-} from './review-comments.js';
-import {readReviewExplanations} from './review-explanations.js';
+import {addReviewComment, deleteReviewComment, updateReviewComment} from './review-comments.js';
+import {readReviewDetails} from './review-explanations.js';
 import {findManualReviewCopy, sweepDeletingReviewFolders} from './review-folders.js';
 import {readReviewBuild, readReviewHost, setReviewBuild, setReviewHost} from './review-host.js';
 import {startReviewNotifications} from './review-notifications.js';
+import {readReviewThreads} from './review-threads.js';
 import {findReviewedCheckouts} from './reviewed-checkouts.js';
 import {findStaleReviewFiles} from './stale-review-files.js';
 import {
@@ -76,7 +69,6 @@ export default definePluginServer({
         void sweepDeletingReviewFolders();
         const stops = [
             startFolderPrCacheReset(),
-            startPostedVerdictWatch(),
             startReviewNotifications(host),
             await startWatchMode(host),
             listenToManualReviewState(async (changedEntries) => {
@@ -115,21 +107,10 @@ export default definePluginServer({
                     });
                     return ok;
                 },
-                async closeEditorWindow(request) {
-                    await closeReviewWindow(request);
-                    return ok;
-                },
-                async readReviewExplanations({folder}) {
-                    return {
-                        fileExplanations: await readReviewExplanations(folder),
-                    };
-                },
-                async readReviewComments({folder}) {
-                    return {
-                        comments: await readReviewComments({
-                            folder,
-                        }),
-                    };
+                async readReviewDetails({folder}) {
+                    return await readReviewDetails({
+                        folder,
+                    });
                 },
                 async addReviewComment(request) {
                     return {
@@ -154,12 +135,7 @@ export default definePluginServer({
                         }),
                     };
                 },
-                async readReviewQueue() {
-                    return await readReviewQueue();
-                },
-                async readLocalQueue() {
-                    return await readLocalQueue();
-                },
+                readPrQueues: readPrQueuesIfChanged,
                 async resolveReviewFolder(request) {
                     return await resolveReviewFolder(request);
                 },
@@ -221,24 +197,7 @@ export default definePluginServer({
                         }),
                     };
                 },
-                async readReviewThreads({folder}) {
-                    const build = await readReviewBuild();
-                    const threads = await build.findPluginThreads({
-                        cwd: folder,
-                        origins: [
-                            ThreadOrigin.Review,
-                            ThreadOrigin.Watch,
-                        ],
-                    });
-                    return {
-                        threads: threads.filter(check.isDefined).map((thread) => {
-                            return {
-                                threadId: thread.id,
-                                origin: thread.origin,
-                            };
-                        }),
-                    };
-                },
+                readReviewThreads,
                 async readBranchThread(branch) {
                     const [folder] = await findReviewedCheckouts({
                         deps: readReviewHost(),
@@ -261,13 +220,13 @@ export default definePluginServer({
                         threadId: thread?.id,
                     };
                 },
-                async readManualReviewState(request) {
+                async readManualReviewState({statusOnly, ...request}) {
                     const review = await readManualReviewState(request);
                     return {
                         review,
                         isRunning: !!request.url && isReviewRunning(request.url),
                         staleFiles:
-                            review?.folder && review.headSha && !review.isPending
+                            !statusOnly && review?.folder && review.headSha && !review.isPending
                                 ? await findStaleReviewFiles({
                                       folder: review.folder,
                                       headSha: review.headSha,

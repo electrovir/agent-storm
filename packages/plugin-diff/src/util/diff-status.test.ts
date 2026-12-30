@@ -11,6 +11,7 @@ import {
     findSelectedFiles,
     findSelectValueForPath,
     findSelectValueRange,
+    hasCompleteCommittedDiff,
     nextSideValue,
     reselectValue,
     retainAvailableMarks,
@@ -27,6 +28,61 @@ function createFile(path: string): GitDiffFile {
         deletions: 0,
     };
 }
+
+describe(hasCompleteCommittedDiff.name, () => {
+    it('reuses final placeholders for pinned pull requests', () => {
+        const request = {
+            side: GitDiffSide.PullRequest,
+            baseCommit: '1234',
+            headCommit: '5678',
+        };
+        const file = createFile('asset.pdf');
+        const placeholder = {
+            oldContent: '',
+            newContent: '',
+            isImage: false,
+            tooLargeOrBinary: true,
+            canShowAnyway: false,
+        };
+
+        assert.deepEquals(
+            {
+                pinned: hasCompleteCommittedDiff(request, file, placeholder),
+                unpinned: hasCompleteCommittedDiff(
+                    {
+                        ...request,
+                        headCommit: undefined,
+                    },
+                    file,
+                    placeholder,
+                ),
+                workingTree: hasCompleteCommittedDiff(
+                    {
+                        ...request,
+                        side: GitDiffSide.Unstaged,
+                    },
+                    file,
+                    placeholder,
+                ),
+                expandable: hasCompleteCommittedDiff(request, file, {
+                    ...placeholder,
+                    canShowAnyway: true,
+                }),
+                missing: hasCompleteCommittedDiff(request, file, {
+                    ...placeholder,
+                    tooLargeOrBinary: false,
+                }),
+            },
+            {
+                pinned: true,
+                unpinned: false,
+                workingTree: false,
+                expandable: false,
+                missing: false,
+            },
+        );
+    });
+});
 
 const status = {
     staged: [

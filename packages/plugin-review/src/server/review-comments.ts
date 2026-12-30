@@ -1,11 +1,17 @@
 import {type ReviewComment} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
-import {getObjectTypedValues, type SelectFrom} from '@augment-vir/common';
+import {
+    getObjectTypedEntries,
+    getObjectTypedValues,
+    getOrSetFromMap,
+    type SelectFrom,
+} from '@augment-vir/common';
 import {
     listManualReviewEntries,
     manualReviewStatePath,
     normalizePath,
     readManualReviewFile,
+    readManualReviewFileSnapshot,
     reviewBranchPrefix,
     tryGit,
     withManualReviewStateLock,
@@ -13,9 +19,14 @@ import {
     type ManualReviewFile,
 } from 'agent-storm-util';
 import {randomUUID} from 'node:crypto';
+import {isAbsolute, parse} from 'node:path';
 import {checkValidShape, defineShape, optionalShape, unknownShape} from 'object-shape-tester';
 import {isSafeBranchName} from './branch-name.js';
-import {manualReviewEntryShape} from './manual-review-state.js';
+import {
+    findExactManualReviewEntry,
+    manualReviewEntryShape,
+    type ListedManualReviewEntry,
+} from './manual-review-state.js';
 import {readReviewHost} from './review-host.js';
 
 const stateEntryShape = defineShape({});
@@ -25,6 +36,10 @@ const stateEntryWithCommentsShape = defineShape({
         alsoUndefined: true,
     }),
 });
+
+type BranchesWithComments = Map<string, ReturnType<typeof listRecordedCheckouts> | undefined>;
+
+const commentBranchesByState = new WeakMap<Readonly<ManualReviewFile>, BranchesWithComments>();
 
 function getEntry({
     state,
@@ -43,28 +58,91 @@ function getEntryComments(entry: unknown) {
     return (checkValidShape(entry, manualReviewEntryShape) && entry.comments) || [];
 }
 
+function listRecordedCheckouts({
+    state,
+    branch,
+    indexByPath,
+}: Readonly<{
+    state: Readonly<ManualReviewFile>;
+    branch: string;
+    indexByPath: boolean;
+}>) {
+    const reviews = listManualReviewEntries({
+        file: state,
+        entryShape: manualReviewEntryShape,
+        branchName: branch,
+    }).filter(({entry}) => {
+        return !!entry.folder;
+    });
+    if (!indexByPath) {
+        return reviews;
+    }
+    const byPath = new Map<string, ListedManualReviewEntry>();
+    for (const review of reviews) {
+        const folder = review.entry.folder;
+        if (!folder) {
+            continue;
+        }
+        const usesCurrentDrive = process.platform === 'win32' && parse(folder).root.length === 1;
+        /**
+         * A relative or drive-less folder can resolve differently later, so match the list on each
+         * lookup instead.
+         */
+        if (!isAbsolute(folder) || usesCurrentDrive) {
+            return reviews;
+        }
+        const path = normalizePath(folder);
+        if (!byPath.has(path)) {
+            byPath.set(path, review);
+        }
+    }
+    return byPath;
+}
+
 /**
  * The skill's state entry for the review the folder holds: the entry recorded for this checkout
  * when there is one, otherwise the one its `origin` repo and head branch name, which is where the
  * skill records a review it hasn't started yet.
  */
-async function resolveEntryKey(folder: string, state: Readonly<ManualReviewFile>) {
-    const branch = await readReviewHost().getCurrentBranch(folder);
+async function resolveEntryKey({
+    folder,
+    state,
+    branchesWithComments,
+    branchRead,
+}: Readonly<{
+    folder: string;
+    state: Readonly<ManualReviewFile>;
+    branchesWithComments?: BranchesWithComments | undefined;
+    branchRead?: Promise<string | undefined> | undefined;
+}>) {
+    const branch =
+        (branchRead && (await branchRead)) || (await readReviewHost().getCurrentBranch(folder));
     const headBranch = branch?.startsWith(reviewBranchPrefix)
         ? branch.slice(reviewBranchPrefix.length)
         : branch;
-    if (!headBranch || !isSafeBranchName(headBranch)) {
+    if (
+        !headBranch ||
+        branch === 'HEAD' ||
+        !isSafeBranchName(headBranch) ||
+        branchesWithComments?.has(headBranch) === false
+    ) {
         return undefined;
     }
-    const recordedReviews = listManualReviewEntries({
-        file: state,
-        entryShape: manualReviewEntryShape,
-        branchName: headBranch,
-    }).filter(({entry}) => {
-        return !!entry.folder;
-    });
+    const cachedReviews = branchesWithComments?.get(headBranch);
+    const recordedReviews =
+        cachedReviews ||
+        listRecordedCheckouts({
+            state,
+            branch: headBranch,
+            indexByPath: !!branchesWithComments,
+        });
+    if (!cachedReviews) {
+        branchesWithComments?.set(headBranch, recordedReviews);
+    }
+    const checkoutCount =
+        recordedReviews instanceof Map ? recordedReviews.size : recordedReviews.length;
     /** Not `.trim()`, which would strip whitespace that is part of the path. */
-    const topLevel = recordedReviews.length
+    const topLevel = checkoutCount
         ? (
               await tryGit(folder, [
                   'rev-parse',
@@ -76,9 +154,11 @@ async function resolveEntryKey(folder: string, state: Readonly<ManualReviewFile>
     const checkoutRoot = topLevel && normalizePath(topLevel);
     const recorded =
         checkoutRoot &&
-        recordedReviews.find(({entry}) => {
-            return !!entry.folder && normalizePath(entry.folder) === checkoutRoot;
-        });
+        (recordedReviews instanceof Map
+            ? recordedReviews.get(checkoutRoot)
+            : recordedReviews.find(({entry}) => {
+                  return !!entry.folder && normalizePath(entry.folder) === checkoutRoot;
+              }));
     if (recorded) {
         return {
             repo: `${recorded.owner}/${recorded.repoName}`,
@@ -107,7 +187,10 @@ async function updateEntryComments({
         statePath,
         async callback() {
             const state = await readManualReviewFile(statePath);
-            const key = await resolveEntryKey(folder, state);
+            const key = await resolveEntryKey({
+                folder,
+                state,
+            });
             if (!key) {
                 throw new Error(`Cannot tell which review ${folder} holds: it is not on a branch.`);
             }
@@ -146,34 +229,52 @@ async function updateEntryComments({
 export async function readReviewComments({
     folder,
     statePath,
+    branchRead,
 }: Readonly<{
     folder: string;
     /** Defaults to the skill's own state file. */
     statePath?: string | undefined;
+    branchRead?: Promise<string | undefined> | undefined;
 }>) {
-    const state = await readManualReviewFile(statePath || manualReviewStatePath);
-    const hasSavedComments = getObjectTypedValues(state).some((branches) => {
-        return getObjectTypedValues(branches).some((entry) => {
-            return (
-                checkValidShape(entry, stateEntryWithCommentsShape) &&
-                check.isArray(entry.comments) &&
-                !!entry.comments.length
+    const state = await readManualReviewFileSnapshot(statePath || manualReviewStatePath);
+    const branchesWithComments = getOrSetFromMap(commentBranchesByState, state, () => {
+        const commentedBranches: BranchesWithComments = new Map();
+        getObjectTypedValues(state).forEach((branches) => {
+            getObjectTypedEntries(branches).forEach(
+                ([
+                    branch,
+                    entry,
+                ]) => {
+                    if (
+                        checkValidShape(entry, stateEntryWithCommentsShape) &&
+                        check.isArray(entry.comments) &&
+                        entry.comments.length
+                    ) {
+                        commentedBranches.set(branch, undefined);
+                    }
+                },
             );
         });
+        return commentedBranches;
     });
-    if (!hasSavedComments) {
+    if (!branchesWithComments.size) {
         return [];
     }
-    const key = await resolveEntryKey(folder, state);
-    return key
-        ? getEntryComments(
-              getEntry({
-                  state,
-                  repo: key.repo,
-                  branch: key.branch,
-              }),
-          )
-        : [];
+    const key = await resolveEntryKey({
+        folder,
+        state,
+        branchesWithComments,
+        branchRead,
+    });
+    if (!key) {
+        return [];
+    }
+    const comments = findExactManualReviewEntry(state, key)?.comments || [];
+    return comments.map((comment) => {
+        return {
+            ...comment,
+        };
+    });
 }
 
 /** Answers with the review's comments after the change. */

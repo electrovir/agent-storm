@@ -2,7 +2,7 @@
 
 import {GitDiffSide, GitFileChange, maxDiffFileBytes, maxDiffFileLines} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
-import {selectFrom} from '@augment-vir/common';
+import {awaitedForEach, createArray, selectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {execFile} from 'node:child_process';
 import {mkdtempSync, rmSync} from 'node:fs';
@@ -34,7 +34,7 @@ process.once('exit', () => {
         force: true,
     });
 });
-const {saveFolderTrust, startPerfTrace} = await import('agent-storm-util');
+const {gitTimeout, runCommand, saveFolderTrust, startPerfTrace} = await import('agent-storm-util');
 const {
     discardFileChanges,
     discardHunkChanges,
@@ -240,6 +240,63 @@ describe(getDiffStatus.name, () => {
                         ],
                         pullRequest: [],
                         commands: [
+                            'git status',
+                        ],
+                    },
+                );
+            });
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+
+    it('shares checkout configuration between staged and unstaged line counts', async () => {
+        const {folder, filePath} = await createRepo();
+        const path = basename(filePath);
+        try {
+            await appendFile(filePath, 'staged line\n');
+            await exec('git', [
+                '-C',
+                folder,
+                'add',
+                '--',
+                path,
+            ]);
+            await appendFile(filePath, 'unstaged line\n');
+            await saveFolderTrust({
+                folder,
+                isTrusted: false,
+            });
+
+            await startPerfTrace(async ({spans}) => {
+                const file = {
+                    path,
+                    change: GitFileChange.Modified,
+                    oldPath: undefined,
+                    insertions: 1,
+                    deletions: 0,
+                };
+                assert.deepEquals(
+                    {
+                        ...(await getDiffStatus(folder)),
+                        commands: spans.map(({name}) => name).toSorted(),
+                    },
+                    {
+                        staged: [
+                            file,
+                        ],
+                        unstaged: [
+                            file,
+                        ],
+                        pullRequest: [],
+                        commands: [
+                            'git config',
+                            'git config',
+                            'git diff',
+                            'git diff',
                             'git status',
                         ],
                     },
@@ -1569,7 +1626,7 @@ describe(getDiffFileContents.name, () => {
         }
     });
 
-    it('returns both sides of a modified image as data URLs', async () => {
+    it('returns both sides of staged and unstaged images as data URLs', async () => {
         const {folder} = await createRepo();
         try {
             const imagePath = join(folder, 'icon.png');
@@ -1589,23 +1646,36 @@ describe(getDiffFileContents.name, () => {
             ]);
             await writeFile(imagePath, Buffer.from(redPngBase64, 'base64'));
 
+            const request = {
+                folder,
+                path: 'icon.png',
+                allowLarge: false,
+            };
+            const unstaged = await getDiffFileContents({
+                ...request,
+                side: GitDiffSide.Unstaged,
+            });
+            assert.deepEquals(unstaged, {
+                oldContent: '',
+                newContent: '',
+                isImage: true,
+                oldImage: `data:image/png;base64,${transparentPngBase64}`,
+                newImage: `data:image/png;base64,${redPngBase64}`,
+                tooLargeOrBinary: false,
+                canShowAnyway: false,
+            });
+            await exec('git', [
+                '-C',
+                folder,
+                'add',
+                request.path,
+            ]);
             assert.deepEquals(
                 await getDiffFileContents({
-                    folder,
-                    path: 'icon.png',
-                    oldPath: undefined,
-                    side: GitDiffSide.Unstaged,
-                    allowLarge: false,
+                    ...request,
+                    side: GitDiffSide.Staged,
                 }),
-                {
-                    oldContent: '',
-                    newContent: '',
-                    isImage: true,
-                    oldImage: `data:image/png;base64,${transparentPngBase64}`,
-                    newImage: `data:image/png;base64,${redPngBase64}`,
-                    tooLargeOrBinary: false,
-                    canShowAnyway: false,
-                },
+                unstaged,
             );
         } finally {
             await rm(folder, {
@@ -2039,6 +2109,77 @@ describe(getPullRequestStatus.name, () => {
                     [],
                 ],
             );
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+
+    it('retains recent completed PR comparisons when the cache fills', async () => {
+        const {folder, filePath} = await createRepo();
+        try {
+            await appendFile(filePath, 'six\n');
+            await exec('git', [
+                '-C',
+                folder,
+                'commit',
+                '--all',
+                '-m',
+                'add a line',
+            ]);
+
+            const recent = {
+                folder,
+                baseBranch: 'recent-base',
+            };
+            const older = {
+                folder,
+                baseBranch: 'older-base',
+            };
+            const fillerBranches = createArray(62, (index) => `base-${index}`);
+            const overflowBranch = 'overflow';
+            await runCommand(
+                'git',
+                [
+                    'update-ref',
+                    '--stdin',
+                ],
+                {
+                    cwd: folder,
+                    stdin: [
+                        `create refs/heads/${recent.baseBranch} HEAD^\n`,
+                        `create refs/heads/${older.baseBranch} HEAD^\n`,
+                        ...fillerBranches.map((branch) => `create refs/heads/${branch} HEAD\n`),
+                        `create refs/heads/${overflowBranch} HEAD\n`,
+                    ].join(''),
+                    timeout: gitTimeout,
+                },
+            );
+            const expected = await getPullRequestStatus(recent);
+            await getPullRequestStatus(older);
+            await awaitedForEach(fillerBranches, async (baseBranch) => {
+                await getPullRequestStatus({
+                    folder,
+                    baseBranch,
+                });
+            });
+            await getPullRequestStatus(recent);
+            await getPullRequestStatus({
+                folder,
+                baseBranch: overflowBranch,
+            });
+
+            await startPerfTrace(async ({spans}) => {
+                assert.deepEquals(await getPullRequestStatus(recent), expected);
+                assert.isEmpty(spans.filter(({name}) => name.startsWith('git diff')));
+                assert.deepEquals(await getPullRequestStatus(older), expected);
+                assert.isLengthExactly(
+                    spans.filter(({name}) => name.startsWith('git diff')),
+                    1,
+                );
+            });
         } finally {
             await rm(folder, {
                 force: true,

@@ -16,7 +16,7 @@ import {
     extractExtension,
     filterMap,
     retry,
-    type MaybePromise,
+    type PartialWithUndefined,
     type SelectFrom,
 } from '@augment-vir/common';
 import {doesPathContain} from '@augment-vir/node';
@@ -35,6 +35,7 @@ import {createReadStream} from 'node:fs';
 import {constants as fileSystemConstants, lstat, readFile, realpath, rm} from 'node:fs/promises';
 import {dirname, isAbsolute, relative, resolve} from 'node:path';
 import {buffer as readStreamBuffer} from 'node:stream/consumers';
+import {finished} from 'node:stream/promises';
 import {promisify} from 'node:util';
 import {type diffApi, type GitDiffStatus} from '../diff-api.js';
 
@@ -63,13 +64,21 @@ const defaultFileMode = '100644';
 async function runGitText(
     folder: string,
     args: ReadonlyArray<string>,
-    options?: Readonly<{stdin: string}>,
+    {
+        env,
+        stdin,
+    }: Readonly<
+        PartialWithUndefined<{
+            env: Readonly<NodeJS.ProcessEnv>;
+            stdin: string;
+        }>
+    > = {},
 ) {
     const result = await runCommand('git', [...args], {
-        ...options,
+        stdin,
         cwd: folder,
         maxBuffer: gitMaxBuffer,
-        env: await readFolderGitEnv(folder),
+        env: env || (await readFolderGitEnv(folder)),
         timeout: gitTimeout,
     }).catch(() => undefined);
     return result?.stdout;
@@ -292,7 +301,12 @@ enum StagedNumstatRenameMode {
 async function readStagedNumstat({
     folder,
     renameMode,
-}: Readonly<{folder: string; renameMode: StagedNumstatRenameMode}>) {
+    env,
+}: Readonly<{
+    folder: string;
+    renameMode: StagedNumstatRenameMode;
+    env: Readonly<NodeJS.ProcessEnv> | undefined;
+}>) {
     /** Status can override the rename limit that diff would otherwise use. */
     const renameLimit =
         renameMode === StagedNumstatRenameMode.None
@@ -305,20 +319,26 @@ async function readStagedNumstat({
                       'status.renameLimit',
                   ])
               )?.trim();
-    return await runGitText(folder, [
-        ...(renameLimit
-            ? [
-                  '-c',
-                  `diff.renameLimit=${renameLimit}`,
-              ]
-            : []),
-        'diff',
-        '--numstat',
-        '-z',
-        renameMode,
-        '--cached',
-        '--',
-    ]);
+    return await runGitText(
+        folder,
+        [
+            ...(renameLimit
+                ? [
+                      '-c',
+                      `diff.renameLimit=${renameLimit}`,
+                  ]
+                : []),
+            'diff',
+            '--numstat',
+            '-z',
+            renameMode,
+            '--cached',
+            '--',
+        ],
+        {
+            env,
+        },
+    );
 }
 
 export async function getDiffStatus(folder: string): Promise<GitDiffStatus> {
@@ -346,21 +366,32 @@ export async function getDiffStatus(folder: string): Promise<GitDiffStatus> {
             pullRequest: [],
         };
     }
+    const numstatEnv =
+        stagedRenameMode === StagedNumstatRenameMode.None && hasTrackedUnstagedChanges
+            ? await readFolderGitEnv(folder)
+            : undefined;
     /** Git compares against an empty tree before the first commit when no commit is supplied. */
     const stagedNumstatRead = stagedRenameMode
         ? readStagedNumstat({
               folder,
               renameMode: stagedRenameMode,
+              env: numstatEnv,
           })
         : undefined;
     const unstagedNumstatRead = hasTrackedUnstagedChanges
-        ? runGitText(folder, [
-              'diff',
-              '--numstat',
-              '-z',
-              '--no-renames',
-              '--',
-          ])
+        ? runGitText(
+              folder,
+              [
+                  'diff',
+                  '--numstat',
+                  '-z',
+                  '--no-renames',
+                  '--',
+              ],
+              {
+                  env: numstatEnv,
+              },
+          )
         : undefined;
     const [
         stagedNumstatRaw,
@@ -433,18 +464,33 @@ function parsePullRequestDiff(raw: string) {
     });
 }
 
-/**
- * Each folder's PR status by base branch, with the two commits it compares. Mutated in place: a
- * cache that lives as long as the server.
- */
-const pullRequestStatuses = new Map<
+type PullRequestComparison = Awaited<ReturnType<typeof diffCommits>>;
+type PullRequestStatusEntry<Comparison> = Readonly<{
+    headCommit: string;
+    baseCommit: string;
+    comparison: Comparison;
+}>;
+
+const maxCachedPullRequestStatuses = 64;
+const pullRequestStatuses = new Map<string, PullRequestStatusEntry<PullRequestComparison>>();
+const pendingPullRequestStatuses = new Map<
     string,
-    Readonly<{
-        headCommit: string;
-        baseCommit: string;
-        comparison: MaybePromise<Awaited<ReturnType<typeof diffCommits>>>;
-    }>
+    PullRequestStatusEntry<Promise<PullRequestComparison>>
 >();
+
+function rememberPullRequestStatus(
+    key: string,
+    entry: PullRequestStatusEntry<PullRequestComparison>,
+) {
+    pullRequestStatuses.delete(key);
+    pullRequestStatuses.set(key, entry);
+    if (pullRequestStatuses.size > maxCachedPullRequestStatuses) {
+        const oldestKey = pullRequestStatuses.keys().next().value;
+        if (oldestKey != undefined) {
+            pullRequestStatuses.delete(oldestKey);
+        }
+    }
+}
 
 /**
  * The files a PR into `baseBranch` changes, the way GitHub lists them: committed changes since the
@@ -496,10 +542,15 @@ export async function getPullRequestStatus({
      */
     const key = `${folder}\0${baseBranch}`;
     const cached = pullRequestStatuses.get(key);
-    if (cached?.headCommit === headCommit && cached.baseCommit === baseCommit) {
-        return (check.isPromise(cached.comparison) ? await cached.comparison : cached.comparison)
-            .status;
+    const matching = cached || pendingPullRequestStatuses.get(key);
+    if (matching?.headCommit === headCommit && matching.baseCommit === baseCommit) {
+        if (cached) {
+            rememberPullRequestStatus(key, cached);
+            return cached.comparison.status;
+        }
+        return (await matching.comparison).status;
     }
+    pullRequestStatuses.delete(key);
     const entry = {
         headCommit,
         baseCommit,
@@ -510,23 +561,21 @@ export async function getPullRequestStatus({
             headCommit,
         }),
     };
-    pullRequestStatuses.set(key, entry);
-    function discardEntry() {
-        if (pullRequestStatuses.get(key) === entry) {
-            pullRequestStatuses.delete(key);
-        }
-    }
-    void entry.comparison.then((comparison) => {
-        if (!comparison.hasLineCounts) {
-            discardEntry();
-        } else if (pullRequestStatuses.get(key) === entry) {
-            pullRequestStatuses.set(key, {
+    pendingPullRequestStatuses.set(key, entry);
+    try {
+        const comparison = await entry.comparison;
+        if (comparison.hasLineCounts && pendingPullRequestStatuses.get(key) === entry) {
+            rememberPullRequestStatus(key, {
                 ...entry,
                 comparison,
             });
         }
-    }, discardEntry);
-    return (await entry.comparison).status;
+        return comparison.status;
+    } finally {
+        if (pendingPullRequestStatuses.get(key) === entry) {
+            pendingPullRequestStatuses.delete(key);
+        }
+    }
 }
 
 async function diffCommits({
@@ -696,34 +745,147 @@ class GitBlobReadLimitError extends Error {
     }
 }
 
+const execGitFile = promisify(execFile);
+
+async function readGitBuffer({
+    folder,
+    args,
+    stdin,
+    maxBuffer = gitMaxBuffer,
+}: Readonly<
+    {folder: string; args: ReadonlyArray<string>} & PartialWithUndefined<{
+        stdin: string;
+        maxBuffer: number;
+    }>
+>) {
+    const running = execGitFile('git', args, {
+        cwd: folder,
+        maxBuffer,
+        encoding: 'buffer',
+        timeout: convertDuration(gitTimeout, {
+            milliseconds: true,
+        }).milliseconds,
+    });
+    const input = stdin == undefined ? undefined : running.child.stdin;
+    if (!input) {
+        return (await running).stdout;
+    }
+    const writing = finished(input, {
+        cleanup: true,
+        readable: false,
+    });
+    input.end(stdin);
+    const [result] = await Promise.all([
+        running,
+        writing,
+    ]);
+    return result.stdout;
+}
+
 /**
  * Reads a blob by Git revision spec (`HEAD:path`, `:path`). Oversized output throws
  * {@link GitBlobReadLimitError}. Other read failures return `undefined`.
  */
 async function readBlob({folder, spec}: Readonly<{folder: string; spec: string}>) {
     /** Not {@link runCommand}, which decodes output as text and would mangle a binary blob. */
-    const result = await promisify(execFile)(
-        'git',
-        [
+    return await readGitBuffer({
+        folder,
+        args: [
             'show',
             spec,
             '--',
         ],
-        {
-            cwd: folder,
-            maxBuffer: gitMaxBuffer,
-            encoding: 'buffer',
-            timeout: convertDuration(gitTimeout, {
-                milliseconds: true,
-            }).milliseconds,
-        },
-    ).catch((error: unknown) => {
+    }).catch((error: unknown) => {
         if (hasErrorCode(error, 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')) {
             throw new GitBlobReadLimitError();
         }
         return undefined;
     });
-    return result?.stdout;
+}
+
+function readBatchBlob({
+    output,
+    offset,
+    spec,
+}: Readonly<{output: Readonly<Buffer>; offset: number; spec: string}>) {
+    const headerEnd = output.indexOf(newlineByte, offset);
+    if (headerEnd < 0) {
+        return undefined;
+    }
+    const header = output.toString('utf8', offset, headerEnd);
+    const start = headerEnd + 1;
+    if (header === `${spec} missing`) {
+        return {
+            buffer: undefined,
+            nextOffset: start,
+        };
+    }
+    const sizeText = /^[0-9a-f]+ blob (\d+)$/.exec(header)?.[1];
+    if (sizeText == undefined) {
+        /** Fall back to `git show` for its text rendering of trees and commits. */
+        return undefined;
+    }
+    const size = Number(sizeText);
+    if (size > gitMaxBuffer) {
+        throw new GitBlobReadLimitError();
+    }
+    const end = start + size;
+    return output[end] === newlineByte
+        ? {
+              buffer: output.subarray(start, end),
+              nextOffset: end + 1,
+          }
+        : undefined;
+}
+
+async function readBlobPair({
+    folder,
+    oldSpec,
+    newSpec,
+}: Readonly<{folder: string; oldSpec: string; newSpec: string}>) {
+    /** Batch input uses line breaks to separate revision specs. */
+    if (/[\r\n]/.test(oldSpec) || /[\r\n]/.test(newSpec)) {
+        return undefined;
+    }
+    const stdin = `${oldSpec}\n${newSpec}\n`;
+    const output = await readGitBuffer({
+        folder,
+        args: [
+            'cat-file',
+            '--batch',
+        ],
+        stdin,
+        /** Missing-object headers echo the input spec. */
+        maxBuffer: gitMaxBuffer * 2 + Buffer.byteLength(stdin) + 256,
+    }).catch((error: unknown) => {
+        /** Node preserves the captured bytes, which can include an oversized blob's size header. */
+        return hasErrorCode(error, 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') &&
+            check.hasKey(error, 'stdout') &&
+            Buffer.isBuffer(error.stdout)
+            ? error.stdout
+            : undefined;
+    });
+    if (!output) {
+        return undefined;
+    }
+    const oldSide = readBatchBlob({
+        output,
+        offset: 0,
+        spec: oldSpec,
+    });
+    const newSide =
+        oldSide &&
+        readBatchBlob({
+            output,
+            offset: oldSide.nextOffset,
+            spec: newSpec,
+        });
+    return oldSide && newSide?.nextOffset === output.byteLength
+        ? {
+              oldBuffer: oldSide.buffer,
+              newBuffer: newSide.buffer,
+          }
+        : undefined;
 }
 
 /** Whether a blob exists at the given revision spec, distinguishing "empty" from "absent". */
@@ -890,6 +1052,16 @@ async function readSideBuffers({
 }: Readonly<
     Awaited<ReturnType<typeof resolveDiffReadPaths>> & {workingFileByteLimit?: number | undefined}
 >) {
+    if (specs.newSpec != undefined) {
+        const pair = await readBlobPair({
+            folder,
+            oldSpec: specs.oldSpec,
+            newSpec: specs.newSpec,
+        });
+        if (pair) {
+            return pair;
+        }
+    }
     const [
         oldBuffer,
         newBuffer,

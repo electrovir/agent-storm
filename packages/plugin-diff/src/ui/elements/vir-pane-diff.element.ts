@@ -1,5 +1,6 @@
 import {
     DiffView,
+    ManualReviewStatus,
     ManualReviewVerdict,
     type DiffSelection,
     type DiffTabState,
@@ -88,10 +89,17 @@ export const VirPaneDiff = defineAppElement<{
     `,
     render({inputs, dispatch, events}) {
         const isVerdictAllowed = canPostVerdict(inputs.paneReview.value);
-        const reviewCopyFolder = inputs.paneReview.value.reviewCopyFolder;
-        const isSourceShown = inputs.isShown && inputs.diffView === DiffView.Source;
+        const {review, reviewCopyFolder} = inputs.paneReview.value;
+        /**
+         * `manual-review` fails a start when it finds staged changes it didn't stage itself, so the
+         * diff's stage buttons can't be reachable until the start finishes.
+         */
+        const isReviewStarting = review?.status === ManualReviewStatus.Started && review.isPending;
+        const isSourceChosen = inputs.isShown && inputs.diffView === DiffView.Source;
+        const isSourceShown = isSourceChosen && !(inputs.isReviewFolder && isReviewStarting);
         const isManualReviewChosen = inputs.isShown && inputs.diffView === DiffView.ManualReview;
-        const isReviewCopyShown = isManualReviewChosen && inputs.isReviewCopyReady;
+        const isReviewCopyShown =
+            isManualReviewChosen && inputs.isReviewCopyReady && !isReviewStarting;
         const isPullRequestShown = inputs.isShown && inputs.diffView === DiffView.PullRequest;
         const verdictButtons = (
             [
@@ -230,7 +238,7 @@ export const VirPaneDiff = defineAppElement<{
                       </div>
                   `
                 : nothing}
-            ${isManualReviewChosen && !isReviewCopyShown
+            ${(isSourceChosen && !isSourceShown) || (isManualReviewChosen && !isReviewCopyShown)
                 ? html`
                       <div class="starting-message">
                           ${inputs.sourcePicker}

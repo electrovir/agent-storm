@@ -5,24 +5,14 @@ import {reviewBranchPrefix, tryGit} from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
 import {readdir, readFile, rm} from 'node:fs/promises';
 import {join} from 'node:path';
-import {checkValidShape, defineShape, recordShape} from 'object-shape-tester';
+import {checkValidShape} from 'object-shape-tester';
+import {reviewFileExplanationsShape} from '../review-api.js';
 import {isSafeBranchName} from './branch-name.js';
+import {readReviewComments} from './review-comments.js';
 import {readReviewBuild} from './review-host.js';
 import {readReviewThreadStatus} from './review-threads.js';
 
-const fileExplanationsShape = defineShape(
-    recordShape({
-        keys: '',
-        values: '',
-    }),
-);
-
-/**
- * Where the explanations of the review the folder holds live: its git dir, and the end of the
- * file's name, which starts with the reviewer that wrote them. Undefined when the folder is not on
- * a review branch.
- */
-async function findReviewExplanationsFiles(folder: string) {
+async function readReviewCheckout(folder: string) {
     const [
         ,
         branch,
@@ -30,8 +20,8 @@ async function findReviewExplanationsFiles(folder: string) {
         gitDir,
     ] =
         /**
-         * Matches the line endings exactly instead of `.trim()`, which would strip whitespace that
-         * is part of the path.
+         * Matches the line endings exactly instead of `.trim()`, which would strip whitespace that is
+         * part of the path.
          */
         /^([^\r\n]+)(?<lineEnding>\r?\n)(.+)\k<lineEnding>$/s.exec(
             (await tryGit(folder, [
@@ -41,20 +31,49 @@ async function findReviewExplanationsFiles(folder: string) {
                 '--absolute-git-dir',
             ])) || '',
         ) || [];
-    const headBranch = branch?.startsWith(reviewBranchPrefix)
-        ? branch.slice(reviewBranchPrefix.length)
+    return branch && gitDir
+        ? {
+              branch,
+              gitDir,
+          }
         : undefined;
-    if (!headBranch || !isSafeBranchName(headBranch) || !gitDir) {
+}
+
+/**
+ * Where the explanations of the review the folder holds live: its git dir, and the end of the
+ * file's name, which starts with the reviewer that wrote them. Undefined when the folder is not on
+ * a review branch.
+ */
+async function findReviewExplanationsFiles(
+    checkout: Readonly<Awaited<ReturnType<typeof readReviewCheckout>>>,
+) {
+    const headBranch = checkout?.branch.startsWith(reviewBranchPrefix)
+        ? checkout.branch.slice(reviewBranchPrefix.length)
+        : undefined;
+    if (!checkout || !headBranch || !isSafeBranchName(headBranch)) {
         return undefined;
     }
     /** The branch's slashes are flattened so the note stays one file. */
     const suffix = `-review-explanations-${headBranch.replaceAll('/', '-')}.json`;
     return {
-        gitDir,
+        gitDir: checkout.gitDir,
         suffix,
-        fileNames: (await readdir(gitDir).catch(() => [])).filter((name) => name.endsWith(suffix)),
+        fileNames: (await readdir(checkout.gitDir).catch(() => [])).filter((name) => {
+            return name.endsWith(suffix);
+        }),
     };
 }
+
+const explanationCache: {
+    latest:
+        | Readonly<{
+              contents: string;
+              explanations: Readonly<Record<string, string>>;
+          }>
+        | undefined;
+} = {
+    latest: undefined,
+};
 
 /**
  * The explanation written for each file of the review the folder holds, keyed by repo-relative
@@ -65,18 +84,56 @@ async function findReviewExplanationsFiles(folder: string) {
  */
 export async function readReviewExplanations(
     folder: string,
+    checkoutRead = readReviewCheckout(folder),
 ): Promise<Readonly<Record<string, string>>> {
-    const files = await findReviewExplanationsFiles(folder);
+    const files = await findReviewExplanationsFiles(await checkoutRead);
     const fileName = files?.fileNames[0];
     if (!files || !fileName) {
         return {};
     }
     try {
-        const parsed: unknown = JSON.parse(await readFile(join(files.gitDir, fileName), 'utf8'));
-        return checkValidShape(parsed, fileExplanationsShape) ? parsed : {};
+        const contents = await readFile(join(files.gitDir, fileName), 'utf8');
+        if (explanationCache.latest?.contents !== contents) {
+            const parsed: unknown = JSON.parse(contents);
+            explanationCache.latest = {
+                contents,
+                explanations: checkValidShape(parsed, reviewFileExplanationsShape) ? parsed : {},
+            };
+        }
+        return {
+            ...explanationCache.latest.explanations,
+        };
     } catch {
         return {};
     }
+}
+
+export async function readReviewDetails({
+    folder,
+    statePath,
+}: Readonly<{
+    folder: string;
+    statePath?: string | undefined;
+}>) {
+    const checkoutRead = readReviewCheckout(folder);
+    const [
+        comments,
+        fileExplanations,
+    ] = await Promise.all([
+        readReviewComments({
+            folder,
+            statePath,
+            branchRead: checkoutRead.then(
+                (checkout) => checkout?.branch.trim(),
+                () => undefined,
+            ),
+        }).catch(() => undefined),
+        readReviewExplanations(folder, checkoutRead).catch(() => undefined),
+    ]);
+    return {
+        comments,
+        fileExplanations,
+    };
 }
 
 /**
@@ -104,7 +161,7 @@ export async function writeReviewExplanations({
     const call = Symbol('write review explanations');
     explainingFolders.set(folder, call);
     try {
-        const files = await findReviewExplanationsFiles(folder);
+        const files = await findReviewExplanationsFiles(await readReviewCheckout(folder));
         if (!files) {
             return;
         }

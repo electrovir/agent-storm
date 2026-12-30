@@ -1,7 +1,13 @@
-import {reviewQueueResponseShape, type ReviewQueue, type ReviewQueuePr} from '@agent-storm/common';
+import {
+    reviewQueueResponseShape,
+    type PluginCallResponse,
+    type ReviewQueue,
+    type ReviewQueuePr,
+} from '@agent-storm/common';
 import {defineSetting} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {
+    arrayToObject,
     extractErrorMessage,
     filterMap,
     getObjectTypedKeys,
@@ -10,9 +16,10 @@ import {
     mapObjectValues,
     type SelectFrom,
 } from '@augment-vir/common';
-import {convertDuration, type AnyDuration} from 'date-vir';
+import {type AnyDuration} from 'date-vir';
 import {Observable} from 'element-vir';
 import {checkValidShape} from 'object-shape-tester';
+import {type reviewApi} from '../review-api.js';
 import {createPollResponseOrder} from './poll-response-order.js';
 import {
     getVerdictPrStatus,
@@ -22,6 +29,7 @@ import {
     type ReviewedRepo,
 } from './pr-reviews.js';
 import {reviewClient} from './review-client.js';
+import {startVisiblePoll} from './visible-poll.js';
 
 /** The PR lists the Review sidebar switches between. */
 export enum PrQueueKind {
@@ -29,26 +37,29 @@ export enum PrQueueKind {
     Local = 'local',
 }
 
-/** The Review plugin's server call that reads each queue. */
-const prQueueCalls: Readonly<Record<PrQueueKind, 'readReviewQueue' | 'readLocalQueue'>> = {
-    [PrQueueKind.Review]: 'readReviewQueue',
-    [PrQueueKind.Local]: 'readLocalQueue',
-};
-
 /** The server's last answer for each queue, shown on startup until it answers again. */
-const prQueueCaches = mapObjectValues(prQueueCalls, (kind) => {
-    return defineSetting<ReviewQueue | undefined>({
-        key: `agent-storm:review:${kind}-queue-cache`,
-        defaultValue: undefined,
-        parse(raw) {
-            const parsed: unknown = JSON.parse(raw);
-            return checkValidShape(parsed, reviewQueueResponseShape) ? parsed : undefined;
-        },
-        serialize(value) {
-            return value && JSON.stringify(value);
-        },
-    });
-});
+const prQueueCaches = arrayToObject(
+    getObjectTypedValues(PrQueueKind),
+    (kind) => {
+        return {
+            key: kind,
+            value: defineSetting<ReviewQueue | undefined>({
+                key: `agent-storm:review:${kind}-queue-cache`,
+                defaultValue: undefined,
+                parse(raw) {
+                    const parsed: unknown = JSON.parse(raw);
+                    return checkValidShape(parsed, reviewQueueResponseShape) ? parsed : undefined;
+                },
+                serialize(value) {
+                    return value && JSON.stringify(value);
+                },
+            }),
+        };
+    },
+    {
+        useRequired: true,
+    },
+);
 
 /**
  * Identifies a PR by number, the way the review route does (`owner/repoName/number`). Not
@@ -335,85 +346,97 @@ export function createPrQueues() {
             };
         }),
     });
-    const pollOrders = mapObjectValues(prQueueCalls, () => createPollResponseOrder());
+    const pollOrder = createPollResponseOrder();
+    const lastResponse: {
+        value:
+            | Exclude<
+                  PluginCallResponse<typeof reviewApi, 'readPrQueues'>,
+                  {unchangedRevision: string}
+              >
+            | undefined;
+    } = {
+        value: undefined,
+    };
 
-    async function loadPrQueue(kind: PrQueueKind) {
-        const requestNumber = pollOrders[kind].startRequest();
-        const response = await reviewClient.call(prQueueCalls[kind], {}).then(
-            (queue) => {
-                return {
-                    queue,
-                    loadError: undefined,
-                };
-            },
-            (error: unknown) => {
-                return {
-                    queue: undefined,
+    async function loadPrQueues() {
+        const requestNumber = pollOrder.startRequest();
+        const knownResponse = lastResponse.value;
+        const response = await reviewClient
+            .call('readPrQueues', {
+                knownRevision: knownResponse?.revision,
+            })
+            .catch((error: unknown) => {
+                const failure = {
                     loadError: extractErrorMessage(error),
                 };
-            },
-        );
-        if (!pollOrders[kind].acceptResponse(requestNumber)) {
+                return {
+                    [PrQueueKind.Review]: failure,
+                    [PrQueueKind.Local]: failure,
+                };
+            });
+        if (!pollOrder.acceptResponse(requestNumber)) {
             return;
         }
-        const current = observable.value[kind];
-        /** Every poll answers with a fresh copy, which would otherwise re-render every listener. */
-        const cachedQueue =
-            response.queue && !check.deepEquals(current.cachedQueue, response.queue)
-                ? response.queue
-                : current.cachedQueue;
-        const queue = response.queue ? cachedQueue : current.queue;
-        if (cachedQueue !== current.cachedQueue) {
-            prQueueCaches[kind].write(cachedQueue);
+        const queues =
+            'unchangedRevision' in response
+                ? response.unchangedRevision === knownResponse?.revision
+                    ? knownResponse
+                    : undefined
+                : response;
+        if (!queues || queues === lastResponse.value) {
+            return;
         }
-        if (
-            queue !== current.queue ||
-            cachedQueue !== current.cachedQueue ||
-            response.loadError !== current.loadError
-        ) {
-            observable.setValue({
-                ...observable.value,
-                [kind]: {
-                    queue,
-                    cachedQueue,
-                    loadError: response.loadError,
-                },
-            });
-        }
-    }
-
-    function loadAllPrQueues() {
-        getObjectTypedValues(PrQueueKind).forEach((kind) => {
-            void loadPrQueue(kind);
+        lastResponse.value = queues;
+        const previous = observable.value;
+        const next = mapObjectValues(previous, (kind, current) => {
+            const result = queues[kind];
+            const receivedQueue = 'queue' in result ? result.queue : undefined;
+            const loadError = 'loadError' in result ? result.loadError : undefined;
+            const cachedQueue =
+                receivedQueue && !check.deepEquals(current.cachedQueue, receivedQueue)
+                    ? receivedQueue
+                    : current.cachedQueue;
+            const queue = receivedQueue ? cachedQueue : current.queue;
+            if (cachedQueue !== current.cachedQueue) {
+                prQueueCaches[kind].write(cachedQueue);
+            }
+            return queue === current.queue &&
+                cachedQueue === current.cachedQueue &&
+                loadError === current.loadError
+                ? current
+                : {
+                      queue,
+                      cachedQueue,
+                      loadError,
+                  };
         });
+        if (
+            next[PrQueueKind.Review] !== previous[PrQueueKind.Review] ||
+            next[PrQueueKind.Local] !== previous[PrQueueKind.Local]
+        ) {
+            observable.setValue(next);
+        }
     }
 
     return Object.assign(observable, {
         /**
-         * Loads the queues now and then keeps polling them, so the Review tab's count is available
-         * from any tab. Returns the poll's remover.
+         * Polls the queues while the browser window is visible, so the Review tab's count is
+         * available from any activity. Returns the poll's remover.
          */
         startPolling() {
-            loadAllPrQueues();
             /**
              * The server decides when GitHub is actually queried, so this only bounds how far the
              * shown queues lag behind the server's.
              */
-            const pollHandle = setInterval(
-                () => {
-                    loadAllPrQueues();
+            const stopPolling = startVisiblePoll({
+                interval: {
+                    seconds: 5,
                 },
-                convertDuration(
-                    {
-                        seconds: 5,
-                    },
-                    {
-                        milliseconds: true,
-                    },
-                ).milliseconds,
-            );
+                poll: loadPrQueues,
+            });
             return () => {
-                clearInterval(pollHandle);
+                stopPolling();
+                pollOrder.discardPendingResponses();
             };
         },
     });

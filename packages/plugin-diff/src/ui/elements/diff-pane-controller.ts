@@ -25,8 +25,7 @@ import {
     discardUnstaged,
     discardUnstagedPrompt,
     readDiffFile,
-    readReviewComments,
-    readReviewExplanations,
+    readReviewDetails,
     readStatus,
     stageFiles,
     toDiscardFilesPrompt,
@@ -51,6 +50,8 @@ const refreshInterval: AnyDuration = {
 export function createDiffPaneState() {
     return {
         status: undefined as GitDiffStatus | undefined,
+        statusFolder: undefined as string | undefined,
+        statusBaseBranch: undefined as string | undefined,
         statusError: undefined as string | undefined,
         selectedValue: undefined as string | undefined,
         /**
@@ -113,8 +114,8 @@ export function createDiffPaneState() {
          * re-arm is what gives the new interval callback a closure over the current folder.
          */
         armedFolder: undefined as string | undefined,
-        refreshTimer: undefined as ReturnType<typeof setInterval> | undefined,
-        /** How many status reads the pane has started, which is how each one is numbered. */
+        stopRefreshing: undefined as (() => void) | undefined,
+        /** How many refreshes the pane has started, which is how each one is numbered. */
         readsStarted: 0,
         /**
          * Reads numbered below this are outdated, and their results get dropped instead of shown
@@ -123,11 +124,6 @@ export function createDiffPaneState() {
         firstCurrentRead: 0,
         /** Suppresses overlapping refreshes and disables the bulk and hunk buttons mid-write. */
         busy: false,
-        /**
-         * Whether the poll's last refresh is still reading. A busy machine can make one take longer
-         * than the poll's interval, and starting more then only piles up `git` processes.
-         */
-        isPolling: false,
         /**
          * Every index write goes through this one at a time: git takes `index.lock` for the
          * duration of each write, and parallel calls would lose all but one of them to a lock
@@ -258,12 +254,12 @@ export function createDiffPaneController({
     }
 
     /**
-     * Re-read status and load the open file when its contents can't be reused.
+     * Load the open file from the displayed list or from fresh Git status.
      *
      * Discard a result after the pane rearms, its PR base changes, or a newer refresh updates the
      * pane. A file read must also match the selected file when it returns.
      */
-    async function refresh() {
+    async function refresh(displayedStatus?: Readonly<GitDiffStatus>) {
         const folder = inputs.folder;
         const pullRequestBaseBranch = inputs.pullRequestBaseBranch;
         const readNumber = state.readsStarted + 1;
@@ -277,26 +273,33 @@ export function createDiffPaneController({
                 readNumber < state.firstCurrentRead
             );
         }
-        const statusReading = readStatus({
-            folder,
-            pullRequestBaseBranch,
-        });
 
         async function refreshFiles() {
-            const statusRead = await statusReading;
+            const statusRead = displayedStatus
+                ? {
+                      status: displayedStatus,
+                  }
+                : await readStatus({
+                      folder,
+                      pullRequestBaseBranch,
+                  });
             if (isOutdated()) {
                 return;
-            }
-            updateState({
-                firstCurrentRead: readNumber,
-            });
-            if ('error' in statusRead) {
+            } else if ('error' in statusRead) {
                 updateState({
+                    firstCurrentRead: readNumber,
                     statusError: statusRead.error,
                 });
                 return;
             }
-            const pendingTargets = readPendingTargets(state.pendingMoves, folder);
+            updateState({
+                firstCurrentRead: readNumber,
+                statusFolder: folder,
+                statusBaseBranch: pullRequestBaseBranch,
+            });
+            const pendingTargets = displayedStatus
+                ? undefined
+                : readPendingTargets(state.pendingMoves, folder);
             const nextStatus = pendingTargets?.length
                 ? withFilesMoved(statusRead.status, pendingTargets)
                 : statusRead.status;
@@ -347,15 +350,8 @@ export function createDiffPaneController({
         }
 
         async function refreshReviewDetails() {
-            const [
-                reviewComments,
-                fileExplanations,
-            ] = await Promise.all([
-                readReviewComments(folder),
-                readReviewExplanations(folder),
-                statusReading,
-            ]);
-            if (isOutdated()) {
+            const {comments: reviewComments, fileExplanations} = await readReviewDetails(folder);
+            if (readNumber !== state.readsStarted || isOutdated()) {
                 return;
             }
             updateState({
@@ -373,7 +369,7 @@ export function createDiffPaneController({
             });
         }
 
-        if (inputs.enableComments) {
+        if (inputs.enableComments && !displayedStatus) {
             await Promise.all([
                 refreshFiles(),
                 refreshReviewDetails(),
@@ -406,33 +402,35 @@ export function createDiffPaneController({
     /** Starts, restarts, or stops the refresh poll to match the pane's visibility and folder. */
     function syncRefreshTimer() {
         if (inputs.active && state.armedFolder !== inputs.folder) {
-            if (state.refreshTimer) {
-                clearInterval(state.refreshTimer);
+            state.stopRefreshing?.();
+            let isPolling = false;
+            async function refreshOnce() {
+                isPolling = true;
+                try {
+                    await refresh();
+                } finally {
+                    isPolling = false;
+                }
             }
+            async function poll() {
+                if (!document.hidden && !state.busy && !isPolling) {
+                    await refreshOnce();
+                }
+            }
+            const refreshTimer = setInterval(
+                poll,
+                convertDuration(refreshInterval, {
+                    milliseconds: true,
+                }).milliseconds,
+            );
+            document.addEventListener('visibilitychange', poll);
             updateState({
                 armedFolder: inputs.folder,
                 firstCurrentRead: state.readsStarted + 1,
-                refreshTimer: setInterval(
-                    () => {
-                        if (!state.busy && !state.isPolling) {
-                            updateState({
-                                isPolling: true,
-                            });
-                            /**
-                             * Not awaited: the timer can't wait on a callback, and reads started
-                             * outside the poll can still overlap, which `refresh` sorts out.
-                             */
-                            void refresh().finally(() => {
-                                updateState({
-                                    isPolling: false,
-                                });
-                            });
-                        }
-                    },
-                    convertDuration(refreshInterval, {
-                        milliseconds: true,
-                    }).milliseconds,
-                ),
+                stopRefreshing() {
+                    clearInterval(refreshTimer);
+                    document.removeEventListener('visibilitychange', poll);
+                },
                 /**
                  * The refresh below resolves this against the folder's real file list, so a
                  * remembered file that is gone falls back to the first one there.
@@ -455,15 +453,14 @@ export function createDiffPaneController({
                           commentDraft: undefined,
                       }),
             });
-            /** Render can't await; the read updates state when it lands. */
-            void refresh();
-        } else if (!inputs.active && state.armedFolder != undefined) {
-            if (state.refreshTimer) {
-                clearInterval(state.refreshTimer);
+            if (!document.hidden) {
+                void refreshOnce();
             }
+        } else if (!inputs.active && state.armedFolder != undefined) {
+            state.stopRefreshing?.();
             updateState({
                 armedFolder: undefined,
-                refreshTimer: undefined,
+                stopRefreshing: undefined,
             });
         }
     }
@@ -499,7 +496,14 @@ export function createDiffPaneController({
             firstCurrentRead: state.readsStarted + 1,
         });
         setReviewSide(undefined);
-        await refresh();
+        const status =
+            state.statusFolder === inputs.folder &&
+            state.statusBaseBranch === inputs.pullRequestBaseBranch &&
+            !state.statusError &&
+            !state.busy
+                ? state.status
+                : undefined;
+        await refresh(findSelected(status, value) ? status : undefined);
     }
 
     /**

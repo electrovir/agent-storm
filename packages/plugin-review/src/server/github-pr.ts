@@ -1115,15 +1115,20 @@ async function queryFolderPr(folder: string) {
     if (!node) {
         return null;
     }
-    await shareFolderPrStatus({
-        folder,
-        slug,
-        pr: node,
-    });
-    const withReactions = await addReactionGroups({
-        threads: node.reviewThreads.nodes,
-        comments: node.comments.nodes,
-    });
+    const [
+        ,
+        withReactions,
+    ] = await Promise.all([
+        shareFolderPrStatus({
+            folder,
+            slug,
+            pr: node,
+        }),
+        addReactionGroups({
+            threads: node.reviewThreads.nodes,
+            comments: node.comments.nodes,
+        }),
+    ]);
     return toPr({
         ...node,
         reviewThreads: {

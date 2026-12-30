@@ -79,8 +79,8 @@ export type SelectedFile = {
 export type DiffFileRequest = PluginCallRequest<typeof diffApi, 'readFile'>;
 
 /**
- * A failed Git blob read can come back as an empty side. Retry unless every expected blob was read.
- * Only a pull request read with both commits can be treated as final.
+ * A pinned pull request diff is reusable once it has every expected blob or a final placeholder. A
+ * failed Git blob read can return an empty side, so check for blob presence separately.
  */
 export function hasCompleteCommittedDiff(
     {
@@ -91,16 +91,18 @@ export function hasCompleteCommittedDiff(
     {change, oldPath}: Readonly<SelectFrom<GitDiffFile, {change: true; oldPath: true}>>,
     content: Readonly<GitDiffFileContents> | undefined,
 ) {
-    return (
-        side === GitDiffSide.PullRequest &&
-        !!baseCommit &&
-        !!headCommit &&
-        !!content &&
-        ((change === GitFileChange.Added && !oldPath) ||
-            (content.hasOldBlob ?? !!(content.oldContent || content.oldImage))) &&
-        (change === GitFileChange.Deleted ||
-            (content.hasNewBlob ?? !!(content.newContent || content.newImage)))
-    );
+    if (side !== GitDiffSide.PullRequest || !baseCommit || !headCommit || !content) {
+        return false;
+    } else if (content.tooLargeOrBinary && !content.canShowAnyway) {
+        return true;
+    } else {
+        return (
+            ((change === GitFileChange.Added && !oldPath) ||
+                (content.hasOldBlob ?? !!(content.oldContent || content.oldImage))) &&
+            (change === GitFileChange.Deleted ||
+                (content.hasNewBlob ?? !!(content.newContent || content.newImage)))
+        );
+    }
 }
 
 type StatusCacheEntry<Key, Result> = Readonly<{

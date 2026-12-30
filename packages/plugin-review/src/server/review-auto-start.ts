@@ -18,9 +18,8 @@ import {fetchFolderPr} from './github-pr.js';
 import {
     listenToAssigneeQueue,
     listenToReviewQueue,
-    readLocalQueue,
-    readReviewQueue,
     resolveReviewFolder,
+    startPrQueues,
 } from './github-review-queue.js';
 import {
     readManualReviewTrust,
@@ -141,12 +140,7 @@ export function startReviewAutoStart() {
         listenToReviewQueue(createQueueListener()),
         listenToAssigneeQueue(createQueueListener()),
     ];
-    /**
-     * The queues only poll GitHub once something reads them. Polling starts before the read's pane
-     * lookup, so a failing lookup can be ignored.
-     */
-    readReviewQueue().catch(() => undefined);
-    readLocalQueue().catch(() => undefined);
+    startPrQueues();
     return () => {
         stopListeners.forEach((stopListener) => stopListener());
     };

@@ -24,6 +24,7 @@ import {
     optionalShape,
     pickShape,
     recordShape,
+    unionShape,
 } from 'object-shape-tester';
 
 export {reviewActivityId} from '@agent-storm/common';
@@ -36,11 +37,29 @@ const okResponseShape = defineShape({
     ok: true,
 });
 
+const reviewCommentsShape = defineShape([
+    reviewCommentShape,
+]);
+
 const reviewCommentsResponseShape = defineShape({
-    comments: [
-        reviewCommentShape,
-    ],
+    comments: reviewCommentsShape,
 });
+
+export const reviewFileExplanationsShape = defineShape(
+    recordShape({
+        keys: '',
+        values: '',
+    }),
+);
+
+const queueReadResultShape = unionShape(
+    {
+        queue: reviewQueueResponseShape,
+    },
+    {
+        loadError: '',
+    },
+);
 
 const manualReviewTargetShape = defineShape({
     ...pullRequestBranchShape.default,
@@ -110,33 +129,24 @@ export const reviewApi = definePluginApi({
             }),
             responseShape: okResponseShape,
         },
-        /**
-         * Closes the editor window recorded for the branch's review. Does nothing when no window is
-         * open on it, or on an unsupported OS.
-         */
-        closeEditorWindow: {
-            requestShape: pullRequestBranchShape,
-            responseShape: okResponseShape,
-        },
-        /**
-         * The comments the reviewer wrote in the diff pane for the review the folder holds, stored
-         * in the manual review state file so its verdict posts them alongside the comments typed
-         * into the code.
-         */
-        readReviewComments: {
-            requestShape: folderRequestShape,
-            responseShape: reviewCommentsResponseShape,
-        },
-        /**
-         * The plain-text explanation an AI wrote for each file of the review the folder holds,
-         * keyed by repo-relative path. Empty when none was written.
-         */
-        readReviewExplanations: {
+        /** Each field is present when its read succeeded. */
+        readReviewDetails: {
             requestShape: folderRequestShape,
             responseShape: defineShape({
-                fileExplanations: recordShape({
-                    keys: '',
-                    values: '',
+                /**
+                 * The comments the reviewer wrote in the diff pane for the review the folder holds,
+                 * stored in the manual review state file so its verdict posts them alongside the
+                 * comments typed into the code.
+                 */
+                comments: optionalShape(reviewCommentsShape, {
+                    alsoUndefined: true,
+                }),
+                /**
+                 * The plain-text explanation an AI wrote for each file of the review the folder
+                 * holds, keyed by repo-relative path. Empty when none was written.
+                 */
+                fileExplanations: optionalShape(reviewFileExplanationsShape, {
+                    alsoUndefined: true,
                 }),
             }),
         },
@@ -185,23 +195,38 @@ export const reviewApi = definePluginApi({
                 pr: nullableShape(gitHubPrShape),
             }),
         },
-        /**
-         * Open PRs from any repo still waiting on the `gh` account's review, in review-vir's
-         * Reviewer-list order, followed by the PRs assigned to that account that `readLocalQueue`
-         * leaves out, except its own. PRs review-vir greys out are left out.
-         */
-        readReviewQueue: {
-            requestShape: defineShape({}),
-            responseShape: reviewQueueResponseShape,
-        },
-        /**
-         * Open PRs, drafts included, assigned to the `gh` account (or authored by it with no
-         * assignees) whose branch a Build tab folder has checked out, in review-vir's Assignee-list
-         * order. Cached and refreshed separately from the review queue.
-         */
-        readLocalQueue: {
-            requestShape: defineShape({}),
-            responseShape: reviewQueueResponseShape,
+        readPrQueues: {
+            requestShape: defineShape({
+                knownRevision: optionalShape('', {
+                    alsoUndefined: true,
+                }),
+            }),
+            responseShape: defineShape(
+                unionShape(
+                    {
+                        /**
+                         * Open PRs from any repo still waiting on the `gh` account's review, in
+                         * review-vir's Reviewer-list order, followed by the PRs assigned to that
+                         * account that the local queue leaves out, except its own. PRs review-vir greys
+                         * out are left out.
+                         */
+                        review: queueReadResultShape,
+                        /**
+                         * Open PRs, drafts included, assigned to the `gh` account (or authored by it
+                         * with no assignees) whose branch a Build tab folder has checked out, in
+                         * review-vir's Assignee-list order. Cached and refreshed separately from the
+                         * review queue.
+                         */
+                        local: queueReadResultShape,
+                        revision: optionalShape('', {
+                            alsoUndefined: true,
+                        }),
+                    },
+                    {
+                        unchangedRevision: '',
+                    },
+                ),
+            ),
         },
         /**
          * Answers with the folder one queued PR is reviewed in, `<manual review
@@ -341,7 +366,13 @@ export const reviewApi = definePluginApi({
         },
         /** Where the manual review of one PR branch stands. */
         readManualReviewState: {
-            requestShape: manualReviewTargetShape,
+            requestShape: intersectShape(
+                manualReviewTargetShape,
+                defineShape({
+                    /** Leaves `staleFiles` empty. */
+                    statusOnly: optionalShape(false),
+                }),
+            ),
             responseShape: manualReviewStateResponseShape,
         },
         /** Posts a reply into a review thread, or a new top-level comment on the PR. */

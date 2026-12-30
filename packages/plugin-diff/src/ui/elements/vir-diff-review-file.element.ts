@@ -26,7 +26,7 @@ import {
     syncDiffEditorComments,
     type RenderedDiff,
 } from './diff-editor.js';
-import {diffClient} from './diff-pane-requests.js';
+import {readDiffFileContents} from './diff-pane-requests.js';
 import {chunkSelectionAtLine} from './diff-selection-at-line.js';
 import {chunkSelectionsAtPointer, type SelectedChunk} from './diff-selection.js';
 import {VirDiffExplanation} from './vir-diff-explanation.element.js';
@@ -133,6 +133,9 @@ const fileObserversByScrollRoot = new WeakMap<
     Element,
     ReturnType<typeof createReviewFileObserver>
 >();
+
+/** Rows inside the observer's margin. Not element state, so that a row leaving it doesn't render. */
+const nearReviewFiles = new WeakSet<Element>();
 
 function createReviewFileObserver(scrollRoot: Element) {
     const listeners = new Map<Element, (isNear: boolean) => void>();
@@ -250,11 +253,6 @@ export const VirDiffReviewFile = defineAppElement<{
         return {
             stopObserving: undefined as (() => void) | undefined,
             /**
-             * Whether the file is near the screen right now. Only a near file reads, but one that
-             * has been read stays mounted after it scrolls away.
-             */
-            isNear: false,
-            /**
              * The `file` input the newest read was started for. Line counts can stay the same
              * across edits to the index or working tree, so a new status object signals a reread.
              */
@@ -333,30 +331,33 @@ export const VirDiffReviewFile = defineAppElement<{
             }
         `;
     },
-    init({inputs: {scrollRoot}, host, state, updateState}) {
+    init({inputs: {scrollRoot}, host, updateState}) {
         const observeFile = getOrSetFromMap(fileObserversByScrollRoot, scrollRoot, () => {
             return createReviewFileObserver(scrollRoot);
         });
         updateState({
             stopObserving: observeFile(host, (isNear) => {
-                if (state.isNear !== isNear) {
-                    updateState({
-                        isNear,
-                    });
+                if (!isNear) {
+                    nearReviewFiles.delete(host);
+                } else if (!nearReviewFiles.has(host)) {
+                    nearReviewFiles.add(host);
+                    host.requestUpdate();
                 }
             }),
         });
     },
-    cleanup({state}) {
+    cleanup({host, state}) {
+        nearReviewFiles.delete(host);
         state.stopObserving?.();
         state.rendered?.editor?.destroy();
     },
     render({inputs, state, updateState, host, dispatch, events}) {
         const file = inputs.file;
         const content = state.content;
+        const isNear = nearReviewFiles.has(host);
         /** VirDiffReview remounts this row when its checkout, side, commits, or paths change. */
         if (
-            state.isNear &&
+            isNear &&
             !state.isLoading &&
             state.loadedFile !== file &&
             (state.loadError || !hasCompleteCommittedDiff(inputs, file, content))
@@ -365,40 +366,38 @@ export const VirDiffReviewFile = defineAppElement<{
                 loadedFile: file,
                 isLoading: true,
             });
-            void diffClient
-                .call('readFile', {
-                    folder: inputs.folder,
-                    path: file.path,
-                    oldPath: file.oldPath || undefined,
-                    side: inputs.side,
-                    baseCommit: inputs.baseCommit,
-                    headCommit: inputs.headCommit,
-                    allowLarge: false,
-                })
-                .then(
-                    (content) => {
-                        updateState({
-                            ...(state.content && check.entriesEqual(state.content, content)
-                                ? {}
-                                : {
-                                      content,
-                                  }),
-                            loadError: undefined,
-                            isLoading: false,
-                        });
-                    },
-                    (error: unknown) => {
-                        updateState({
-                            loadError: extractErrorMessage(error),
-                            isLoading: false,
-                        });
-                    },
-                );
+            void readDiffFileContents({
+                folder: inputs.folder,
+                path: file.path,
+                oldPath: file.oldPath || undefined,
+                side: inputs.side,
+                baseCommit: inputs.baseCommit,
+                headCommit: inputs.headCommit,
+                allowLarge: false,
+            }).then(
+                (content) => {
+                    updateState({
+                        ...(state.content && check.entriesEqual(state.content, content)
+                            ? {}
+                            : {
+                                  content,
+                              }),
+                        loadError: undefined,
+                        isLoading: false,
+                    });
+                },
+                (error: unknown) => {
+                    updateState({
+                        loadError: extractErrorMessage(error),
+                        isLoading: false,
+                    });
+                },
+            );
         }
 
         if (
             !inputs.renderCodeView &&
-            state.isNear &&
+            isNear &&
             state.syntaxPath !== inputs.file.path &&
             !state.syntaxLoading
         ) {

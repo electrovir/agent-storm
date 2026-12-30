@@ -98,14 +98,40 @@ export type ListedManualReviewEntry = ReturnType<
     typeof listManualReviewEntries<typeof manualReviewEntryShape>
 >[number];
 
+type ManualReviewEntryKey = Readonly<{
+    repo: string;
+    branch: string;
+}>;
+
 function createManualReviewEntryLookup(file: ReadonlyDeep<ManualReviewFile> | undefined) {
+    const validatedEntries = new Map<unknown, ManualReviewEntry | undefined>();
     let repoKeysByLowercase: Map<string, string[]> | undefined;
-    return ({owner, repoName, branchName, number, url}: Readonly<ManualReviewTarget>) => {
+
+    function findExactEntry({repo, branch}: ManualReviewEntryKey) {
+        const branches = file?.[repo];
+        const savedEntry =
+            branches && Object.hasOwn(branches, branch) ? branches[branch] : undefined;
+        if (savedEntry == undefined) {
+            return undefined;
+        }
+        return getOrSetFromMap(validatedEntries, savedEntry, () => {
+            return checkValidShape(savedEntry, manualReviewEntryShape) ? savedEntry : undefined;
+        });
+    }
+
+    function findTargetEntry({
+        owner,
+        repoName,
+        branchName,
+        number,
+        url,
+    }: Readonly<ManualReviewTarget>) {
         function findMatchingEntry(repoKey: string) {
-            const branches = file?.[repoKey];
-            const entry =
-                branches && Object.hasOwn(branches, branchName) ? branches[branchName] : undefined;
-            if (!checkValidShape(entry, manualReviewEntryShape)) {
+            const entry = findExactEntry({
+                repo: repoKey,
+                branch: branchName,
+            });
+            if (!entry) {
                 return undefined;
             }
             const isDifferentPr =
@@ -129,30 +155,43 @@ function createManualReviewEntryLookup(file: ReadonlyDeep<ManualReviewFile> | un
             check.isDefined,
         );
         return check.isLengthExactly(matches, 1) ? matches[0] : undefined;
+    }
+
+    return {
+        findExactEntry,
+        findTargetEntry,
     };
 }
 
-const manualReviewStatusLookups = new WeakMap<
+const manualReviewEntryLookups = new WeakMap<
     ReadonlyDeep<ManualReviewFile>,
     ReturnType<typeof createManualReviewEntryLookup>
 >();
 const missingManualReviewLookup = createManualReviewEntryLookup(undefined);
 
-async function readManualReviewStatusEntryLookup(statePath = manualReviewStatePath) {
-    const file = await readManualReviewFileSnapshot(statePath).catch(() => undefined);
-    if (!file) {
-        return missingManualReviewLookup;
-    }
-    return getOrSetFromMap(manualReviewStatusLookups, file, () => {
+function getManualReviewEntryLookup(file: ReadonlyDeep<ManualReviewFile>) {
+    return getOrSetFromMap(manualReviewEntryLookups, file, () => {
         return createManualReviewEntryLookup(file);
     });
 }
 
+async function readManualReviewEntryLookup(statePath = manualReviewStatePath) {
+    const file = await readManualReviewFileSnapshot(statePath).catch(() => undefined);
+    return file ? getManualReviewEntryLookup(file) : missingManualReviewLookup;
+}
+
+export function findExactManualReviewEntry(
+    file: ReadonlyDeep<ManualReviewFile>,
+    key: ManualReviewEntryKey,
+): ReadonlyDeep<ManualReviewEntry> | undefined {
+    return getManualReviewEntryLookup(file).findExactEntry(key);
+}
+
 /** Undefined when there's no saved review for the target or the state file can't be read. */
-export async function readManualReviewEntry(branch: Readonly<ManualReviewTarget>) {
-    return createManualReviewEntryLookup(
-        await readManualReviewFile(manualReviewStatePath).catch(() => undefined),
-    )(branch);
+export async function readManualReviewEntry(
+    branch: Readonly<ManualReviewTarget>,
+): Promise<ReadonlyDeep<ManualReviewEntry> | undefined> {
+    return (await readManualReviewEntryLookup()).findTargetEntry(branch);
 }
 
 function toManualReviewState(entry: Readonly<ManualReviewEntry> | undefined) {
@@ -169,12 +208,12 @@ function toManualReviewState(entry: Readonly<ManualReviewEntry> | undefined) {
 
 /** Falls back to the recorded branch status when the PR's identity is unavailable. */
 export async function readManualReviewState(branch: Readonly<ManualReviewTarget>) {
-    return toManualReviewState((await readManualReviewStatusEntryLookup())(branch));
+    return toManualReviewState((await readManualReviewEntryLookup()).findTargetEntry(branch));
 }
 
 export async function readManualReviewStateLookup(statePath?: string) {
-    const findEntry = await readManualReviewStatusEntryLookup(statePath);
-    return (branch: Readonly<ManualReviewTarget>) => toManualReviewState(findEntry(branch));
+    const {findTargetEntry} = await readManualReviewEntryLookup(statePath);
+    return (branch: Readonly<ManualReviewTarget>) => toManualReviewState(findTargetEntry(branch));
 }
 
 /** Called with every entry whose status changed since the previous read of the state file. */
@@ -428,7 +467,7 @@ async function settleAbandonedPendingEntries(entries: ReadonlyArray<ListedManual
 }
 
 /** A review in one of these still needs its folder, to read the PR in and to post from. */
-const folderReviewStatuses: Readonly<Record<ManualReviewStatus, boolean>> = {
+export const folderReviewStatuses: Readonly<Record<ManualReviewStatus, boolean>> = {
     [ManualReviewStatus.Started]: true,
     [ManualReviewStatus.PostFailed]: true,
     [ManualReviewStatus.Approved]: false,

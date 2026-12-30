@@ -1,4 +1,4 @@
-import {settingsEndpoint, type GitDiffSide} from '@agent-storm/common';
+import {GitDiffSide, settingsEndpoint} from '@agent-storm/common';
 import {createPluginApiClient, fetchApi} from '@agent-storm/core/frontend';
 import {reviewClient} from '@agent-storm/plugin-review';
 import {check} from '@augment-vir/assert';
@@ -62,32 +62,17 @@ export async function readStatus({
     }
 }
 
-/**
- * Undefined when the read fails. Commenting is an extra, so a failed read leaves the last comments
- * in place.
- */
-export async function readReviewComments(folder: string) {
+/** A failed read leaves its field unset. */
+export async function readReviewDetails(folder: string) {
     try {
-        return (
-            await reviewClient.call('readReviewComments', {
-                folder,
-            })
-        ).comments;
+        return await reviewClient.call('readReviewDetails', {
+            folder,
+        });
     } catch {
-        return undefined;
-    }
-}
-
-/** Undefined when the read fails, so a failed read leaves the last explanations in place. */
-export async function readReviewExplanations(folder: string) {
-    try {
-        return (
-            await reviewClient.call('readReviewExplanations', {
-                folder,
-            })
-        ).fileExplanations;
-    } catch {
-        return undefined;
+        return {
+            comments: undefined,
+            fileExplanations: undefined,
+        };
     }
 }
 
@@ -95,6 +80,32 @@ export type DiffFileRead = {
     request: DiffFileRequest;
     content: GitDiffFileContents;
 };
+
+const pendingCommittedFileReads = new Map<string, Promise<GitDiffFileContents>>();
+
+/** Shares a pinned PR file request across views until it settles. */
+export function readDiffFileContents(request: Readonly<DiffFileRequest>) {
+    if (request.side !== GitDiffSide.PullRequest || !request.baseCommit || !request.headCommit) {
+        return diffClient.call('readFile', request);
+    }
+    const key = JSON.stringify([
+        request.folder,
+        request.baseCommit,
+        request.headCommit,
+        request.path,
+        request.oldPath || undefined,
+        request.allowLarge,
+    ]);
+    const pending = pendingCommittedFileReads.get(key);
+    if (pending) {
+        return pending;
+    }
+    const reading = diffClient.call('readFile', request).finally(() => {
+        pendingCommittedFileReads.delete(key);
+    });
+    pendingCommittedFileReads.set(key, reading);
+    return reading;
+}
 
 /**
  * Reuses complete committed reads. Live reads keep the previous result when the request and
@@ -133,7 +144,7 @@ export async function readDiffFile({
         return matchingRead;
     }
     try {
-        const content = await diffClient.call('readFile', request);
+        const content = await readDiffFileContents(request);
         if (matchingRead && check.entriesEqual(matchingRead.content, content)) {
             return matchingRead;
         }

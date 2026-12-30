@@ -3,7 +3,7 @@ import {assert, waitUntil} from '@augment-vir/assert';
 import {DeferredPromise} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
-import {mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, rm, utimes, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
 
@@ -20,11 +20,70 @@ const {manualReviewStatePath} = await import('agent-storm-util');
 const {
     isReviewRunning,
     listenToManualReviewState,
+    readManualReviewEntry,
     readManualReviewStateLookup,
     ReviewBusyError,
     trackReviewRun,
     wasStartInterrupted,
 } = await import('./manual-review-state.js');
+
+describe(readManualReviewEntry.name, () => {
+    it('reuses a saved entry and reads a same-size edit with the original timestamp', async () => {
+        const branch = {
+            owner: 'owner',
+            repoName: 'repo',
+            branchName: 'feature',
+        };
+        const originalFolder = '/review/first';
+        const updatedFolder = '/review/other';
+        async function saveEntry(folder: string) {
+            await writeFile(
+                manualReviewStatePath,
+                JSON.stringify({
+                    'owner/repo': {
+                        feature: {
+                            folder,
+                            prNumber: 17,
+                        },
+                    },
+                }),
+            );
+            await utimes(manualReviewStatePath, 1, 1);
+        }
+
+        await mkdir(dirname(manualReviewStatePath), {
+            recursive: true,
+        });
+        try {
+            await saveEntry(originalFolder);
+            const initial = await readManualReviewEntry(branch);
+            assert.isDefined(initial);
+            assert.strictEquals(
+                await readManualReviewEntry({
+                    ...branch,
+                    owner: 'OWNER',
+                }),
+                initial,
+            );
+
+            await saveEntry(updatedFolder);
+            assert.deepEquals(
+                {
+                    initial: initial.folder,
+                    updated: (await readManualReviewEntry(branch))?.folder,
+                },
+                {
+                    initial: originalFolder,
+                    updated: updatedFolder,
+                },
+            );
+        } finally {
+            await rm(manualReviewStatePath, {
+                force: true,
+            });
+        }
+    });
+});
 
 describe(readManualReviewStateLookup.name, () => {
     it('ignores reviews of a different PR on the same branch', async () => {
