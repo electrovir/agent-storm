@@ -343,8 +343,9 @@ export type BuildServerExports = Readonly<{
     /**
      * Sends `text` to a thread `startPluginThread` started, first moving it onto `model`, `effort`,
      * `speedTier`, `isUltracodeEnabled`, `authMethodId`, and `runtimeMode` on its provider when
-     * they changed. Its folder and tools stay as they were when it started. Undefined, without
-     * sending, for a thread that is archived or never existed.
+     * they changed. Its folder and tools stay as they were when it started, and so does the auth
+     * method of a Claude conversation on an API key, which no other organization can continue.
+     * Undefined, without sending, for a thread that is archived or never existed.
      */
     continuePluginThread(
         params: Readonly<

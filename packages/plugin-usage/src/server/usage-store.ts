@@ -596,6 +596,20 @@ export function createUsageStore(prismaClient: PrismaClient) {
                 hasUnpricedTokens: totals.unpricedCount > 0n,
             };
         },
+        async findLastAuthMethodKey(threadId: string) {
+            const record = await prismaClient.usageRecord.findFirst({
+                where: {
+                    threadId,
+                },
+                orderBy: {
+                    occurredAt: 'desc',
+                },
+                select: {
+                    authMethodKey: true,
+                },
+            });
+            return record?.authMethodKey;
+        },
         readModelPriceHistory,
         /**
          * Saves each price in `prices` that changed since the last check and returns every model's

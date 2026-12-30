@@ -105,6 +105,11 @@ export type UsageServerExports = Readonly<{
     readThreadsCost(
         params: Readonly<{threadIds: ReadonlyArray<string>; since: number}>,
     ): Promise<{costUsd: number; hasUnpricedTokens: boolean}>;
+    /**
+     * The auth method that spent the thread's newest tokens: a saved auth method's id, or a key of
+     * the provider's own login. Undefined for a thread without recorded usage.
+     */
+    findLastAuthMethodKey(threadId: string): Promise<string | undefined>;
     /** Every plan's latest limits, including the ones last read before a restart. */
     listLatestPlanLimits(): PlanLimits[];
     /** One plan's limit readings since `since` (epoch milliseconds), oldest first. */

@@ -2067,6 +2067,55 @@ describe(createThreadStore.name, () => {
         });
     });
 
+    it('keeps an auth method without counting it as thread activity', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const events: string[] = [];
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return undefined;
+                },
+                emit(eventName) {
+                    events.push(eventName);
+                },
+            });
+            const thread = await store.createThread(testThread);
+            await prismaClient.thread.updateMany({
+                where: {
+                    id: thread.id,
+                },
+                data: {
+                    updatedAt: '1970-01-01T00:00:00.000Z',
+                },
+            });
+            events.length = 0;
+
+            await store.keepAuthMethod({
+                threadId: thread.id,
+                authMethodId: 'api-key',
+            });
+
+            assert.deepEquals(
+                {
+                    thread: selectFrom(await store.findThread(thread.id), {
+                        authMethodId: true,
+                        updatedAt: true,
+                    }),
+                    events,
+                },
+                {
+                    thread: {
+                        authMethodId: 'api-key',
+                        updatedAt: 0,
+                    },
+                    events: [
+                        'threadChanged',
+                    ],
+                },
+            );
+        });
+    });
+
     it('writes priority and unread flags before reading the thread', async () => {
         await withThreadDatabase(async (prismaClient) => {
             const store = createThreadStore({

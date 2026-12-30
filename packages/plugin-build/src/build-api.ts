@@ -190,6 +190,11 @@ export const authMethodKinds: Readonly<
             billing: AuthBilling;
             /** Whether the provider reports plan usage limits for this kind. */
             hasPlanUsage: boolean;
+            /**
+             * Whether a thread that ran on this kind stays on that method. Anthropic refuses a conversation
+             * from an API key's organization in any other organization.
+             */
+            keepsThreads: boolean;
         }
     >
 > = {
@@ -201,6 +206,7 @@ export const authMethodKinds: Readonly<
         envName: 'ANTHROPIC_API_KEY',
         billing: AuthBilling.ClaudeApiKey,
         hasPlanUsage: false,
+        keepsThreads: true,
     },
     [AuthMethodKind.ClaudePlan]: {
         provider: AiProvider.Claude,
@@ -219,6 +225,7 @@ export const authMethodKinds: Readonly<
         envName: 'CLAUDE_SECURESTORAGE_CONFIG_DIR',
         billing: AuthBilling.ClaudePlan,
         hasPlanUsage: true,
+        keepsThreads: false,
     },
     [AuthMethodKind.CodexApiKey]: {
         provider: AiProvider.Codex,
@@ -232,6 +239,7 @@ export const authMethodKinds: Readonly<
         envName: 'OPENAI_API_KEY',
         billing: AuthBilling.CodexApiKey,
         hasPlanUsage: false,
+        keepsThreads: false,
     },
     [AuthMethodKind.CodexPlan]: {
         provider: AiProvider.Codex,
@@ -246,6 +254,7 @@ export const authMethodKinds: Readonly<
         envName: 'CODEX_HOME',
         billing: AuthBilling.CodexPlan,
         hasPlanUsage: true,
+        keepsThreads: false,
     },
     [AuthMethodKind.AntigravityApiKey]: {
         provider: AiProvider.Antigravity,
@@ -255,6 +264,7 @@ export const authMethodKinds: Readonly<
         envName: 'GEMINI_API_KEY',
         billing: AuthBilling.AntigravityApiKey,
         hasPlanUsage: false,
+        keepsThreads: false,
     },
     [AuthMethodKind.AntigravityPlan]: {
         provider: AiProvider.Antigravity,
@@ -269,6 +279,7 @@ export const authMethodKinds: Readonly<
         envName: 'GEMINI_HOME',
         billing: AuthBilling.AntigravityPlan,
         hasPlanUsage: false,
+        keepsThreads: false,
     },
     [AuthMethodKind.CustomApiKey]: {
         provider: AiProvider.Custom,
@@ -282,6 +293,7 @@ export const authMethodKinds: Readonly<
         envName: 'AGENT_STORM_CUSTOM_PROVIDER_KEY',
         billing: AuthBilling.CustomApiKey,
         hasPlanUsage: false,
+        keepsThreads: false,
     },
 };
 

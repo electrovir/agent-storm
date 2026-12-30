@@ -525,6 +525,9 @@ export default definePluginServer({
                 async readThreadsCost(params) {
                     return await store.readThreadsCost(params);
                 },
+                async findLastAuthMethodKey(threadId) {
+                    return await store.findLastAuthMethodKey(threadId);
+                },
                 listLatestPlanLimits() {
                     return getObjectTypedValues(state.planLimits);
                 },

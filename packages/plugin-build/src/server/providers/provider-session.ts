@@ -147,6 +147,11 @@ export type ProviderSink = Readonly<{
      */
     reportLoginCheck(isLoginRefused: boolean): void;
     /**
+     * The reply that just ended failed because the provider only continues the conversation with
+     * the login it ran on before. Also releases the session, like `releaseSession`.
+     */
+    reportConversationRefused(): void;
+    /**
      * The reply that just ended said whether the session's faster speed tier worked, which the
      * session reports only while it asks for one.
      */
@@ -316,8 +321,8 @@ export type ProviderAdapter = Readonly<{
             model: string;
             prompt: string;
             /**
-             * Replaces the environment the provider runs with, which also picks the login it runs
-             * with. Unset inherits the server's.
+             * Replaces the environment the provider runs with, which also picks the login it runs with.
+             * Unset inherits the server's.
              */
             env: Record<string, string> | undefined;
         }>,
@@ -379,8 +384,8 @@ export type ProviderAdapter = Readonly<{
              */
             ownerEnv: Readonly<Record<string, string>>;
             /**
-             * Unset for a thread whose tools only its runtime mode and folder set. Each MCP server
-             * gets its `env` from the thread's owner plugin.
+             * Unset for a thread whose tools only its runtime mode and folder set. Each MCP server gets
+             * its `env` from the thread's owner plugin.
              */
             tools:
                 | Overwrite<

@@ -586,8 +586,8 @@ function createClaudeMcpControl(claudeQuery: Query): McpControl {
             return (
                 (await claudeQuery.mcpServerStatus())
                     /**
-                     * A session started before `createClaudeEnv` turned claude.ai connectors off
-                     * still has them loaded.
+                     * A session started before `createClaudeEnv` turned claude.ai connectors off still has
+                     * them loaded.
                      */
                     .filter((server) => {
                         return server.name !== agentToolServerName && server.scope !== 'claudeai';
@@ -869,6 +869,14 @@ const agentStormPlugins = [
     },
 ] satisfies SdkPluginConfig[];
 
+/**
+ * Whether the API refused to continue a conversation that another organization's login produced.
+ * Only the wording says so: the error's type and 403 status also cover other refused logins.
+ */
+export function isConversationRefusal(errorText: string) {
+    return errorText.includes('continued in this organization');
+}
+
 /** What a session approved for the rest of the session: a whole tool, or one exact command. */
 function createApprovalKey(toolName: string, input: Readonly<Record<string, unknown>>) {
     return toolName === 'Bash' && check.isString(input.command)
@@ -995,7 +1003,7 @@ export async function createClaudeProvider(
             });
             for await (const message of claudeQuery) {
                 if (message.type === 'result') {
-                    return message.subtype === 'success' ? message.result : '';
+                    return message.subtype === 'success' && !message.is_error ? message.result : '';
                 }
             }
             return '';
@@ -1148,6 +1156,7 @@ export async function createClaudeProvider(
                 wasInterrupted: false,
                 isStopped: false,
                 hasAuthFailed: false,
+                isConversationRefused: false,
                 /**
                  * Claude Code is signed in with a claude.ai plan, which pays for its tokens. Unset
                  * until Claude says how it signed in.
@@ -1416,8 +1425,8 @@ export async function createClaudeProvider(
                                 !!state.isPlanLogin &&
                                 !state.isUsingOverage &&
                                 /**
-                                 * A plan bills fast mode to usage credits even while it has usage
-                                 * left: https://code.claude.com/docs/en/fast-mode#requirements
+                                 * A plan bills fast mode to usage credits even while it has usage left:
+                                 * https://code.claude.com/docs/en/fast-mode#requirements
                                  */
                                 usage.speed === UsageSpeed.Standard,
                             authMethod: state.isPlanLogin
@@ -1459,9 +1468,9 @@ export async function createClaudeProvider(
                         const activeTasks = message.tasks.filter((task) => !task.ambient);
                         state.backgroundTaskIds = activeTasks
                             /**
-                             * A background command, such as a dev server, can run for as long as
-                             * the session does, so only agents keep the thread working. Commands
-                             * still count toward the indicator an idle thread shows.
+                             * A background command, such as a dev server, can run for as long as the
+                             * session does, so only agents keep the thread working. Commands still
+                             * count toward the indicator an idle thread shows.
                              */
                             .filter((task) => task.task_type !== 'local_bash')
                             .map((task) => task.task_id);
@@ -1500,11 +1509,11 @@ export async function createClaudeProvider(
                     }
                     /** Claude Code sends a failed request's error as an assistant message. */
                     if (message.error) {
-                        await sink.addErrorNotice(
-                            message.message.content
-                                .flatMap((block) => (block.type === 'text' ? [block.text] : []))
-                                .join('\n') || `Claude failed: ${message.error}.`,
-                        );
+                        const errorText = message.message.content
+                            .flatMap((block) => (block.type === 'text' ? [block.text] : []))
+                            .join('\n');
+                        state.isConversationRefused ||= isConversationRefusal(errorText);
+                        await sink.addErrorNotice(errorText || `Claude failed: ${message.error}.`);
                     } else {
                         await handleAssistantMessage(message.message);
                     }
@@ -1551,12 +1560,23 @@ export async function createClaudeProvider(
                         state.isPlanLimitReached = false;
                     }
                     if (state.hasAuthFailed) {
-                        sink.reportLoginCheck(true);
+                        /**
+                         * Claude Code reports a 403 as a failed login too, but the API gives one to
+                         * a login it accepts, such as for resuming another organization's
+                         * conversation.
+                         */
+                        if (message.subtype !== 'success' || message.api_error_status !== 403) {
+                            sink.reportLoginCheck(true);
+                        }
                         /**
                          * Claude Code keeps the credentials it started with, so a revoked token
                          * fails every later turn until a new process reads the user's new login.
                          */
-                        sink.releaseSession();
+                        if (state.isConversationRefused) {
+                            sink.reportConversationRefused();
+                        } else {
+                            sink.releaseSession();
+                        }
                     } else if (message.subtype === 'success' && !message.is_error) {
                         sink.reportLoginCheck(false);
                     }

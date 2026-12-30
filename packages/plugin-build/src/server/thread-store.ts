@@ -56,6 +56,7 @@ import {
     ThreadStatus,
     userQuestionShape,
     type ApprovalRequest,
+    type AuthMethod,
     type buildApi,
     type Thread,
     type ThreadItem,
@@ -2191,6 +2192,19 @@ export function createThreadStore({
                 SET "processAuthKey" = ${processAuthKey}
                 WHERE "id" = ${threadId}
             `;
+        },
+        /** Same as picking the auth method through `updateThread`, but isn't thread activity. */
+        async keepAuthMethod({
+            threadId,
+            authMethodId,
+        }: Readonly<{
+            threadId: Thread['id'];
+            authMethodId: AuthMethod['id'];
+        }>) {
+            return await updateThreadFlag({
+                threadId,
+                assignment: Prisma.sql`"authMethodId" = ${authMethodId}`,
+            });
         },
         async markThreadUnread(threadId: string) {
             return await updateThreadFlag({

@@ -1739,7 +1739,7 @@ export default definePluginServer({
                     /** Not awaited: the session reporting it may be about to stop. */
                     store
                         .findAuthDetails(threadId)
-                        .then(resolveAuthMethod)
+                        .then(findProcessAuthMethod)
                         .then(async (authMethod) => {
                             if (
                                 authMethod &&
@@ -1756,6 +1756,16 @@ export default definePluginServer({
                                 `Saving whether thread ${threadId}'s login was refused failed: ${extractErrorMessage(error)}`,
                             );
                         });
+                },
+                reportConversationRefused() {
+                    if (isCurrent()) {
+                        /** Not awaited: this stops the session that is reporting it. */
+                        returnToConversationLogin(threadId).catch((error: unknown) => {
+                            log.warning(
+                                `Returning thread ${threadId} to its conversation's login failed: ${extractErrorMessage(error)}`,
+                            );
+                        });
+                    }
                 },
                 async reportSpeedTierCheck({speedTier, ...check}) {
                     try {
@@ -1809,10 +1819,13 @@ export default definePluginServer({
         function createProcessHost({
             threadId,
             processAuthKey,
+            keptAuthMethodId,
         }: Readonly<{
             threadId: string;
             /** From {@link toProcessAuthKey}, for the credentials the process is given. */
             processAuthKey: string;
+            /** Becomes the thread's own auth method once a new process starts on it. */
+            keptAuthMethodId: string | undefined;
         }>): ProviderProcessHost {
             return {
                 async attach(params) {
@@ -1823,16 +1836,21 @@ export default definePluginServer({
                     hostedAttachments.set(threadId, attachment);
                     /** An existing process ignores the new spawn's variables and keeps its own. */
                     if (attachment.isNew) {
-                        await store
-                            .setProcessAuthKey({
+                        await Promise.all([
+                            store.setProcessAuthKey({
                                 threadId,
                                 processAuthKey,
-                            })
-                            .catch((error: unknown) => {
-                                log.warning(
-                                    `Saving thread ${threadId}'s process auth failed: ${extractErrorMessage(error)}`,
-                                );
-                            });
+                            }),
+                            keptAuthMethodId &&
+                                store.keepAuthMethod({
+                                    threadId,
+                                    authMethodId: keptAuthMethodId,
+                                }),
+                        ]).catch((error: unknown) => {
+                            log.warning(
+                                `Saving thread ${threadId}'s process auth failed: ${extractErrorMessage(error)}`,
+                            );
+                        });
                     }
                     attachListeners.get(threadId)?.(attachment.isNew);
                     attachListeners.delete(threadId);
@@ -2159,6 +2177,13 @@ export default definePluginServer({
                                 processHost: createProcessHost({
                                     threadId,
                                     processAuthKey: toProcessAuthKey(authEnv),
+                                    keptAuthMethodId:
+                                        authMethod &&
+                                        !hasOwnerAuth &&
+                                        authMethodKinds[authMethod.kind].keepsThreads &&
+                                        authMethod.id !== details.authMethodId
+                                            ? authMethod.id
+                                            : undefined,
                                 }),
                             });
                         });
@@ -2444,6 +2469,9 @@ export default definePluginServer({
             ) {
                 return;
             }
+            const fallbackText = authMethodKinds[fallback.kind].keepsThreads
+                ? `${fallback.name}, where it stays after the limit resets`
+                : fallback.name;
             const limitText = [
                 `${spent.name}, which hit its limit`,
                 resetsAt
@@ -2464,7 +2492,7 @@ export default definePluginServer({
                     switchNoticeLimits.set(threadId, limitKey);
                     await addNotice({
                         threadId,
-                        text: `This thread is logged in with ${limitText}. The next message you send while it's idle switches it to ${fallback.name}.`,
+                        text: `This thread is logged in with ${limitText}. The next message you send while it's idle switches it to ${fallbackText}.`,
                     });
                 }
                 return;
@@ -2472,11 +2500,52 @@ export default definePluginServer({
             await releaseSession(threadId);
             await addNotice({
                 threadId,
-                text: `This thread was logged in with ${limitText}. It switched to ${fallback.name}.`,
+                text: `This thread was logged in with ${limitText}. It switched to ${fallbackText}.`,
             });
             await sendMessage({
                 threadId,
                 text: 'Your auth method hit its usage limit, so Agent Storm switched to a fallback. Pick up where you left off.',
+            });
+        }
+
+        /**
+         * Picks the login of the thread's last reply as the thread's own auth method and continues
+         * the refused reply on it. The pick keeps the thread there after a default changes or a
+         * spent plan resets. Leaves the thread as it is when it can't log in that way, as when that
+         * method was deleted or is a spent plan with a fallback.
+         */
+        async function returnToConversationLogin(threadId: string) {
+            await releaseSession(threadId);
+            const details = await store.findAuthDetails(threadId);
+            const refused = await findProcessAuthMethod(details);
+            const usageExports = await waitForPlugin(usageExportsKey);
+            const lastAuthMethodKey = await usageExports?.findLastAuthMethodKey(threadId);
+            if (!refused || !lastAuthMethodKey) {
+                return;
+            }
+            const authMethod = await resolveAuthMethod({
+                ...details,
+                authMethodId: lastAuthMethodKey,
+            });
+            if (
+                authMethod?.id !== lastAuthMethodKey ||
+                !canFallBackTo({
+                    authMethod: refused,
+                    fallback: authMethod,
+                })
+            ) {
+                return;
+            }
+            await store.updateThread(threadId, {
+                authMethodId: authMethod.id,
+            });
+            await addNotice({
+                threadId,
+                text: `${refused.name} can't continue this conversation, so this thread went back to ${authMethod.name} and stays on it.`,
+            });
+            await sendMessage({
+                threadId,
+                text: 'Your auth method could not continue this conversation, so Agent Storm switched back to the one it ran on before. Pick up where you left off.',
             });
         }
 
@@ -3451,7 +3520,17 @@ export default definePluginServer({
                         customProviderId: thread.customProviderId,
                     },
                 });
-                if ((thread.authMethodId || undefined) !== (authMethodId || undefined)) {
+                const currentAuthMethod = await resolveAuthMethod(
+                    await store.findAuthDetails(threadId),
+                );
+                const isAuthMethodKept =
+                    !!currentAuthMethod &&
+                    currentAuthMethod.id === thread.authMethodId &&
+                    authMethodKinds[currentAuthMethod.kind].keepsThreads;
+                if (
+                    !isAuthMethodKept &&
+                    (thread.authMethodId || undefined) !== (authMethodId || undefined)
+                ) {
                     await calls.setThreadAuthMethod({
                         threadId,
                         authMethodId,

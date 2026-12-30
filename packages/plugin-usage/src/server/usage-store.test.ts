@@ -229,6 +229,38 @@ describe('readThreadsCost', () => {
     });
 });
 
+describe('findLastAuthMethodKey', () => {
+    it("gives the login of the thread's newest usage, whatever order it was recorded in", async () => {
+        await withUsageStore(async ({store}) => {
+            await store.recordUsages(
+                [
+                    {
+                        ...baseRecord,
+                        dedupeKey: 'newest',
+                        savedAuthMethodId: 'fallback',
+                        occurredAt: baseRecord.occurredAt + 1,
+                    },
+                    {
+                        ...baseRecord,
+                        dedupeKey: 'older',
+                        savedAuthMethodId: 'plan',
+                    },
+                    {
+                        ...baseRecord,
+                        dedupeKey: 'other-thread',
+                        savedAuthMethodId: 'plan',
+                        threadId: 'thread-2',
+                        occurredAt: baseRecord.occurredAt + 2,
+                    },
+                ],
+                prices,
+            );
+            assert.strictEquals(await store.findLastAuthMethodKey('thread-1'), 'fallback');
+            assert.isUndefined(await store.findLastAuthMethodKey('thread-3'));
+        });
+    });
+});
+
 describe('fillThreadOrigins', () => {
     it('fills only the usage that has no origin, of the given threads', async () => {
         await withUsageStore(async ({store, prismaClient}) => {

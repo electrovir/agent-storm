@@ -21,6 +21,7 @@ import {claudePluginDir, claudePluginName} from '../agent-storm-skills.js';
 import {
     createClaudeProvider,
     findClaudeExecutable,
+    isConversationRefusal,
     listClaudeModels,
     parseClaudeModelName,
     waitForClaudeExecutable,
@@ -230,6 +231,21 @@ describe(waitForClaudeExecutable.name, () => {
             await waitForClaudeExecutable(join(tmpdir(), 'missing-claude-executable'), {
                 milliseconds: 100,
             }),
+        );
+    });
+});
+
+describe(isConversationRefusal.name, () => {
+    it("tells another organization's conversation from a refused login", () => {
+        assert.deepEquals(
+            [
+                "API Error: 403 This conversation can't be continued in this organization. Sign in to the other organization where it was used, use that organization's API key, or start a new conversation. If you've set an API key or token, it can override your sign-in.",
+                'Failed to authenticate. API Error: 401 Invalid authentication credentials',
+            ].map(isConversationRefusal),
+            [
+                true,
+                false,
+            ],
         );
     });
 });
