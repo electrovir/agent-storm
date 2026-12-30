@@ -531,8 +531,8 @@ type PluginLoad = Readonly<{
             | {
                   definition: PluginDefinition;
                   /**
-                   * The hash of the code that is running. A loaded plugin keeps running its old
-                   * code after its files change, so this can differ from the load's `contentHash`.
+                   * The hash of the code that is running. A loaded plugin keeps running its old code after
+                   * its files change, so this can differ from the load's `contentHash`.
                    */
                   runningContentHash: string;
                   problem?: undefined;
@@ -581,8 +581,8 @@ export function createPluginRegistry({
             /** Why an active plugin isn't running, by plugin id. */
             problems: Readonly<Record<string, string>>;
             /**
-             * Plugins approved again with new code after their old code already ran. Custom
-             * elements can't be redefined, so the new code runs from the window's next load.
+             * Plugins approved again with new code after their old code already ran. Custom elements
+             * can't be redefined, so the new code runs from the window's next load.
              */
             outdatedPluginIds: ReadonlyArray<string>;
             /** Each activity's state, keyed by activity id. */
@@ -941,7 +941,7 @@ export function createPluginRegistry({
             return;
         }
         const outdatedPluginIds: string[] = [];
-        const {plugins: runningPlugins, problems: collisionProblems} = dropCollisions(
+        const {plugins: eligiblePlugins, problems: collisionProblems} = dropCollisions(
             filterMap(
                 loaded,
                 ({definition, isOutdated, plugin}) => {
@@ -968,6 +968,10 @@ export function createPluginRegistry({
                 check.isDefined,
             ),
         );
+        const runningPlugins = reuseContributionList({
+            previous: observable.value.runningPlugins,
+            next: eligiblePlugins,
+        });
         const runningPluginsById = indexContributionsById(runningPlugins);
         const activitiesById = new Map<AnyActivityDefinition['id'], AnyActivityDefinition>();
         const panesById = new Map<AnyPaneDefinition['id'], AnyPaneDefinition>();
@@ -1035,7 +1039,8 @@ export function createPluginRegistry({
         });
         ensureActivityStates(runningPlugins);
         syncStarted(runningPluginsById);
-        const previousContributions = observable.value.contributions;
+        const previous = observable.value;
+        const previousContributions = previous.contributions;
         const unloadedIds: string[] = [];
         if (lazyDefinitions.size) {
             function collectUnloadedId(entry: Readonly<AnyActivityDefinition | AnyPaneDefinition>) {
@@ -1047,7 +1052,7 @@ export function createPluginRegistry({
             panesById.forEach(collectUnloadedId);
         }
         observable.setValue({
-            ...observable.value,
+            ...previous,
             response,
             isLoading: false,
             runningPlugins,
@@ -1056,6 +1061,32 @@ export function createPluginRegistry({
             pendingPanes,
             unloadedIds,
             contributions: {
+                ...(runningPlugins === previous.runningPlugins
+                    ? previousContributions
+                    : {
+                          paneGroupExtensions: reuseContributionList({
+                              previous: previousContributions.paneGroupExtensions,
+                              next: runningPlugins.flatMap(
+                                  (plugin) => plugin.paneGroupExtensions || emptyContributions,
+                              ),
+                          }),
+                          settingsSections: collectPluginSettingsSections(runningPlugins),
+                          onboardingSteps: runningPlugins.flatMap(
+                              (plugin) => plugin.onboardingSteps || emptyContributions,
+                          ),
+                          shortcutActions: runningPlugins.flatMap(
+                              (plugin) => plugin.shortcutActions || emptyContributions,
+                          ),
+                          notificationTypes: runningPlugins.flatMap(
+                              (plugin) => plugin.notificationTypes || emptyContributions,
+                          ),
+                          priorityReasonSources: runningPlugins.flatMap(
+                              (plugin) => plugin.priorityReasonSources || emptyContributions,
+                          ),
+                          folderMenuSources: runningPlugins.flatMap(
+                              (plugin) => plugin.folderMenuSources || emptyContributions,
+                          ),
+                      }),
                 activities: reuseContributionList({
                     previous: previousContributions.activities,
                     next: activities,
@@ -1064,28 +1095,6 @@ export function createPluginRegistry({
                     previous: previousContributions.panes,
                     next: [...panesById.values()],
                 }),
-                paneGroupExtensions: reuseContributionList({
-                    previous: previousContributions.paneGroupExtensions,
-                    next: runningPlugins.flatMap(
-                        (plugin) => plugin.paneGroupExtensions || emptyContributions,
-                    ),
-                }),
-                settingsSections: collectPluginSettingsSections(runningPlugins),
-                onboardingSteps: runningPlugins.flatMap(
-                    (plugin) => plugin.onboardingSteps || emptyContributions,
-                ),
-                shortcutActions: runningPlugins.flatMap(
-                    (plugin) => plugin.shortcutActions || emptyContributions,
-                ),
-                notificationTypes: runningPlugins.flatMap(
-                    (plugin) => plugin.notificationTypes || emptyContributions,
-                ),
-                priorityReasonSources: runningPlugins.flatMap(
-                    (plugin) => plugin.priorityReasonSources || emptyContributions,
-                ),
-                folderMenuSources: runningPlugins.flatMap(
-                    (plugin) => plugin.folderMenuSources || emptyContributions,
-                ),
             },
             problems: {
                 ...typedObjectFromEntries(

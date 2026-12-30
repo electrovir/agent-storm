@@ -15,7 +15,7 @@ import {
     type SelectFrom,
 } from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
-import {convertDuration, type AnyDuration} from 'date-vir';
+import {type AnyDuration} from 'date-vir';
 import {Observable} from 'element-vir';
 import {fetchApi} from './api-client.js';
 import {readLoginState} from './auth.js';
@@ -131,6 +131,10 @@ const updateCheckInterval = {
     milliseconds: 5 * 60_000,
 } as const satisfies AnyDuration;
 
+const folderPollInterval = {
+    milliseconds: 2000,
+} as const satisfies AnyDuration;
+
 /**
  * Polls the server's folder list, settings, and update status for the whole app, so every sidebar
  * and `vir-app` share one set of requests. The settings are only fetched again when the folder list
@@ -162,6 +166,7 @@ export function createFolderData() {
     const pendingSettings = new Map<string, Promise<FolderSettingsSnapshot>>();
     let startedRefreshCount = 0;
     let lastHandledRefresh = 0;
+    let lastRefreshStartedAt = 0;
     let isDestroyed = false;
 
     async function refreshUpdateStatus(checkedAtMs: number) {
@@ -235,6 +240,7 @@ export function createFolderData() {
             return;
         }
         const refreshNumber = ++startedRefreshCount;
+        lastRefreshStartedAt = performance.now();
         try {
             const listingRead = fetchApi(foldersEndpoint, HttpMethod.Get);
             const checkedAtMs = Date.now();
@@ -322,16 +328,28 @@ export function createFolderData() {
                     ? previous.folderInfo
                     : listing.folders.reduce((folderInfoByPath, folder, index) => {
                           const previousFolder = previousFoldersByPath?.get(folder.path);
+                          if (
+                              previousFolder &&
+                              ((hasCompletePreviousFolderInfo && index < firstChangedFolderIndex) ||
+                                  areSidebarValuesEqual({
+                                      previous: previousFolder,
+                                      next: folder,
+                                  }))
+                          ) {
+                              return folderInfoByPath.set(folder.path, previousFolder);
+                          }
                           return folderInfoByPath.set(
                               folder.path,
                               previousFolder &&
-                                  ((hasCompletePreviousFolderInfo &&
-                                      index < firstChangedFolderIndex) ||
-                                      areSidebarValuesEqual({
-                                          previous: previousFolder,
-                                          next: folder,
-                                      }))
-                                  ? previousFolder
+                                  folder.sessionStatuses.length &&
+                                  areSidebarValuesEqual({
+                                      previous: previousFolder.sessionStatuses,
+                                      next: folder.sessionStatuses,
+                                  })
+                                  ? {
+                                        ...folder,
+                                        sessionStatuses: previousFolder.sessionStatuses,
+                                    }
                                   : folder,
                           );
                       }, new Map<FolderInfo['path'], FolderInfo>());
@@ -356,20 +374,35 @@ export function createFolderData() {
         }
     }
 
-    void refresh();
-    const pollHandle = setInterval(
-        () => {
+    const pageDocument = check.isUndefined(globalThis.document) ? undefined : globalThis.document;
+    let pollHandle: ReturnType<typeof setInterval> | undefined;
+
+    function pollWhenVisible() {
+        /** Give a slow refresh another interval without letting a stuck request stop polling. */
+        if (
+            !pageDocument?.hidden &&
+            (lastHandledRefresh === startedRefreshCount ||
+                performance.now() - lastRefreshStartedAt >= 2 * folderPollInterval.milliseconds)
+        ) {
             void refresh();
-        },
-        convertDuration(
-            {
-                seconds: 2,
-            },
-            {
-                milliseconds: true,
-            },
-        ).milliseconds,
-    );
+        }
+    }
+
+    function updatePolling() {
+        clearInterval(pollHandle);
+        if (pageDocument?.hidden) {
+            pollHandle = undefined;
+            return;
+        }
+        pollHandle = setInterval(pollWhenVisible, folderPollInterval.milliseconds);
+        if (performance.now() - lastRefreshStartedAt >= folderPollInterval.milliseconds) {
+            pollWhenVisible();
+        }
+    }
+
+    void refresh();
+    updatePolling();
+    pageDocument?.addEventListener('visibilitychange', updatePolling);
 
     return Object.assign(observable, {
         refresh,
@@ -388,6 +421,7 @@ export function createFolderData() {
             /** A refresh can finish after its timer is cleared. */
             isDestroyed = true;
             clearInterval(pollHandle);
+            pageDocument?.removeEventListener('visibilitychange', updatePolling);
             destroyObservable();
         },
     });

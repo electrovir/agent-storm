@@ -3,14 +3,26 @@ import {assert, check} from '@augment-vir/assert';
 import {DeferredPromise} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {CommonWebSocketState, MockWebSocket} from '@rest-vir/api';
-import {defineShape} from 'object-shape-tester';
+import {createCustomShape} from 'object-shape-tester';
 import {parseUrl} from 'url-vir';
 import {client} from './api-client.js';
 import {createPluginApiClient} from './plugin-api-client.js';
 
 describe(createPluginApiClient.name, () => {
-    it('keeps delivering events and reconnecting when listeners fail', async () => {
-        const eventShape = defineShape('');
+    it('validates each shape once per event and keeps delivering when listeners fail', async () => {
+        const validatedMessages: string[] = [];
+        const fixtureEventShape = createCustomShape({
+            default: '',
+            name: 'fixturePluginEvent',
+            checkValue(value): value is string {
+                if (!check.isString(value)) {
+                    return false;
+                }
+                validatedMessages.push(value);
+                return true;
+            },
+        });
+        const eventShape = fixtureEventShape();
         const api = definePluginApi({
             pluginId: 'fixture',
             calls: {},
@@ -20,6 +32,12 @@ describe(createPluginApiClient.name, () => {
             },
         });
         const pluginClient = createPluginApiClient(api);
+        const alternateSchemaClient = createPluginApiClient({
+            ...api,
+            events: {
+                updated: fixtureEventShape(),
+            },
+        });
         const otherPluginClient = createPluginApiClient({
             ...api,
             pluginId: 'other-fixture',
@@ -126,11 +144,17 @@ describe(createPluginApiClient.name, () => {
             );
             await connected.promise;
             const socket = await opened.promise;
+            const previousValidations = validatedMessages.length;
             socket.sendFromHost({
                 pluginId: api.pluginId,
                 event: 'updated',
                 data: 'one',
             });
+            removers.push(
+                alternateSchemaClient.listen('updated', (data) => {
+                    messages.push(`Alternate ${data}`);
+                }),
+            );
             socket.sendFromHost({
                 pluginId: api.pluginId,
                 event: 'updated',
@@ -143,10 +167,16 @@ describe(createPluginApiClient.name, () => {
                 'First two',
                 'Second two',
                 'Added two',
+                'Alternate two',
             ]);
             await reported.promise;
             assert.isTrue(reports.some((body) => body.includes('Fixture listener threw.')));
             assert.isTrue(reports.some((body) => body.includes('Fixture listener rejected.')));
+            assert.deepEquals(validatedMessages.slice(previousValidations), [
+                'one',
+                'two',
+                'two',
+            ]);
 
             const reconnectAttempted = new DeferredPromise<void>();
             const reconnectOrder: string[] = [];

@@ -38,6 +38,65 @@ describe('localStorageClient', () => {
         assert.deepEquals(fileByFolder.read(), {});
         fileByFolder.clear();
     });
+    it('reuses validated string entries across edits and reads changes from other windows', () => {
+        const folder = '/repo';
+        const originalParse = JSON.parse;
+        let parseCount = 0;
+        fileByFolder.clear();
+        globalThis.localStorage.setItem(
+            fileByFolder.key,
+            JSON.stringify({
+                [folder]: 'initial draft',
+                '/other': 'other draft',
+            }),
+        );
+        const unsubscribe = fileByFolder.subscribe((folders) => {
+            folders[folder] = 'subscriber edit';
+        });
+        JSON.parse = (...args) => {
+            parseCount++;
+            const parsed: unknown = originalParse(...args);
+            return parsed;
+        };
+        try {
+            [
+                'first edit',
+                'second edit',
+                'third edit',
+            ].forEach((value) => {
+                fileByFolder.writeFolder({
+                    folder,
+                    value,
+                });
+                assert.strictEquals(fileByFolder.readFolder(folder), value);
+            });
+            const parsesAfterEdits = parseCount;
+
+            globalThis.localStorage.setItem(
+                fileByFolder.key,
+                JSON.stringify({
+                    [folder]: 'other window',
+                }),
+            );
+            assert.deepEquals(fileByFolder.read(), {
+                [folder]: 'other window',
+            });
+            assert.deepEquals(
+                {
+                    parsesAfterEdits,
+                    parsesAfterOtherWindow: parseCount,
+                },
+                {
+                    parsesAfterEdits: 1,
+                    parsesAfterOtherWindow: 2,
+                },
+            );
+        } finally {
+            JSON.parse = originalParse;
+            unsubscribe();
+            fileByFolder.clear();
+        }
+    });
     it('reads later browser writes and keeps returned selections independent', () => {
         const selections = defineFolderSetting({
             key: 'agent-storm:test:selections',

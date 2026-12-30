@@ -1,4 +1,8 @@
-import {type AppContext, defineAppElement} from '@agent-storm/core/frontend';
+import {
+    type AnyActivityDefinition,
+    type AppContext,
+    defineAppElement,
+} from '@agent-storm/core/frontend';
 import {assertWrap, check} from '@augment-vir/assert';
 import {filterMap} from '@augment-vir/common';
 import {queryThroughShadow} from '@augment-vir/web';
@@ -33,6 +37,46 @@ const closeTimersByDrawer = new WeakMap<HTMLDialogElement, ReturnType<typeof set
 /** Paired with `ViraSize.Large` so the tap target lands near Apple's recommended 44px. */
 const closeIcon = createSizedIcon(LucideXIcon, 24);
 const settingsIcon = createSizedIcon(LucideSettingsIcon, 24);
+const mountedSidebarsByVisitedIds = new WeakMap<
+    ReadonlySet<string>,
+    Readonly<{
+        activities: AppContext['activities'];
+        sidebars: ReadonlyArray<
+            Readonly<{
+                activity: AnyActivityDefinition;
+                sidebar: NonNullable<AnyActivityDefinition['sidebar']>;
+            }>
+        >;
+    }>
+>();
+
+function readMountedSidebars(
+    activities: AppContext['activities'],
+    shownActivityIds: ReadonlySet<string>,
+) {
+    const cached = mountedSidebarsByVisitedIds.get(shownActivityIds);
+    if (cached?.activities === activities) {
+        return cached.sidebars;
+    }
+    const sidebars = filterMap(
+        activities,
+        (activity) => {
+            const sidebar = activity.sidebar;
+            return sidebar && shownActivityIds.has(activity.id)
+                ? {
+                      activity,
+                      sidebar,
+                  }
+                : undefined;
+        },
+        check.isDefined,
+    );
+    mountedSidebarsByVisitedIds.set(shownActivityIds, {
+        activities,
+        sidebars,
+    });
+    return sidebars;
+}
 
 function findPanel(dialog: Readonly<HTMLDialogElement>) {
     return assertWrap.instanceOf(dialog.firstElementChild, HTMLElement);
@@ -228,9 +272,12 @@ export const VirMobileSidebar = defineAppElement<{
     `,
     render({inputs, state, updateState}) {
         const activityId = inputs.activityId;
-        if (!state.shownActivityIds.has(activityId)) {
+        const shownActivityIds = state.shownActivityIds.has(activityId)
+            ? state.shownActivityIds
+            : new Set(state.shownActivityIds).add(activityId);
+        if (shownActivityIds !== state.shownActivityIds) {
             updateState({
-                shownActivityIds: new Set(state.shownActivityIds).add(activityId),
+                shownActivityIds,
             });
         }
         const currentActivity = findActivityById(inputs.context.activities, activityId);
@@ -364,24 +411,10 @@ export const VirMobileSidebar = defineAppElement<{
                         isHorizontal: true,
                     })}></${VirMainTabs}>
                     ${repeat(
-                        filterMap(
-                            context.activities,
-                            (activity) => {
-                                const isCurrent = activity.id === activityId;
-                                const sidebar = activity.sidebar;
-                                return sidebar &&
-                                    (isCurrent || state.shownActivityIds.has(activity.id))
-                                    ? {
-                                          activity,
-                                          isCurrent,
-                                          sidebar,
-                                      }
-                                    : undefined;
-                            },
-                            check.isDefined,
-                        ),
+                        readMountedSidebars(context.activities, shownActivityIds),
                         ({activity}) => activity,
-                        ({activity, isCurrent, sidebar}) => {
+                        ({activity, sidebar}) => {
+                            const isCurrent = activity.id === activityId;
                             return html`
                                 <div class="sidebar" ?data-hidden=${!isCurrent}>
                                     ${sidebar.render({
@@ -400,10 +433,10 @@ export const VirMobileSidebar = defineAppElement<{
                                             },
                                         },
                                     })}
-                                    ${renderUpdateBanner({
-                                        screenSize: context.screenSize,
-                                        updateStatus: context.folderData.value.live?.updateStatus,
-                                    })}
+                                    ${renderUpdateBanner(
+                                        context.screenSize,
+                                        context.folderData.value.live?.updateStatus,
+                                    )}
                                 </div>
                             `;
                         },

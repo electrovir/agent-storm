@@ -91,6 +91,10 @@ describe(createFolderData.name, () => {
 
             dirty = true;
             await folderData.refresh();
+            assert.strictEquals(
+                folderData.value.folderInfo.get(folderPath)?.sessionStatuses,
+                original.sessionStatuses,
+            );
             assert.deepEquals(
                 {
                     live: folderData.value.folderInfo.get(folderPath)?.git.dirty,
@@ -109,10 +113,12 @@ describe(createFolderData.name, () => {
                     live: folderData.value.folderInfo.get(folderPath)?.sessionStatuses[0]?.status,
                     saved: localStorageClient.sidebarSnapshot.read()?.folders[0]?.sessionStatuses[0]
                         ?.status,
+                    previous: original.sessionStatuses[0]?.status,
                 },
                 {
                     live: PaneStatus.Busy,
                     saved: PaneStatus.Busy,
+                    previous: PaneStatus.Idle,
                 },
             );
         } finally {

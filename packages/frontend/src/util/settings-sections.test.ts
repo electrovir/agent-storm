@@ -141,4 +141,27 @@ describe(findSettingsPage.name, () => {
         const pages = listSettingsPages([], false);
         assert.strictEquals(findSettingsPage(pages, hosted.id), pages[0]);
     });
+    it('opens the first containing page when a later page shares its section id', () => {
+        const standalone = defineSettingsSection({
+            ...section,
+            name: 'hosted',
+        });
+        const pages = listSettingsPages(
+            [
+                hosted,
+                standalone,
+            ],
+            true,
+        );
+        assert.deepEquals(
+            {
+                standalonePage: pages.find(({id}) => id === standalone.id)?.id,
+                selectedPage: findSettingsPage(pages, standalone.id)?.id,
+            },
+            {
+                standalonePage: standalone.id,
+                selectedPage: SettingsSection.Ai,
+            },
+        );
+    });
 });

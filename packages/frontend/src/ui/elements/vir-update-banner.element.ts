@@ -12,7 +12,7 @@ import {
     sidebarTooltipOptions,
 } from '@agent-storm/core/frontend';
 import {waitUntil} from '@augment-vir/assert';
-import {extractErrorMessage, getOrSetFromMap} from '@augment-vir/common';
+import {extractErrorMessage, mapEnumToObject} from '@augment-vir/common';
 import {colorCss} from '@electrovir/color';
 import {HttpMethod} from '@rest-vir/api';
 import {css, guard, html, listen, nothing, type DirectiveOutput} from 'element-vir';
@@ -301,17 +301,19 @@ export const VirUpdateBanner = defineAppElement<{
     },
 });
 
-const bannersWithoutStatus = new Map<ScreenSize, DirectiveOutput>();
-const bannersByStatus = new WeakMap<Readonly<UpdateStatus>, typeof bannersWithoutStatus>();
+const missingUpdateStatus = {};
+const bannersByScreenSize = mapEnumToObject(
+    ScreenSize,
+    () => new WeakMap<Readonly<UpdateStatus> | typeof missingUpdateStatus, DirectiveOutput>(),
+);
 
-export function renderUpdateBanner({
-    screenSize,
-    updateStatus,
-}: Readonly<(typeof VirUpdateBanner)['InputsType']>) {
-    const banners = updateStatus
-        ? getOrSetFromMap(bannersByStatus, updateStatus, () => new Map())
-        : bannersWithoutStatus;
-    const cached = banners.get(screenSize);
+export function renderUpdateBanner(
+    screenSize: ScreenSize,
+    updateStatus: Readonly<UpdateStatus> | undefined,
+) {
+    const banners = bannersByScreenSize[screenSize];
+    const statusKey = updateStatus || missingUpdateStatus;
+    const cached = banners.get(statusKey);
     if (cached) {
         return cached;
     }
@@ -330,6 +332,6 @@ export function renderUpdateBanner({
             `;
         },
     );
-    banners.set(screenSize, banner);
+    banners.set(statusKey, banner);
     return banner;
 }

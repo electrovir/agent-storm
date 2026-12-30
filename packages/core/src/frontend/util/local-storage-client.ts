@@ -5,7 +5,7 @@ import {
     settingsShape,
     tabSelectionShape,
 } from '@agent-storm/common';
-import {checkWrap} from '@augment-vir/assert';
+import {check, checkWrap} from '@augment-vir/assert';
 import {clamp, omitObjectKeys, type PartialWithUndefined} from '@augment-vir/common';
 import {
     checkValidShape,
@@ -210,8 +210,10 @@ export function defineFolderSetting<const ValueShape>({
     type FolderValues = Partial<Record<string, ShapeInitType<ValueShape>>>;
     const cache: {
         snapshot: Readonly<{raw: string; values: FolderValues}> | undefined;
+        stringMapWrite: FolderValues | undefined;
     } = {
         snapshot: undefined,
+        stringMapWrite: undefined,
     };
     const setting = defineSetting<FolderValues>({
         key,
@@ -230,8 +232,20 @@ export function defineFolderSetting<const ValueShape>({
             return values;
         },
         serialize(value) {
+            const isStringMapWrite = cache.stringMapWrite === value;
+            cache.stringMapWrite = undefined;
             cache.snapshot = undefined;
-            return JSON.stringify(value);
+            const raw = JSON.stringify(value);
+            if (isStringMapWrite) {
+                cache.snapshot = {
+                    raw,
+                    /** Subscribers receive the original map and can change it. */
+                    values: {
+                        ...value,
+                    },
+                };
+            }
+            return raw;
         },
     });
 
@@ -258,7 +272,7 @@ export function defineFolderSetting<const ValueShape>({
         },
         writeFolder({folder, value}) {
             const values = readSnapshot();
-            setting.write(
+            const updated =
                 value == undefined
                     ? omitObjectKeys(values, [
                           folder,
@@ -266,8 +280,19 @@ export function defineFolderSetting<const ValueShape>({
                     : {
                           ...values,
                           [folder]: value,
-                      },
-            );
+                      };
+            /**
+             * Strings come back from JSON unchanged and a caller can't mutate them, so `serialize`
+             * can cache this map without parsing it.
+             */
+            if (
+                cache.snapshot?.values === values &&
+                check.isString(valueShape) &&
+                (value == undefined || check.isString(value))
+            ) {
+                cache.stringMapWrite = updated;
+            }
+            setting.write(updated);
         },
     };
 }

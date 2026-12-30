@@ -5,7 +5,7 @@ import {
     type AnySettingsSectionContribution,
     type SettingsPlacement,
 } from '@agent-storm/core/frontend';
-import {getObjectTypedEntries} from '@augment-vir/common';
+import {getObjectTypedEntries, getOrSetFromMap} from '@augment-vir/common';
 import {
     LucideBellIcon,
     LucideBotIcon,
@@ -296,17 +296,20 @@ export function listSettingsPages(
         ...pluginSections,
     ];
     /** A per-account section with no placement is reachable only through the Plugins page. */
-    const needsDirectory = pluginSections.some((section) => {
-        return section.isPerAccount && !section.coreSection && !section.navigation;
-    });
+    const needsDirectory =
+        !isAdmin &&
+        pluginSections.some((section) => {
+            return section.isPerAccount && !section.coreSection && !section.navigation;
+        });
     const visibleSectionsByPage = Map.groupBy(
-        sections.filter((section) => {
-            return (
-                isAdmin ||
-                section.isPerAccount ||
-                (section.id === SettingsSection.Plugins && needsDirectory)
-            );
-        }),
+        isAdmin
+            ? sections
+            : sections.filter((section) => {
+                  return (
+                      section.isPerAccount ||
+                      (section.id === SettingsSection.Plugins && needsDirectory)
+                  );
+              }),
         ({id, coreSection}) => {
             /** A core section hosted by another core section (Typography) belongs to the outer host. */
             return coreSection
@@ -344,11 +347,26 @@ export function listSettingsPages(
     return pages;
 }
 
+const settingsPageIndexByCatalog = new WeakMap<
+    ReadonlyArray<SettingsPage>,
+    ReadonlyMap<string, SettingsPage>
+>();
+
 /** Accepts a page id or any section id. Falls back to the first page when none match. */
 export function findSettingsPage(pages: ReadonlyArray<SettingsPage>, id: string) {
-    return (
-        pages.find(
-            (page) => page.id === id || page.sections.some((section) => section.id === id),
-        ) || pages[0]
-    );
+    const firstPage = pages[0];
+    if (firstPage?.id === id) {
+        return firstPage;
+    }
+    const byId = getOrSetFromMap(settingsPageIndexByCatalog, pages, () => {
+        const index = new Map<string, SettingsPage>();
+        pages.forEach((page) => {
+            getOrSetFromMap(index, page.id, () => page);
+            page.sections.forEach(({id}) => {
+                getOrSetFromMap(index, id, () => page);
+            });
+        });
+        return index;
+    });
+    return byId.get(id) || firstPage;
 }

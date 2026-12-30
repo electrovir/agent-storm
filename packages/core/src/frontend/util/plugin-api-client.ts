@@ -9,9 +9,9 @@ import {
 } from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
 import {extractErrorMessage, getOrSetFromMap, log, wait} from '@augment-vir/common';
-import {HttpMethod, type ClientWebSocket} from '@rest-vir/api';
+import {HttpMethod, type ClientWebSocket, type WebSocketHostMessageType} from '@rest-vir/api';
 import {type AnyDuration} from 'date-vir';
-import {assertValidShape} from 'object-shape-tester';
+import {assertValidShape, type Shape} from 'object-shape-tester';
 import {client, fetchApi} from './api-client.js';
 import {ensureLoggedIn} from './auth.js';
 import {reportClientError} from './client-error-log.js';
@@ -20,12 +20,13 @@ import {isDebugLogEnabled, logRequestTiming} from './debug-log.js';
 type PluginEventListener = Readonly<{
     pluginId: string;
     event: string;
+    shape: Shape;
     callback(data: unknown): void;
 }>;
 
 type PluginEventSubscribers = {
-    callbacks: Set<PluginEventListener['callback']>;
-    snapshot: ReadonlyArray<PluginEventListener['callback']> | undefined;
+    listeners: Set<PluginEventListener>;
+    snapshot: ReadonlyArray<PluginEventListener> | undefined;
 };
 
 type PluginEventsSocket = ClientWebSocket<typeof pluginEventsWebSocket>;
@@ -85,13 +86,21 @@ async function connectPluginEvents(): Promise<PluginEventsSocket | undefined> {
                     const subscribers = pluginEvents.listenersByPlugin
                         .get(message.pluginId)
                         ?.get(message.event);
-                    if (subscribers) {
-                        /** Listeners can change the subscriptions during delivery. */
-                        subscribers.snapshot ||= [...subscribers.callbacks];
-                        subscribers.snapshot.forEach((callback) => {
-                            callback(message.data);
-                        });
+                    if (!subscribers) {
+                        return;
                     }
+                    /** Listeners can change the subscriptions during delivery. */
+                    subscribers.snapshot ||= [...subscribers.listeners];
+                    const validationResults = new Map<Shape, boolean>();
+                    subscribers.snapshot.forEach(({shape, callback}) => {
+                        if (
+                            getOrSetFromMap(validationResults, shape, () => {
+                                return isValidPluginEvent(message, shape);
+                            })
+                        ) {
+                            runPluginListener(callback, message.data);
+                        }
+                    });
                 },
                 async close() {
                     if (!isCurrent()) {
@@ -153,19 +162,19 @@ async function replaceSilentSocket() {
     await (await silentSocket)?.close();
 }
 
-function addPluginEventListener({pluginId, event, callback}: PluginEventListener) {
+function addPluginEventListener(listener: PluginEventListener) {
     const listenersByEvent = getOrSetFromMap(
         pluginEvents.listenersByPlugin,
-        pluginId,
+        listener.pluginId,
         () => new Map(),
     );
-    const subscribers = getOrSetFromMap(listenersByEvent, event, () => {
+    const subscribers = getOrSetFromMap(listenersByEvent, listener.event, () => {
         return {
-            callbacks: new Set<PluginEventListener['callback']>(),
+            listeners: new Set<PluginEventListener>(),
             snapshot: undefined,
         };
     });
-    subscribers.callbacks.add(callback);
+    subscribers.listeners.add(listener);
     subscribers.snapshot = undefined;
     pluginEvents.socket ||= connectPluginEvents();
     pluginEvents.silenceCheckTimer ||= setInterval(() => {
@@ -173,16 +182,16 @@ function addPluginEventListener({pluginId, event, callback}: PluginEventListener
     }, pluginEventsHeartbeatInterval.milliseconds);
 }
 
-async function removePluginEventListener({pluginId, event, callback}: PluginEventListener) {
-    const listenersByEvent = pluginEvents.listenersByPlugin.get(pluginId);
+async function removePluginEventListener(listener: PluginEventListener) {
+    const listenersByEvent = pluginEvents.listenersByPlugin.get(listener.pluginId);
     if (listenersByEvent) {
-        const subscribers = listenersByEvent.get(event);
-        if (subscribers?.callbacks.delete(callback)) {
+        const subscribers = listenersByEvent.get(listener.event);
+        if (subscribers?.listeners.delete(listener)) {
             subscribers.snapshot = undefined;
-            if (!subscribers.callbacks.size) {
-                listenersByEvent.delete(event);
+            if (!subscribers.listeners.size) {
+                listenersByEvent.delete(listener.event);
                 if (!listenersByEvent.size) {
-                    pluginEvents.listenersByPlugin.delete(pluginId);
+                    pluginEvents.listenersByPlugin.delete(listener.pluginId);
                 }
             }
         }
@@ -200,6 +209,24 @@ async function removePluginEventListener({pluginId, event, callback}: PluginEven
     if (!pluginEvents.listenersByPlugin.size && pluginEvents.socket === socketPromise) {
         pluginEvents.socket = undefined;
         await socket?.close();
+    }
+}
+
+function isValidPluginEvent(
+    {pluginId, event, data}: Readonly<WebSocketHostMessageType<typeof pluginEventsWebSocket>>,
+    shape: Readonly<Shape>,
+) {
+    try {
+        assertValidShape(data, shape);
+        return true;
+    } catch (error) {
+        const message = `Dropped a malformed '${event}' event from '${pluginId}': ${extractErrorMessage(error)}`;
+        log.warning(message);
+        reportClientError({
+            error: new Error(message),
+            source: 'plugin events',
+        });
+        return false;
     }
 }
 
@@ -271,20 +298,8 @@ export function createPluginApiClient<const Api extends AnyPluginApiDefinition>(
             const listener: PluginEventListener = {
                 pluginId: api.pluginId,
                 event,
-                callback(data) {
-                    try {
-                        assertValidShape(data, api.events[event]);
-                    } catch (error) {
-                        const message = `Dropped a malformed '${event}' event from '${api.pluginId}': ${extractErrorMessage(error)}`;
-                        log.warning(message);
-                        reportClientError({
-                            error: new Error(message),
-                            source: 'plugin events',
-                        });
-                        return undefined;
-                    }
-                    runPluginListener(callback, data);
-                },
+                shape: api.events[event],
+                callback,
             };
             addPluginEventListener(listener);
             return () => removePluginEventListener(listener);

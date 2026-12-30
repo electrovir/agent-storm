@@ -414,6 +414,89 @@ describe(createFolderSessions.name, () => {
         }
     });
 
+    it('recovers a failed startup session read on a fresh folder poll', async () => {
+        const originalFetch = client.fetchOverride;
+        const startupResponse = new DeferredPromise<Response>();
+        const retryResponse = new DeferredPromise<Response>();
+        const folderListing = {
+            ...foldersEndpoint.requests[HttpMethod.Get].responses[HttpStatus.Ok].responseData
+                .default,
+        };
+        const startupPoll = {
+            sessionStatuses: [],
+            watchSessionId: '',
+            folderListing,
+        };
+        let reads = 0;
+        client.fetchOverride = (_url, _request, {path}) => {
+            assert.strictEquals(path, sessionListEndpoint.path);
+            return ++reads === 1 ? startupResponse.promise : retryResponse.promise;
+        };
+        const folderSessions = createFolderSessions({
+            folder: '/repo',
+        });
+        try {
+            await waitUntil(() => reads === 1);
+            folderSessions.sync(startupPoll);
+            await wait({
+                milliseconds: 1,
+            });
+            const readsDuringStartup = reads;
+
+            startupResponse.resolve(
+                Response.json('Session list temporarily unavailable.', {
+                    status: HttpStatus.ServiceUnavailable,
+                }),
+            );
+            await waitUntil(() => !!folderSessions.value.error);
+            folderSessions.sync(startupPoll);
+            await wait({
+                milliseconds: 1,
+            });
+            const readsAfterRedraw = reads;
+
+            const nextPoll = {
+                ...startupPoll,
+                folderListing: {
+                    ...folderListing,
+                },
+            };
+            folderSessions.sync(nextPoll);
+            folderSessions.sync(nextPoll);
+            await wait({
+                milliseconds: 1,
+            });
+            assert.deepEquals(
+                {
+                    readsDuringStartup,
+                    readsAfterRedraw,
+                    reads,
+                },
+                {
+                    readsDuringStartup: 1,
+                    readsAfterRedraw: 1,
+                    reads: 2,
+                },
+            );
+
+            retryResponse.resolve(Response.json(initialSessions));
+            await waitUntil(() => !!folderSessions.value.sessions);
+            assert.deepEquals(
+                selectFrom(folderSessions.value, {
+                    sessions: true,
+                    error: true,
+                }),
+                {
+                    sessions: initialSessions,
+                    error: undefined,
+                },
+            );
+        } finally {
+            folderSessions.destroy();
+            client.fetchOverride = originalFetch;
+        }
+    });
+
     it('retries failed session discovery on a new poll with the same cached statuses', async () => {
         const newSession = {
             id: 'discovered',

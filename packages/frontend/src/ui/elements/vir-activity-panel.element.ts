@@ -127,11 +127,10 @@ export const VirActivityPanel = defineAppElement<{
                                             state: activityState,
                                             route,
                                         })}
-                                        ${renderUpdateBanner({
-                                            screenSize: context.screenSize,
-                                            updateStatus:
-                                                context.folderData.value.live?.updateStatus,
-                                        })}
+                                        ${renderUpdateBanner(
+                                            context.screenSize,
+                                            context.folderData.value.live?.updateStatus,
+                                        )}
                                     </div>
                                 `}
                           ${content}

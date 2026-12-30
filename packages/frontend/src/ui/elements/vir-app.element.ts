@@ -446,17 +446,17 @@ export const VirApp = defineAppElement()({
             paneRestarts: state.paneRestarts,
             uiLayout: state.uiLayout,
             readPluginSettings(plugin) {
+                const folderData = state.folderData.value;
                 return resolvePluginSettings({
                     plugin,
-                    settings: (state.folderData.value.live || state.folderData.value.snapshot)
-                        ?.settings,
+                    settings: (folderData.live || folderData.snapshot)?.settings,
                 });
             },
             readShortcuts(action) {
+                const folderData = state.folderData.value;
                 return resolveShortcuts({
                     action,
-                    settings: (state.folderData.value.live || state.folderData.value.snapshot)
-                        ?.settings,
+                    settings: (folderData.live || folderData.snapshot)?.settings,
                 });
             },
             openSettings(target) {

@@ -149,6 +149,8 @@ export function createFolderSessions({
         },
     });
     const writeQueue = new PromiseQueue();
+    const startupPolls = new WeakSet<object>();
+    let isLoadingInitialSessions = false;
     /** Matching folder polls can reuse the same cached status array. */
     const discoverySnapshots = new WeakSet<object>();
 
@@ -258,13 +260,22 @@ export function createFolderSessions({
         );
     }
 
-    void applySessions(queueFolderSessionRead(folder), ++folderWide.updateOrder);
+    async function loadInitialSessions() {
+        isLoadingInitialSessions = true;
+        try {
+            await applySessions(queueFolderSessionRead(folder), ++folderWide.updateOrder);
+        } finally {
+            isLoadingInitialSessions = false;
+        }
+    }
+
+    void loadInitialSessions();
 
     return Object.assign(observable, {
         reportError,
         /** Picks up changes the server made on its own, like the AI a restarted tab launched with. */
         reload,
-        /** Reloads the list for a live session it's missing, and lists watch mode's current tab. */
+        /** Retries startup on a new folder poll and picks up newly live sessions and watch tabs. */
         sync({
             sessionStatuses,
             watchSessionId,
@@ -283,8 +294,15 @@ export function createFolderSessions({
                     });
                 }
             }
-            if (
-                !sessions ||
+            if (!sessions) {
+                if (folderListing && !startupPolls.has(folderListing)) {
+                    startupPolls.add(folderListing);
+                    if (!isLoadingInitialSessions) {
+                        void loadInitialSessions();
+                    }
+                }
+                return;
+            } else if (
                 !sessionStatuses.length ||
                 sessions.lastScannedStatuses === sessionStatuses
             ) {
