@@ -16,7 +16,8 @@
 
 import {perfTimingShape, TimedDebugLogEvent} from '@agent-storm/common';
 import {debugLogDir} from '@agent-storm/server/src/file-paths.js';
-import {getObjectTypedEntries, log} from '@augment-vir/common';
+import {check} from '@augment-vir/assert';
+import {awaitedBlockingMap, filterMap, getObjectTypedEntries, log} from '@augment-vir/common';
 import {parseArgs} from 'cli-vir';
 import {
     calculateRelativeDate,
@@ -86,28 +87,29 @@ async function readEntries({since, until}: Readonly<{since: string; until: strin
             return hour >= since.slice(0, 13) && hour <= until.slice(0, 13);
         })
         .toSorted();
-    const contents = await Promise.all(
-        fileNames.map(async (fileName) => await readFile(join(debugLogDir, fileName), 'utf8')),
-    );
-    return contents
-        .flatMap((content) => content.split('\n'))
-        .flatMap((line): TimedEntry[] => {
-            if (!line.trim()) {
-                return [];
-            }
-            try {
-                const parsed: unknown = JSON.parse(line);
-                return checkValidShape(parsed, timedEntryShape) &&
-                    parsed.at >= since &&
-                    parsed.at <= until
-                    ? [
-                          parsed,
-                      ]
-                    : [];
-            } catch {
-                return [];
-            }
-        });
+    const entriesByHour = await awaitedBlockingMap(fileNames, async (fileName) => {
+        const contents = await readFile(join(debugLogDir, fileName), 'utf8');
+        return filterMap(
+            contents.split('\n'),
+            (line) => {
+                if (!line.trim()) {
+                    return undefined;
+                }
+                try {
+                    const parsed: unknown = JSON.parse(line);
+                    return checkValidShape(parsed, timedEntryShape) &&
+                        parsed.at >= since &&
+                        parsed.at <= until
+                        ? parsed
+                        : undefined;
+                } catch {
+                    return undefined;
+                }
+            },
+            check.isDefined,
+        );
+    });
+    return entriesByHour.flat();
 }
 
 function readPercentile(sortedValues: ReadonlyArray<number>, fraction: number) {
