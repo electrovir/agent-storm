@@ -16,28 +16,16 @@ import {
     type ModelDefaults,
 } from './model-default-settings.js';
 
-/** The folder whose default applies to `path`: its repo, for a worktree. */
-export function findModelDefaultsFolder({
-    context,
-    path,
-}: Readonly<{
-    context: SelectFrom<AppContext, {folderData: true}>;
-    path: string;
-}>) {
-    return context.folderData.value.folderInfo.get(path)?.parentRepoPath || path;
-}
-
 const modelDefaultsBySettings = new WeakMap<Readonly<Settings>, ModelDefaults>();
 
 /** The folder's default, else the global one. */
 export function resolveModelDefault({
-    context,
+    settings,
     folder,
 }: Readonly<{
-    context: SelectFrom<AppContext, {folderData: true}>;
+    settings: Readonly<Settings> | undefined;
     folder: string;
 }>) {
-    const settings = (context.folderData.value.live || context.folderData.value.snapshot)?.settings;
     if (!settings) {
         return undefined;
     }

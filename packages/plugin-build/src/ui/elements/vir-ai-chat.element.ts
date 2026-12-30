@@ -99,7 +99,6 @@ import {
 } from '../../util/message-attachments.js';
 import {
     fillMissingModelDefaults,
-    findModelDefaultsFolder,
     resolveModelDefault,
     saveFolderAuthDefault,
     saveFolderModelDefault,
@@ -1254,11 +1253,10 @@ export const VirAiChat = defineAppElement<{
               ? threadStatusDisplays[state.thread.status]
               : undefined;
         const cwd = state.thread?.cwd || inputs.repoPath;
-        const cwdFolderInfo = inputs.context.folderData.value.folderInfo.get(cwd);
+        const folderData = inputs.context.folderData.value;
+        const cwdFolderInfo = folderData.folderInfo.get(cwd);
         const branch = state.thread?.worktreeBranch || cwdFolderInfo?.branch;
-        const settings = (
-            inputs.context.folderData.value.live || inputs.context.folderData.value.snapshot
-        )?.settings;
+        const settings = (folderData.live || folderData.snapshot)?.settings;
         const canCreateWorktree =
             !inputs.isReviewFolder &&
             !!(
@@ -1280,15 +1278,15 @@ export const VirAiChat = defineAppElement<{
                 : readInitialQuestionDraft(questionRequest, state.questionDraft)
             : undefined;
         const activeAnswer = questionDraft?.answers[questionDraft.questionIndex];
-        const modelDefaultsFolder = findModelDefaultsFolder({
-            context: inputs.context,
-            path: state.thread?.repoPath || inputs.repoPath,
-        });
+        const projectPath = state.thread?.repoPath || inputs.repoPath;
+        const modelDefaultsFolder =
+            (projectPath === cwd ? cwdFolderInfo : folderData.folderInfo.get(projectPath))
+                ?.parentRepoPath || projectPath;
         const modelDefault =
             state.modelSelection || (!isDraft && state.thread)
                 ? undefined
                 : resolveModelDefault({
-                      context: inputs.context,
+                      settings,
                       folder: modelDefaultsFolder,
                   });
         const draftSelection: ModelSelection = state.modelSelection || {
@@ -2489,7 +2487,6 @@ export const VirAiChat = defineAppElement<{
 
         const settingsFileButton = folderSettings?.button;
 
-        const projectPath = state.thread?.repoPath || inputs.repoPath;
         const projectName = projectPath ? findPathName(projectPath) : '';
         const isMobile = inputs.context.screenSize === ScreenSize.Mobile;
 

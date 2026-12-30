@@ -174,88 +174,61 @@ describe(resolveModelDefault.name, () => {
         effort: ReasoningEffort.High,
     };
 
-    function createContext(globalModel: ModelDefault | undefined) {
-        const folderData = createFolderData();
-        folderData.setValue({
-            ...folderData.value,
-            snapshot: {
-                folders: [],
-                repos: [],
-                settings: writeModelDefaults({
-                    settings: defaultSettings,
-                    defaults: {
-                        global: globalModel,
-                        folders: {
-                            [folder]: folderDefault,
-                        },
-                        origins: undefined,
-                    },
-                }),
+    function createSettings(globalModel: ModelDefault) {
+        return writeModelDefaults({
+            settings: defaultSettings,
+            defaults: {
+                global: globalModel,
+                folders: {
+                    [folder]: folderDefault,
+                },
+                origins: undefined,
             },
         });
-        return folderData;
     }
 
     it('is undefined without settings', () => {
-        const folderData = createFolderData();
         assert.isUndefined(
             resolveModelDefault({
-                context: {
-                    folderData,
-                },
+                settings: undefined,
                 folder,
             }),
         );
-        folderData.destroy();
     });
 
     it('prefers the folder default over the global one', () => {
-        const folderData = createContext(globalDefault);
+        const settings = createSettings(globalDefault);
         assert.deepEquals(
             resolveModelDefault({
-                context: {
-                    folderData,
-                },
+                settings,
                 folder,
             }),
             folderDefault,
         );
         assert.deepEquals(
             resolveModelDefault({
-                context: {
-                    folderData,
-                },
+                settings,
                 folder: '/repos/other',
             }),
             globalDefault,
         );
-        folderData.destroy();
     });
 
     it('resolves a new settings object to its new default', () => {
-        const folderData = createContext(globalDefault);
-        const context = {
-            folderData,
-        };
         resolveModelDefault({
-            context,
+            settings: createSettings(globalDefault),
             folder: '/repos/other',
         });
         const nextGlobal: ModelDefault = {
             ...globalDefault,
             model: 'claude-sonnet-5',
         };
-        folderData.setValue({
-            ...folderData.value,
-            snapshot: createContext(nextGlobal).value.snapshot,
-        });
         assert.deepEquals(
             resolveModelDefault({
-                context,
+                settings: createSettings(nextGlobal),
                 folder: '/repos/other',
             }),
             nextGlobal,
         );
-        folderData.destroy();
     });
 });

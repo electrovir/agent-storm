@@ -1,14 +1,16 @@
-import {defineAppElement, isAdminLoggedIn} from '@agent-storm/core/frontend';
+import {settingsEndpoint} from '@agent-storm/common';
+import {defineAppElement, fetchApi, isAdminLoggedIn} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {
     extractErrorMessage,
-    filterMap,
     getEnumValues,
     getOrSetFromMap,
+    PromiseQueue,
     type PartialWithUndefined,
     type SelectFrom,
 } from '@augment-vir/common';
 import {extractEventTarget} from '@augment-vir/web';
+import {HttpMethod} from '@rest-vir/api';
 import {asyncProp, css, defineElementEvent, guard, html, listen, nothing} from 'element-vir';
 import {
     createSizedIcon,
@@ -17,10 +19,12 @@ import {
     LucidePencilIcon,
     LucidePlusIcon,
     LucideSearchIcon,
+    LucideStarIcon,
     LucideZapIcon,
     tooltip,
     viraFormCssVars,
     ViraIcon,
+    viraIconCssVars,
     ViraMenuItem,
     viraShadows,
     viraThemeByKeys,
@@ -41,11 +45,13 @@ import {
 import {filterUsableAuthMethods, findLoginAuthMethod} from '../../util/auth-default-settings.js';
 import {
     buildClient,
+    buildModelListings,
     listenToAuthMethods,
     listenToCliUpdates,
     listenToCustomProviders,
     listenToSpeedTierProblems,
 } from '../../util/build-client.js';
+import {readFavoriteModels, writeFavoriteModel} from '../../util/favorite-model-settings.js';
 import {indexFirstById} from '../../util/index-first-by-id.js';
 import {findListedModel, readPickedModelId} from '../../util/provider-model.js';
 import {readEffectiveEffort, reasoningEffortLabels} from '../../util/reasoning-effort.js';
@@ -88,6 +94,7 @@ const zapIcon = createSizedIcon(LucideZapIcon, 14);
 const downloadIcon = createSizedIcon(LucideDownloadIcon, 14);
 const loaderIcon = createSizedIcon(LoaderAnimated24Icon, 14);
 const pencilIcon = createSizedIcon(LucidePencilIcon, 14);
+const starIcon = createSizedIcon(LucideStarIcon, 14);
 const plusIcon = createSizedIcon(LucidePlusIcon, 20);
 
 const selectedMenuItem = ViraMenuItem.assign({
@@ -164,7 +171,7 @@ function readProviderLabel(
 
 async function readModelListing(read: ModelRead) {
     try {
-        const {models} = await buildClient.call('listModels', read);
+        const {models} = await buildModelListings.read(read);
         return {
             ...read,
             list: {
@@ -317,51 +324,78 @@ const browseRowsByList = new WeakMap<
     Readonly<
         ModelSource & {
             showsOlderModels: boolean;
+            favoriteModels: ReadonlyArray<string>;
             rows: ReadonlyArray<PickerRow>;
-            currentRowCount: number;
+            alwaysShownRowCount: number;
         }
     >
 >();
 
 const emptyBrowseRows = {
     rows: [],
-    currentRowCount: 0,
+    alwaysShownRowCount: 0,
 };
 
-function readBrowseRows(
-    models: ReadonlyArray<Readonly<ProviderModel>>,
-    source: Readonly<ModelSource>,
-    showsOlderModels: boolean,
-) {
+/** An older model the user didn't star, which only shows once older models are shown. */
+function isHiddenOlderRow(row: Readonly<PickerRow>, favoriteModels: ReadonlyArray<string>) {
+    return row.model.isLegacy && !favoriteModels.includes(row.key);
+}
+
+/** Lists starred older models with the current ones, ahead of the "Show older models" toggle. */
+function readBrowseRows({
+    models,
+    source,
+    showsOlderModels,
+    favoriteModels,
+}: Readonly<{
+    models: ReadonlyArray<Readonly<ProviderModel>>;
+    source: Readonly<ModelSource>;
+    showsOlderModels: boolean;
+    favoriteModels: ReadonlyArray<string>;
+}>) {
     const cached = browseRowsByList.get(models);
     if (
         cached?.provider === source.provider &&
         cached.customProviderId === source.customProviderId &&
-        cached.showsOlderModels === showsOlderModels
+        cached.showsOlderModels === showsOlderModels &&
+        cached.favoriteModels === favoriteModels
     ) {
         return cached;
     }
-    /** Tallies the current models in the same pass that builds the rows, since this runs per render. */
-    let currentRowCount = 0;
-    const rows = filterMap(
-        models,
-        (model) => {
-            if (!model.isLegacy) {
-                currentRowCount++;
-            }
-            return model.isLegacy && !showsOlderModels ? undefined : toPickerRow(source, model);
-        },
-        check.isDefined,
-    );
+    const allRows = models.map((model) => toPickerRow(source, model));
+    const alwaysShownRows = allRows.filter((row) => !isHiddenOlderRow(row, favoriteModels));
     const browseRows = {
         provider: source.provider,
         customProviderId: source.customProviderId,
         showsOlderModels,
-        rows,
-        currentRowCount,
+        favoriteModels,
+        rows: showsOlderModels
+            ? [
+                  ...alwaysShownRows,
+                  ...allRows.filter((row) => isHiddenOlderRow(row, favoriteModels)),
+              ]
+            : alwaysShownRows,
+        alwaysShownRowCount: alwaysShownRows.length,
     };
     browseRowsByList.set(models, browseRows);
     return browseRows;
+}
+
+/** Each save writes every plugin setting back, so it must not read before the last one wrote. */
+const favoriteSaves = new PromiseQueue();
+
+async function saveFavoriteModel(change: Readonly<{rowKey: string; isFavorite: boolean}>) {
+    const settings = writeFavoriteModel({
+        /** Starts from the server's latest, so stars from another browser stay. */
+        settings: await fetchApi(settingsEndpoint, HttpMethod.Get),
+        ...change,
+    });
+    await fetchApi(settingsEndpoint, HttpMethod.Patch, {
+        requestData: {
+            accountPluginSettings: settings.accountPluginSettings,
+        },
+    });
+    return settings;
 }
 
 /**
@@ -389,8 +423,8 @@ export const VirAiChatModelPicker = defineAppElement<
         speedTier: string | undefined;
         isUltracodeEnabled: boolean;
         /**
-         * The auth method ids the thread tries on each provider, as `listAuthMethodCandidates`
-         * lists them.
+         * The auth method ids the thread tries on each provider, as `listAuthMethodCandidates` lists
+         * them.
          */
         authCandidateIds: Readonly<Record<AiProvider, ReadonlyArray<string | undefined>>>;
         /** As the auth picker's. */
@@ -412,6 +446,7 @@ export const VirAiChatModelPicker = defineAppElement<
     state() {
         return {
             isOpen: false,
+            hasOpened: false,
             query: '',
             /** Unset for the picked model's source. */
             railSource: undefined as ModelSource | undefined,
@@ -426,6 +461,8 @@ export const VirAiChatModelPicker = defineAppElement<
             customProviders: undefined as ReadonlyArray<ListedCustomProvider> | undefined,
             highlightedIndex: 0,
             showsOlderModels: false,
+            /** Row keys of the models the user starred, loaded each time the picker opens. */
+            favoriteModels: [] as ReadonlyArray<string>,
             /** The effort row the keyboard is on. Undefined while it is on the model rows. */
             effortIndex: undefined as number | undefined,
             menuControls: undefined as ChipMenuControls | undefined,
@@ -460,6 +497,7 @@ export const VirAiChatModelPicker = defineAppElement<
     },
     init({inputs, state, updateState}) {
         function readModelsAgain() {
+            buildModelListings.invalidate();
             updateState({
                 modelReadCount: state.modelReadCount + 1,
             });
@@ -482,11 +520,14 @@ export const VirAiChatModelPicker = defineAppElement<
                 }),
                 listenToCustomProviders({
                     onList({customProviders}) {
+                        const hasProviderCatalog = state.customProviders != undefined;
                         updateState({
                             customProviders,
                         });
                         /** An edited provider lists other models for the same auth method. */
-                        readModelsAgain();
+                        if (hasProviderCatalog) {
+                            readModelsAgain();
+                        }
                     },
                 }),
                 buildClient.listen('modelsChanged', readModelsAgain),
@@ -506,6 +547,7 @@ export const VirAiChatModelPicker = defineAppElement<
         });
     },
     cleanup({state}) {
+        buildModelListings.invalidate();
         void Promise.all(state.removers.map(async (remove) => await remove()));
     },
     styles() {
@@ -741,9 +783,64 @@ export const VirAiChatModelPicker = defineAppElement<
                     background-color: ${viraFormCssVars['vira-form-selection-hover-color'].value};
                 }
 
+                /**
+                 * One wrapper for the label and star: ViraMenuItem's slot is a block, and a click
+                 * on its row also clicks every other slotted element.
+                 */
+                & .option-row {
+                    display: flex;
+                    align-items: center;
+                    gap: 6px;
+                    min-width: 0;
+                }
+
+                & .option-label {
+                    flex-grow: 1;
+                    min-width: 0;
+                    overflow: hidden;
+                    text-overflow: ellipsis;
+                }
+
                 & .option-provider {
                     margin-left: 6px;
                     color: ${faintColor};
+                }
+
+                & .favorite-button {
+                    display: flex;
+                    align-items: center;
+                    justify-content: center;
+                    flex-shrink: 0;
+                    width: 20px;
+                    height: 20px;
+                    border-radius: 4px;
+                    color: ${faintColor};
+                    visibility: hidden;
+
+                    &:hover {
+                        color: ${textColor};
+                    }
+
+                    &.favorite {
+                        visibility: visible;
+                        color: ${textColor};
+                        ${viraIconCssVars['vira-icon-fill-color'].name}: currentColor;
+                    }
+
+                    & ${ViraIcon} {
+                        color: inherit;
+                    }
+                }
+
+                &:hover .favorite-button,
+                &[data-highlighted] .favorite-button {
+                    visibility: visible;
+                }
+
+                @media (hover: none) {
+                    & .favorite-button {
+                        visibility: visible;
+                    }
                 }
 
                 &.older-toggle {
@@ -891,7 +988,10 @@ export const VirAiChatModelPicker = defineAppElement<
         }
         if (authMethods) {
             state.modelRead.update({
-                reads: sources.flatMap((source) => toModelRead(source) || []),
+                reads: (state.hasOpened
+                    ? sources
+                    : sourcesByKey.get(toSourceKey(inputs)) || []
+                ).flatMap((source) => toModelRead(source) || []),
                 readCount: state.modelReadCount,
             });
         }
@@ -931,8 +1031,13 @@ export const VirAiChatModelPicker = defineAppElement<
         const showsModelRows = state.isOpen && !state.customProviderForm;
         const activeList = showsModelRows && !query ? findModelList(activeSource) : undefined;
         const activeModels = activeList && 'models' in activeList ? activeList.models : undefined;
-        const {rows: browseRows, currentRowCount} = activeModels?.length
-            ? readBrowseRows(activeModels, activeSource, state.showsOlderModels)
+        const {rows: browseRows, alwaysShownRowCount} = activeModels?.length
+            ? readBrowseRows({
+                  models: activeModels,
+                  source: activeSource,
+                  showsOlderModels: state.showsOlderModels,
+                  favoriteModels: state.favoriteModels,
+              })
             : emptyBrowseRows;
         const rows =
             showsModelRows && query
@@ -942,7 +1047,7 @@ export const VirAiChatModelPicker = defineAppElement<
                   )
                 : browseRows;
         /** Search always includes older models, so the toggle only shows while browsing. */
-        const hasOlderToggle = currentRowCount < (activeModels?.length || 0);
+        const hasOlderToggle = alwaysShownRowCount < (activeModels?.length || 0);
         /** The older-models toggle trails the rows, so it takes the index after the last row. */
         const highlightCount = rows.length + (hasOlderToggle ? 1 : 0);
         function findSelectedRow() {
@@ -1033,7 +1138,7 @@ export const VirAiChatModelPicker = defineAppElement<
         function toggleOlderModels() {
             updateState({
                 showsOlderModels: !state.showsOlderModels,
-                highlightedIndex: currentRowCount,
+                highlightedIndex: alwaysShownRowCount,
                 effortIndex: undefined,
             });
             focusSearch();
@@ -1277,6 +1382,40 @@ export const VirAiChatModelPicker = defineAppElement<
             }
         }
 
+        function renderFavoriteButton(row: PickerRow) {
+            const isFavorite = state.favoriteModels.includes(row.key);
+            return html`
+                <button
+                    type="button"
+                    tabindex="-1"
+                    class=${isFavorite ? 'favorite-button favorite' : 'favorite-button'}
+                    aria-label=${isFavorite
+                        ? `Remove star from ${row.model.name}`
+                        : `Star ${row.model.name}`}
+                    aria-pressed=${isFavorite}
+                    ${listen('click', async (event) => {
+                        /** Keeps the row under the star from picking its model. */
+                        event.stopPropagation();
+                        focusSearch();
+                        updateState({
+                            favoriteModels: readFavoriteModels(
+                                await favoriteSaves.add(() => {
+                                    return saveFavoriteModel({
+                                        rowKey: row.key,
+                                        isFavorite: !isFavorite,
+                                    });
+                                }),
+                            ),
+                        });
+                    })}
+                >
+                    <${ViraIcon.assign({
+                        icon: starIcon,
+                    })}></${ViraIcon}>
+                </button>
+            `;
+        }
+
         /** The models column, and the efforts column when the model has efforts. */
         function renderModelColumns() {
             return html`
@@ -1380,18 +1519,23 @@ export const VirAiChatModelPicker = defineAppElement<
                                                   highlightRow(index);
                                               })}
                                           >
-                                              ${row.model.name}${query
-                                                  ? html`
-                                                        <span class="option-provider">
-                                                            ${readProviderLabel(
-                                                                row.provider,
-                                                                findCustomProvider(
-                                                                    row.customProviderId,
-                                                                ),
-                                                            )}
-                                                        </span>
-                                                    `
-                                                  : nothing}
+                                              <span class="option-row">
+                                                  <span class="option-label">
+                                                      ${row.model.name}${query
+                                                          ? html`
+                                                                <span class="option-provider">
+                                                                    ${readProviderLabel(
+                                                                        row.provider,
+                                                                        findCustomProvider(
+                                                                            row.customProviderId,
+                                                                        ),
+                                                                    )}
+                                                                </span>
+                                                            `
+                                                          : nothing}
+                                                  </span>
+                                                  ${renderFavoriteButton(row)}
+                                              </span>
                                           </${ViraMenuItem}>
                                       `;
                                   })}
@@ -1458,8 +1602,8 @@ export const VirAiChatModelPicker = defineAppElement<
                 menuTitle: 'Model',
                 /**
                  * Forced open while the custom provider form shows, so a click outside, Escape, or
-                 * switching apps to copy an API key doesn't throw away what was typed. Its buttons
-                 * and the rail leave it.
+                 * switching apps to copy an API key doesn't throw away what was typed. Its buttons and
+                 * the rail leave it.
                  */
                 isForcedOpen: !!state.customProviderForm,
                 useInsideFocus: true,
@@ -1470,19 +1614,26 @@ export const VirAiChatModelPicker = defineAppElement<
                         menuControls: event.detail,
                     });
                 })}
-                ${listen(VirAiChatChipMenu.events.openChange, (event) => {
+                ${listen(VirAiChatChipMenu.events.openChange, async (event) => {
                     updateState({
                         isOpen: event.detail,
+                        hasOpened: state.hasOpened || event.detail,
                         query: '',
                         railSource: undefined,
                         customProviderForm: undefined,
                         highlightedIndex: 0,
-                        showsOlderModels: !!selectedRow?.model.isLegacy,
+                        showsOlderModels:
+                            !!selectedRow && isHiddenOlderRow(selectedRow, state.favoriteModels),
                         effortIndex: undefined,
                         checkProblem: undefined,
                     });
                     if (event.detail) {
                         focusSearch();
+                        updateState({
+                            favoriteModels: readFavoriteModels(
+                                await fetchApi(settingsEndpoint, HttpMethod.Get),
+                            ),
+                        });
                     }
                 })}
             >
@@ -1564,7 +1715,10 @@ export const VirAiChatModelPicker = defineAppElement<
                                                               !!selectedRow &&
                                                               toSourceKey(selectedRow) ===
                                                                   toSourceKey(source) &&
-                                                              selectedRow.model.isLegacy,
+                                                              isHiddenOlderRow(
+                                                                  selectedRow,
+                                                                  state.favoriteModels,
+                                                              ),
                                                           effortIndex: undefined,
                                                       });
                                                       focusSearch();
