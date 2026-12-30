@@ -7,7 +7,7 @@ import {
     type PerfTiming,
 } from '@agent-storm/common';
 import {assertWrap, check} from '@augment-vir/assert';
-import {PromiseQueue, type SelectFrom} from '@augment-vir/common';
+import {type SelectFrom} from '@augment-vir/common';
 import {
     hasErrorCode,
     setGhCallLogger,
@@ -18,7 +18,7 @@ import {
 } from 'agent-storm-util';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {type FastifyInstance, type FastifyRequest} from 'fastify';
-import {appendFile, mkdir, readdir, rm, stat} from 'node:fs/promises';
+import {appendFile, mkdir, open, readdir, rm, stat, type FileHandle} from 'node:fs/promises';
 import {join} from 'node:path';
 import {debugLogDir} from './file-paths.js';
 import {loadSettings, readSettingsRevision} from './settings.js';
@@ -32,16 +32,26 @@ const pruneInterval = {
 } as const satisfies AnyDuration;
 
 const formatDebugLogTime = createLogTimestampFormatter();
-
-/** Node appends large batches in chunks, so overlapping writes can break a JSON line. */
-const debugLogWrites = new PromiseQueue();
+const maxCombinedAppendLength = 256 * 1024;
 
 const tracking: {
     lastPrunedAt: number;
     logFile: Readonly<{hour: number; path: string}> | undefined;
+    /** Shared across queued writes to the same log file, then closed when the queue drains. */
+    openFile: Readonly<{path: string; handle: FileHandle}> | undefined;
+    /** Node appends large batches in chunks, so overlapping writes can break a JSON line. */
+    pendingWrite:
+        | {
+              promise: Promise<void>;
+              /** Other uploads to this path can join until the append starts. */
+              waitingBatch: {path: string; contents: string} | undefined;
+          }
+        | undefined;
 } = {
     lastPrunedAt: 0,
     logFile: undefined,
+    openFile: undefined,
+    pendingWrite: undefined,
 };
 /** Spans listed per entry, the ones that took the most time. */
 const listedSpanCount = 12;
@@ -79,6 +89,32 @@ async function pruneExpiredDebugLogs(now: number) {
     );
 }
 
+function closeDebugLogFile() {
+    const openFile = tracking.openFile;
+    tracking.openFile = undefined;
+    return openFile?.handle.close().catch(() => undefined);
+}
+
+async function openDebugLogFile(path: string) {
+    if (tracking.openFile) {
+        await closeDebugLogFile();
+    }
+    const handle = await open(path, 'a').catch(async (error: unknown) => {
+        if (!hasErrorCode(error, 'ENOENT')) {
+            throw error;
+        }
+        await mkdir(debugLogDir, {
+            recursive: true,
+        });
+        return await open(path, 'a');
+    });
+    tracking.openFile = {
+        path,
+        handle,
+    };
+    return handle;
+}
+
 /**
  * Appends a window's batch of entries to the current hour's file. Failures are swallowed: debug
  * logging that throws would add a second bug to the one being traced.
@@ -108,19 +144,49 @@ export async function appendDebugLog({
                 ...entry,
             })}\n`;
         }, '');
-        await debugLogWrites.add(async () => {
-            try {
-                await appendFile(logFile.path, contents);
-            } catch (error) {
-                if (!hasErrorCode(error, 'ENOENT')) {
-                    throw error;
-                }
-                await mkdir(debugLogDir, {
-                    recursive: true,
-                });
-                await appendFile(logFile.path, contents);
+        const previousWrite = tracking.pendingWrite;
+        if (
+            previousWrite?.waitingBatch?.path === logFile.path &&
+            previousWrite.waitingBatch.contents.length + contents.length <= maxCombinedAppendLength
+        ) {
+            previousWrite.waitingBatch.contents += contents;
+            await previousWrite.promise;
+            return;
+        }
+        const batch = {
+            path: logFile.path,
+            contents,
+        };
+        async function writeBatch() {
+            if (tracking.pendingWrite?.waitingBatch === batch) {
+                tracking.pendingWrite.waitingBatch = undefined;
             }
-        });
+            const handle =
+                tracking.openFile?.path === batch.path
+                    ? tracking.openFile.handle
+                    : await openDebugLogFile(batch.path);
+            try {
+                await appendFile(handle, batch.contents);
+            } catch (error) {
+                await closeDebugLogFile();
+                throw error;
+            }
+        }
+        const nextWrite = {
+            promise: previousWrite
+                ? previousWrite.promise.then(writeBatch, writeBatch)
+                : writeBatch(),
+            waitingBatch: previousWrite ? batch : undefined,
+        };
+        tracking.pendingWrite = nextWrite;
+        try {
+            await nextWrite.promise;
+        } finally {
+            if (tracking.pendingWrite === nextWrite) {
+                tracking.pendingWrite = undefined;
+                void closeDebugLogFile();
+            }
+        }
         void pruneDebugLogs()?.catch(() => undefined);
     } catch {
         /* ignore debug log failures */
@@ -373,8 +439,8 @@ export function startRequestDebugLog(
 export function startGhCallDebugLog() {
     setGhCallLogger({
         isEnabled: isDebugLogEnabled,
-        async log({args, ...call}) {
-            await appendDebugLog({
+        log({args, ...call}) {
+            void appendDebugLog({
                 windowId: 'server',
                 pageUrl: '',
                 entries: [

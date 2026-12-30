@@ -4,12 +4,27 @@ import {
     TimedDebugLogEvent,
     type clientDebugLogRequestShape,
 } from '@agent-storm/common';
-import {randomString, wrapInTry} from '@augment-vir/common';
+import {randomString, wrapInTry, wrapPromiseInTimeout} from '@augment-vir/common';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {checkValidShape, defineShape} from 'object-shape-tester';
 
 const windowId = randomString(8);
 const formatDebugLogTime = createLogTimestampFormatter();
+const debugLogUploadInterval = {
+    milliseconds: 500,
+} as const satisfies AnyDuration;
+const maxCombinedUploadLength = 256 * 1024;
+
+type RequestTiming = {
+    name: string;
+    startedAt: number;
+    respondedAt: number;
+};
+
+type RequestTimingBatch = {
+    timings: RequestTiming[];
+    frame: number;
+};
 
 /** Mutated in place: entries collect here between sends. */
 const pending: {
@@ -18,14 +33,10 @@ const pending: {
         event: string;
         details: unknown;
     }>;
-    requestTimings: Array<
-        Readonly<{
-            name: string;
-            startedAt: number;
-            respondedAt: number;
-        }>
-    >;
+    firstFrameBatch: RequestTimingBatch | undefined;
+    secondFrameBatch: RequestTimingBatch | undefined;
     isSendScheduled: boolean;
+    latestUpload: Promise<unknown> | undefined;
     /** Follows the `enableDebugLogs` setting. */
     isEnabled: boolean;
     /** Set by the API client, which logs its own requests here and so can't be imported here. */
@@ -34,8 +45,10 @@ const pending: {
         | undefined;
 } = {
     entries: [],
-    requestTimings: [],
+    firstFrameBatch: undefined,
+    secondFrameBatch: undefined,
     isSendScheduled: false,
+    latestUpload: undefined,
     isEnabled: false,
     send: undefined,
 };
@@ -288,6 +301,9 @@ function startFreezeTrail() {
     traceAnimationFrames();
     globalThis.addEventListener('visibilitychange', () => {
         freezeTrail.trail.isVisible = document.visibilityState === 'visible';
+        if (document.hidden) {
+            flushRequestTimingsWithoutPaint();
+        }
         if (pending.isEnabled) {
             markWindowAlive();
         }
@@ -419,6 +435,33 @@ export function isDebugLogEnabled() {
     return pending.isEnabled;
 }
 
+function reportRequestTiming(
+    {name, startedAt, respondedAt}: Readonly<RequestTiming>,
+    afterPaintAt?: number,
+) {
+    logDebug(TimedDebugLogEvent.ClientRequest, {
+        name,
+        milliseconds: Math.round(respondedAt - startedAt),
+        ...(afterPaintAt != undefined && {
+            untilPaintMilliseconds: Math.round(afterPaintAt - startedAt),
+        }),
+    });
+}
+
+function flushRequestTimingsWithoutPaint() {
+    [
+        pending.secondFrameBatch,
+        pending.firstFrameBatch,
+    ].forEach((batch) => {
+        if (batch) {
+            globalThis.cancelAnimationFrame(batch.frame);
+            batch.timings.forEach((timing) => reportRequestTiming(timing));
+        }
+    });
+    pending.secondFrameBatch = undefined;
+    pending.firstFrameBatch = undefined;
+}
+
 /**
  * While the `enableDebugLogs` setting is on, logs how long one backend request took from this
  * window, and how long until the next frame painted after its response, which includes rendering
@@ -438,43 +481,53 @@ export function logRequestTiming({
     if (!pending.isEnabled) {
         return;
     }
-    const respondedAt = recordedResponseAt ?? globalThis.performance.now();
-    /** A hidden page gets no animation frames until it shows again. */
-    if (globalThis.document.hidden) {
-        logDebug(TimedDebugLogEvent.ClientRequest, {
-            name,
-            milliseconds: Math.round(respondedAt - startedAt),
-        });
-        return;
-    }
-    pending.requestTimings.push({
+    const timing = {
         name,
         startedAt,
-        respondedAt,
-    });
-    if (pending.requestTimings.length > 1) {
+        respondedAt: recordedResponseAt ?? globalThis.performance.now(),
+    };
+    /** A hidden page gets no animation frames until it shows again. */
+    if (globalThis.document.hidden) {
+        reportRequestTiming(timing);
+        return;
+    } else if (pending.firstFrameBatch) {
+        pending.firstFrameBatch.timings.push(timing);
         return;
     }
     /** A frame callback runs before its frame paints, so the nested one runs after the first paint. */
-    globalThis.requestAnimationFrame(() => {
-        const timings = pending.requestTimings;
-        pending.requestTimings = [];
-        globalThis.requestAnimationFrame(() => {
-            const afterPaintAt = globalThis.performance.now();
-            timings.forEach((timing) => {
-                logDebug(TimedDebugLogEvent.ClientRequest, {
-                    name: timing.name,
-                    milliseconds: Math.round(timing.respondedAt - timing.startedAt),
-                    untilPaintMilliseconds: Math.round(afterPaintAt - timing.startedAt),
-                });
-            });
-        });
-    });
+    const timings = [timing];
+    pending.firstFrameBatch = {
+        timings,
+        frame: globalThis.requestAnimationFrame(() => {
+            pending.firstFrameBatch = undefined;
+            pending.secondFrameBatch = {
+                timings,
+                frame: globalThis.requestAnimationFrame(() => {
+                    pending.secondFrameBatch = undefined;
+                    const afterPaintAt = globalThis.performance.now();
+                    timings.forEach((timing) => reportRequestTiming(timing, afterPaintAt));
+                }),
+            };
+        }),
+    };
 }
 
 /** Sets how {@link logDebug} sends its batches to the server. */
 export function setDebugLogSender(send: NonNullable<(typeof pending)['send']>) {
     pending.send = send;
+}
+
+function uploadDebugLogBatch(batch: Readonly<typeof clientDebugLogRequestShape.runtimeType>) {
+    const upload = pending.send?.(batch);
+    if (upload) {
+        pending.latestUpload = upload;
+        function finishUpload() {
+            if (pending.latestUpload === upload) {
+                pending.latestUpload = undefined;
+            }
+        }
+        void upload.then(finishUpload, finishUpload);
+    }
 }
 
 /**
@@ -495,28 +548,44 @@ export function logDebug(event: string, details: unknown) {
         return;
     }
     pending.isSendScheduled = true;
-    setTimeout(
-        () => {
-            const entries = pending.entries;
+    setTimeout(async () => {
+        const batch = {
+            windowId,
+            pageUrl: globalThis.location.href,
+            entries: pending.entries,
+        };
+        pending.entries = [];
+        if (pending.latestUpload) {
+            await wrapPromiseInTimeout(debugLogUploadInterval, pending.latestUpload).catch(
+                () => undefined,
+            );
+        }
+        const laterEntries = pending.entries;
+        if (laterEntries.length) {
             pending.entries = [];
-            pending.isSendScheduled = false;
-            void pending
-                .send?.({
-                    windowId,
-                    pageUrl: globalThis.location.href,
-                    entries,
+        }
+        pending.isSendScheduled = false;
+        if (laterEntries.length && batch.pageUrl === globalThis.location.href) {
+            const combined = {
+                ...batch,
+                entries: batch.entries.concat(laterEntries),
+            };
+            if (
+                wrapInTry(() => JSON.stringify(combined).length <= maxCombinedUploadLength, {
+                    fallbackValue: false,
                 })
-                .catch(() => {
-                    /* the backend is where these go; a failed send has nowhere left to go */
-                });
-        },
-        convertDuration(
-            {
-                milliseconds: 500,
-            },
-            {
-                milliseconds: true,
-            },
-        ).milliseconds,
-    );
+            ) {
+                uploadDebugLogBatch(combined);
+                return;
+            }
+        }
+        uploadDebugLogBatch(batch);
+        if (laterEntries.length) {
+            uploadDebugLogBatch({
+                windowId,
+                pageUrl: globalThis.location.href,
+                entries: laterEntries,
+            });
+        }
+    }, debugLogUploadInterval.milliseconds);
 }

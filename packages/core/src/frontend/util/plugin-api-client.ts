@@ -15,7 +15,6 @@ import {assertValidShape, type Shape} from 'object-shape-tester';
 import {client, fetchApi} from './api-client.js';
 import {ensureLoggedIn} from './auth.js';
 import {reportClientError} from './client-error-log.js';
-import {isDebugLogEnabled, logRequestTiming} from './debug-log.js';
 
 type PluginEventListener = Readonly<{
     pluginId: string;
@@ -261,26 +260,13 @@ export function createPluginApiClient<const Api extends AnyPluginApiDefinition>(
             call: Call,
             request: PluginCallRequest<Api, Call>,
         ): Promise<PluginCallResponse<Api, Call>> {
-            const startedAt = performance.now();
-            const pendingResult = fetchApi(pluginCallEndpoint, HttpMethod.Post, {
+            const result = await fetchApi(pluginCallEndpoint, HttpMethod.Post, {
                 requestData: {
                     pluginId: api.pluginId,
                     call,
                     request,
                 },
             });
-            /** Try/finally on the awaited call avoids the promise `.finally` creates. */
-            let result: Awaited<typeof pendingResult>;
-            try {
-                result = await pendingResult;
-            } finally {
-                if (isDebugLogEnabled()) {
-                    logRequestTiming({
-                        name: `${api.pluginId}.${call}`,
-                        startedAt,
-                    });
-                }
-            }
             if ('errorMessage' in result) {
                 throw new Error(result.errorMessage);
             }

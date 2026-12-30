@@ -27,16 +27,21 @@ const checkMilliseconds = convertDuration(
     },
 ).milliseconds;
 
+const emptyTimings: ClientFreezeRequest['renders'] = [];
 const tracking: {
     lastPing: FreezeWatchdogPing | undefined;
     lastPingAt: number;
     lastCheckAt: number;
+    renders: ClientFreezeRequest['renders'];
+    requests: ClientFreezeRequest['requests'];
     /** Set while a reported freeze hasn't ended. */
     lastReportAt: number | undefined;
 } = {
     lastPing: undefined,
     lastPingAt: performance.now(),
     lastCheckAt: performance.now(),
+    renders: emptyTimings,
+    requests: emptyTimings,
     lastReportAt: undefined,
 };
 
@@ -60,6 +65,8 @@ function sendReport({
         },
         body: JSON.stringify({
             ...ping.activity,
+            renders: tracking.renders,
+            requests: tracking.requests,
             frozenSeconds: Math.round(silentMilliseconds / 1000),
             isOngoing,
         } satisfies ClientFreezeRequest),
@@ -79,6 +86,13 @@ globalThis.addEventListener('message', (event: MessageEvent<FreezeWatchdogPing>)
         });
     }
     tracking.lastPing = event.data;
+    if (event.data.isVisible) {
+        tracking.renders = event.data.activity.renders || tracking.renders;
+        tracking.requests = event.data.activity.requests || tracking.requests;
+    } else {
+        tracking.renders = emptyTimings;
+        tracking.requests = emptyTimings;
+    }
     tracking.lastPingAt = now;
     tracking.lastReportAt = undefined;
 });

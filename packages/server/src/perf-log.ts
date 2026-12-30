@@ -38,21 +38,20 @@ function hasSlowRequest(timings: Iterable<Readonly<PerfTiming>>) {
  * would add an error to whatever slowdown it was recording.
  */
 export function appendPerfLog(entry: Readonly<Record<string, unknown>>) {
-    return perfLogWrites
-        .add(async () => {
-            const size = (await stat(perfLogPath).catch(() => undefined))?.size || 0;
-            if (size > maxLogBytes) {
-                await rename(perfLogPath, `${perfLogPath}.old`);
-            }
-            await appendFile(
-                perfLogPath,
-                `${JSON.stringify({
-                    at: formatPerfLogTime(Date.now()),
-                    ...entry,
-                })}\n`,
-            );
-        })
-        .catch(() => undefined);
+    async function writeEntry() {
+        const size = (await stat(perfLogPath).catch(() => undefined))?.size || 0;
+        if (size > maxLogBytes) {
+            await rename(perfLogPath, `${perfLogPath}.old`);
+        }
+        await appendFile(
+            perfLogPath,
+            `${JSON.stringify({
+                at: formatPerfLogTime(Date.now()),
+                ...entry,
+            })}\n`,
+        );
+    }
+    return perfLogWrites.add(writeEntry).catch(() => undefined);
 }
 
 /**

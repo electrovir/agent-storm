@@ -206,6 +206,8 @@ export function installClientPerfLog() {
         previousRenders: ReadonlyArray<PerfTiming>;
         previousRenderCount: number;
         previousRequests: ReadonlyArray<PerfTiming>;
+        sentRenders: ReadonlyArray<PerfTiming> | undefined;
+        sentRequests: ReadonlyArray<PerfTiming> | undefined;
     } = {
         lastStallCheckAt: performance.now(),
         stallCheckTimer: undefined,
@@ -214,6 +216,8 @@ export function installClientPerfLog() {
         previousRenders: [],
         previousRenderCount: 0,
         previousRequests: [],
+        sentRenders: undefined,
+        sentRequests: undefined,
     };
     /**
      * A frozen page can't report anything, so a worker thread, which keeps running, notices when
@@ -225,6 +229,8 @@ export function installClientPerfLog() {
 
     function pingWatchdog() {
         if (document.visibilityState !== 'visible') {
+            tracking.sentRenders = undefined;
+            tracking.sentRequests = undefined;
             watchdog.postMessage({
                 isVisible: false,
             } satisfies FreezeWatchdogPing);
@@ -232,10 +238,18 @@ export function installClientPerfLog() {
         }
         const readCategory = peekPerfWindow();
         const currentRenders = readCategory(PerfCategory.Render);
-        const renders = mergeTimings({
-            previous: tracking.previousRenders,
-            current: currentRenders.timings,
-        });
+        const renders = listSlowest(
+            mergeTimings({
+                previous: tracking.previousRenders,
+                current: currentRenders.timings,
+            }),
+        );
+        const requests = listSlowest(
+            mergeTimings({
+                previous: tracking.previousRequests,
+                current: readCategory(PerfCategory.Request).timings,
+            }),
+        );
         watchdog.postMessage({
             isVisible: true,
             backendUrl: getBackendBaseUrl(),
@@ -243,17 +257,14 @@ export function installClientPerfLog() {
             csrfToken: readCsrfToken(),
             activity: {
                 totalRenderCount: tracking.previousRenderCount + currentRenders.count,
-                renders: listSlowest(renders),
-                requests: listSlowest(
-                    mergeTimings({
-                        previous: tracking.previousRequests,
-                        current: readCategory(PerfCategory.Request).timings,
-                    }),
-                ),
+                renders: tracking.sentRenders === renders ? undefined : renders,
+                requests: tracking.sentRequests === requests ? undefined : requests,
                 pageAgeSeconds: Math.round(performance.now() / 1000),
                 pageUrl: globalThis.location.href,
             },
         } satisfies FreezeWatchdogPing);
+        tracking.sentRenders = renders;
+        tracking.sentRequests = requests;
     }
 
     globalThis.addEventListener('visibilitychange', () => {

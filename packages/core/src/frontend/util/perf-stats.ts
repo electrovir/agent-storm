@@ -1,5 +1,10 @@
 import {type ClientFreezeRequest, type PerfTiming} from '@agent-storm/common';
-import {mapEnumToObject} from '@augment-vir/common';
+import {
+    mapEnumToObject,
+    type Overwrite,
+    type PartialWithUndefined,
+    type SelectFrom,
+} from '@augment-vir/common';
 
 /** What the page sends this worker every second while its main thread is running. */
 export type FreezeWatchdogPing =
@@ -10,7 +15,21 @@ export type FreezeWatchdogPing =
           csrfHeaderName: string;
           /** The worker can't read cookies, so the page passes the login's CSRF token along. */
           csrfToken: string | undefined;
-          activity: Readonly<Omit<ClientFreezeRequest, 'frozenSeconds' | 'isOngoing'>>;
+          /** The worker keeps the latest timing lists while a window is visible. */
+          activity: Readonly<
+              Overwrite<
+                  Omit<ClientFreezeRequest, 'frozenSeconds' | 'isOngoing'>,
+                  PartialWithUndefined<
+                      SelectFrom<
+                          ClientFreezeRequest,
+                          {
+                              renders: true;
+                              requests: true;
+                          }
+                      >
+                  >
+              >
+          >;
       }>;
 
 export enum PerfCategory {

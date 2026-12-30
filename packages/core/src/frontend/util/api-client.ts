@@ -11,6 +11,7 @@ import {
     HttpMethod,
     RestVirClient,
 } from '@rest-vir/api';
+import {checkValidShape} from 'object-shape-tester';
 import {csrfHeaderName, readLoginCsrfToken, recheckLogin} from './auth.js';
 import {notifyBackendFailure, notifyBackendSuccess} from './backend-watchdog.js';
 import {isDebugLogEnabled, logRequestTiming, setDebugLogSender} from './debug-log.js';
@@ -76,11 +77,8 @@ function cacheEndpointRequests(endpoint: Parameters<typeof client.fetch>[0]) {
                 name: `${method} ${path}`,
             } as const;
         }),
-        /**
-         * Plugin calls are logged by their call's name instead. Logging the debug log's own sends
-         * would log a send for every send.
-         */
-        isTimingLogged: path !== pluginCallEndpoint.path && path !== clientDebugLogEndpoint.path,
+        /** Logging the debug log's own sends would log a send for every send. */
+        isTimingLogged: path !== clientDebugLogEndpoint.path,
     };
     requestsByEndpoint.set(endpoint, requests);
     return requests;
@@ -122,8 +120,20 @@ export async function fetchApi<
         const respondedAt = performance.now();
         recordPerf(request, respondedAt - startedAt);
         if (isTimingLogged && isDebugLogEnabled()) {
+            const fetchParams = params[0];
+            const pluginCall =
+                endpoint.path === pluginCallEndpoint.path &&
+                fetchParams &&
+                'requestData' in fetchParams
+                    ? fetchParams.requestData
+                    : undefined;
             logRequestTiming({
-                name: request.name,
+                name: checkValidShape(
+                    pluginCall,
+                    pluginCallEndpoint.requests[HttpMethod.Post].requestData,
+                )
+                    ? `${pluginCall.pluginId}.${pluginCall.call}`
+                    : request.name,
                 startedAt,
                 respondedAt,
             });
