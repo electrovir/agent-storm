@@ -476,8 +476,11 @@ export const VirAiChatModelPicker = defineAppElement<
             authMethods: undefined as ReadonlyArray<AuthMethod> | undefined,
             speedTierProblems: [] as ReadonlyArray<SpeedTierProblem>,
             cliUpdates: [] as ReadonlyArray<CliUpdate>,
-            /** The speed tier being checked before it's picked. */
-            checkingSpeedTier: undefined as string | undefined,
+            /**
+             * The speed tier check whose result still counts. Each check is its own object, and
+             * anything picked or closed since drops it.
+             */
+            speedTierCheck: undefined as Readonly<{speedTier: string}> | undefined,
             /** Why the last check refused a tier, or why it failed, until the picker closes. */
             checkProblem: undefined as
                 | Readonly<{
@@ -1178,12 +1181,18 @@ export const VirAiChatModelPicker = defineAppElement<
             };
             updateState({
                 pickedSelection,
+                speedTierCheck: undefined,
             });
             dispatch(
                 new events.modelChange({
                     detail: pickedSelection,
                 }),
             );
+        }
+
+        /** A function, so TypeScript doesn't keep `pickSpeedTier`'s narrowing of the check. */
+        function isPendingCheck(speedTierCheck: object) {
+            return state.speedTierCheck === speedTierCheck;
         }
 
         /**
@@ -1201,7 +1210,7 @@ export const VirAiChatModelPicker = defineAppElement<
             /** For a tier the thread already uses, which needs no check to keep. */
             isCheckSkipped: boolean;
         }>) {
-            if (state.checkingSpeedTier) {
+            if (state.speedTierCheck) {
                 return;
             } else if (!speedTier || !inputs.checksSpeedTier || isCheckSkipped) {
                 emitModelChange({
@@ -1214,8 +1223,11 @@ export const VirAiChatModelPicker = defineAppElement<
             } else if (!checkedAuthMethodId) {
                 return;
             }
+            const speedTierCheck = {
+                speedTier,
+            };
             updateState({
-                checkingSpeedTier: speedTier,
+                speedTierCheck,
                 checkProblem: undefined,
             });
             try {
@@ -1230,7 +1242,9 @@ export const VirAiChatModelPicker = defineAppElement<
                     speedTier,
                     threadId: inputs.threadId,
                 });
-                if (problem) {
+                if (!isPendingCheck(speedTierCheck)) {
+                    return;
+                } else if (problem) {
                     updateState({
                         checkProblem: {
                             speedTier,
@@ -1246,16 +1260,20 @@ export const VirAiChatModelPicker = defineAppElement<
                     });
                 }
             } catch (error) {
-                updateState({
-                    checkProblem: {
-                        speedTier,
-                        problem: `Checking failed: ${extractErrorMessage(error)}`,
-                    },
-                });
+                if (isPendingCheck(speedTierCheck)) {
+                    updateState({
+                        checkProblem: {
+                            speedTier,
+                            problem: `Checking failed: ${extractErrorMessage(error)}`,
+                        },
+                    });
+                }
             } finally {
-                updateState({
-                    checkingSpeedTier: undefined,
-                });
+                if (isPendingCheck(speedTierCheck)) {
+                    updateState({
+                        speedTierCheck: undefined,
+                    });
+                }
             }
         }
 
@@ -1635,6 +1653,7 @@ export const VirAiChatModelPicker = defineAppElement<
                         showsOlderModels: false,
                         effortIndex: undefined,
                         checkProblem: undefined,
+                        speedTierCheck: undefined,
                     });
                     if (event.detail) {
                         focusSearch();
@@ -1883,7 +1902,7 @@ export const VirAiChatModelPicker = defineAppElement<
                                                                       )?.problem;
                                                                   const isBlocked =
                                                                       !!problem ||
-                                                                      !!state.checkingSpeedTier ||
+                                                                      !!state.speedTierCheck ||
                                                                       (!!tier.id &&
                                                                           isSpeedTierCheckPending);
                                                                   return html`
@@ -1928,7 +1947,8 @@ export const VirAiChatModelPicker = defineAppElement<
                                                                                 `
                                                                               : nothing}
                                                                           ${tier.id &&
-                                                                          state.checkingSpeedTier ===
+                                                                          state.speedTierCheck
+                                                                              ?.speedTier ===
                                                                               tier.id
                                                                               ? 'Checking…'
                                                                               : tier.name}
@@ -1950,7 +1970,7 @@ export const VirAiChatModelPicker = defineAppElement<
                                                             <button
                                                                 type="button"
                                                                 class="retry"
-                                                                ?disabled=${!!state.checkingSpeedTier}
+                                                                ?disabled=${!!state.speedTierCheck}
                                                                 ${listen('click', async () => {
                                                                     await pickSpeedTier({
                                                                         row: selectedRow,
