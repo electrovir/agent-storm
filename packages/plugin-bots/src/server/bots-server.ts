@@ -61,6 +61,7 @@ import {
 import {BotsNotificationName, botsNotificationTypes} from '../notification-types.js';
 import {buildEfforts, buildProviders} from '../util/bot-ai-build.js';
 import {findMissingBotArgs, toBotArgv} from '../util/bot-args.js';
+import {dedupeSpendLimitReports} from '../util/bot-reports.js';
 import {
     findLaneThread,
     listBotAiThreadIds,
@@ -1086,10 +1087,10 @@ export default definePluginServer({
             changeRun(run, (stored) => {
                 return {
                     ...stored,
-                    reports: [
+                    reports: dedupeSpendLimitReports([
                         ...stored.reports,
                         line,
-                    ].slice(-maxReportsPerRun),
+                    ]).slice(-maxReportsPerRun),
                 };
             });
             if (state.runWriteTimers.has(run.botId)) {

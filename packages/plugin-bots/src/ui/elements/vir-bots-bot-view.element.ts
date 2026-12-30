@@ -44,6 +44,7 @@ import {
 } from '../../bots-api.js';
 import {botEfforts, botProviders, buildEfforts, buildProviders} from '../../util/bot-ai-build.js';
 import {findMissingBotArgs, setBotArgValue} from '../../util/bot-args.js';
+import {dedupeSpendLimitReports} from '../../util/bot-reports.js';
 import {botsClient} from '../../util/bots-client.js';
 import {createBusyAction} from '../../util/busy-action.js';
 import {createBotArgFields} from './bot-settings-fields.js';
@@ -605,11 +606,16 @@ export const VirBotsBotView = defineAppElement<{
                                       ${run.reports.length
                                           ? html`
                                                 <ul>
-                                                    ${run.reports.map((line) => {
-                                                        return html`
-                                                            <li>${line}</li>
-                                                        `;
-                                                    })}
+                                                    ${
+                                                        /** Cleans up runs stored with every repeat. */
+                                                        dedupeSpendLimitReports(run.reports).map(
+                                                            (line) => {
+                                                                return html`
+                                                                    <li>${line}</li>
+                                                                `;
+                                                            },
+                                                        )
+                                                    }
                                                 </ul>
                                             `
                                           : nothing}

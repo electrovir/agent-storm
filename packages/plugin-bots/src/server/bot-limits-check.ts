@@ -1,6 +1,7 @@
 import {type BotLimits} from '@agent-storm/bot/src/bot-limits.js';
 import {BotAiRunStatus, type EndedBotAiRunStatus} from '@agent-storm/bot/src/protocol.js';
 import {type AnyDuration, convertDuration} from 'date-vir';
+import {spendBreachMessages} from '../util/bot-reports.js';
 
 /** Each of the bot's own limits, unless its settings override it. A spend override of 0 wins. */
 export function readBotLimits({
@@ -28,11 +29,14 @@ export function findSpendBreach({
     cost: Readonly<{costUsd: number; hasUnpricedTokens: boolean}> | undefined;
 }>) {
     if (!cost) {
-        return 'Turn on Usage, which checks the spend limit, for this bot to run AI.';
+        return spendBreachMessages.usageOff;
     } else if (cost.hasUnpricedTokens) {
-        return "The bot's AI ran on a model Usage has no price for, so its spend limit can't be checked.";
+        return spendBreachMessages.unpriced;
     } else if (cost.costUsd >= maxSpendPerDayUsd) {
-        return `The bot's AI cost $${cost.costUsd.toFixed(2)} in the last 24 hours, reaching its $${maxSpendPerDayUsd} limit.`;
+        return spendBreachMessages.overLimit({
+            costUsd: cost.costUsd,
+            maxSpendPerDayUsd,
+        });
     } else {
         return undefined;
     }
