@@ -2,14 +2,21 @@ import {type PullRequestRef} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {extractErrorMessage} from '@augment-vir/common';
 import {asyncProp, css, defineElementEvent, html, listen, nothing} from 'element-vir';
-import {ViraButton, ViraSize, viraThemeByKeys} from 'vira';
+import {viraThemeByKeys} from 'vira';
 import {createReviewTrustRequest} from '../../util/pane-review.js';
 import {reviewClient} from '../../util/review-client.js';
 import {VirReviewPaneTrust} from './vir-review-pane-trust.element.js';
 
 /**
+ * Trust reads that found the PR's source and author both trusted already, each of which has sent
+ * `trustChange` once.
+ */
+const settledTrustReads = new WeakSet<object>();
+
+/**
  * The trust prompt for a PR's review, which any pane shows in a dialog. Folder trust never covers a
- * review copy, so this trusts the PR's source and author instead.
+ * review copy, so this trusts the PR's source and author instead. When they're both trusted
+ * already, there's nothing to decide, so this sends `trustChange` without showing anything.
  */
 export const VirReviewFolderTrust = defineAppElement<{
     folder: string;
@@ -62,19 +69,21 @@ export const VirReviewFolderTrust = defineAppElement<{
             );
         }
 
-        return html`
-            ${state.trust.isResolved() &&
+        const settledTrust =
+            state.trust.isResolved() &&
             state.trust.value.isSourceTrusted &&
             state.trust.value.isAuthorTrusted
-                ? html`
-                      <span>This PR's repo and author are trusted.</span>
-                      <${ViraButton.assign({
-                          text: 'Continue',
-                          buttonSize: ViraSize.Small,
-                      })}
-                          ${listen('click', sendTrustChange)}
-                      ></${ViraButton}>
-                  `
+                ? state.trust.value
+                : undefined;
+        if (settledTrust && !settledTrustReads.has(settledTrust)) {
+            settledTrustReads.add(settledTrust);
+            /** After this render, since the listener closes the dialog this renders in. */
+            queueMicrotask(sendTrustChange);
+        }
+
+        return html`
+            ${settledTrust
+                ? nothing
                 : state.trust.isResolved()
                   ? html`
                         <${VirReviewPaneTrust.assign({
@@ -106,10 +115,8 @@ export const VirReviewFolderTrust = defineAppElement<{
                                         'readReviewTrust',
                                         request,
                                     );
+                                    /** Once both are trusted, the render sends `trustChange`. */
                                     state.trust.setValue(trust);
-                                    if (trust.isSourceTrusted && trust.isAuthorTrusted) {
-                                        sendTrustChange();
-                                    }
                                 } catch (error) {
                                     updateState({
                                         errorMessage: extractErrorMessage(error),

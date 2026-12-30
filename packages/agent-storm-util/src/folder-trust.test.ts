@@ -356,6 +356,37 @@ describe(findFolderTrust.name, () => {
             ],
         );
     });
+
+    it("ignores an author recorded for the branch's earlier PR", async () => {
+        await forgetAllTrust();
+        await saveReviewTrust({
+            kind: 'repo',
+            name: 'owner/repo',
+        });
+        await saveReviewTrust({
+            kind: 'author',
+            name: 'someone',
+        });
+        await writeReview({
+            author: 'someone',
+            authorPrNumber: 3,
+        });
+        const withEarlierAuthor = await findReviewCopyTrust();
+        await writeReview({
+            author: 'someone',
+            authorPrNumber: 7,
+        });
+        assert.deepEquals(
+            [
+                withEarlierAuthor,
+                await findReviewCopyTrust(),
+            ],
+            [
+                undefined,
+                reviewCopy,
+            ],
+        );
+    });
 });
 
 describe(parseReviewFolder.name, () => {

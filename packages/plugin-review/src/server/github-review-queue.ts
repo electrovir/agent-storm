@@ -42,6 +42,7 @@ import {
     wrapInTry,
     type MaybePromise,
     type SelectFrom,
+    type UnknownObject,
 } from '@augment-vir/common';
 import {doesPathContain} from '@augment-vir/node';
 import {isFolderTrusted, manualReviewSkillDir, packGraphqlParts} from 'agent-storm-util';
@@ -1317,8 +1318,38 @@ export async function findQueuedPr({owner, repoName, number}: Readonly<PullReque
 }
 
 /**
+ * A review's state entry once it records which PR it reviews and who opened it. An earlier PR's
+ * entry from the same branch that holds only what this records is replaced; one with a review on it
+ * stays as it is.
+ */
+export function recordReviewPr({
+    stored,
+    pullRequest,
+}: Readonly<{
+    stored: Readonly<UnknownObject> | undefined;
+    pullRequest: Readonly<SelectFrom<ReviewQueuePr, {number: true; url: true; author: true}>>;
+}>): UnknownObject {
+    const isOtherPr =
+        !!stored && check.isNumber(stored.prNumber) && stored.prNumber !== pullRequest.number;
+    if (isOtherPr && stored.status) {
+        return {
+            ...stored,
+        };
+    }
+    return {
+        ...(isOtherPr ? {} : stored),
+        prNumber: pullRequest.number,
+        prUrl: pullRequest.url,
+        author: pullRequest.author,
+        authorPrNumber: pullRequest.number,
+    };
+}
+
+/**
  * Creates the folder a queued PR is reviewed in, if it's missing, and answers with it. Records the
- * PR's author on a review recorded without one, which its review folder's trust needs.
+ * PR's number and author on its review, creating the review's entry when there is none yet, since
+ * its review folder's trust reads them from there. Without them, the folder stays untrusted even
+ * when the PR's source and author are trusted.
  */
 export async function resolveReviewFolder({
     createFolder,
@@ -1347,15 +1378,18 @@ export async function resolveReviewFolder({
         });
     }
     const entry = await readManualReviewEntry(pullRequest);
-    if (entry && !entry.author && pullRequest.author) {
+    if (
+        pullRequest.author &&
+        (entry?.author !== pullRequest.author || entry.authorPrNumber !== number)
+    ) {
         await updateManualReviewEntry({
             repo: `${owner}/${repoName}`,
             branchName: pullRequest.branchName,
             update(stored) {
-                return {
-                    ...stored,
-                    author: pullRequest.author,
-                };
+                return recordReviewPr({
+                    stored,
+                    pullRequest,
+                });
             },
         });
     }
