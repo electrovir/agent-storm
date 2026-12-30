@@ -12,8 +12,11 @@ import {
 import {assert} from '@augment-vir/assert';
 import {selectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
+import {mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {checkValidShape} from 'object-shape-tester';
-import {createPrFetchFailureHandler, findOwnPr, rawPrShape, toPr} from './github-pr.js';
+import {createPrFetchFailureHandler, findOwnPr, rawPrShape, runGraphql, toPr} from './github-pr.js';
 
 /** Minimal PR node; each test overrides only the fields it exercises. */
 const baseRawPr: typeof rawPrShape.runtimeType = {
@@ -53,6 +56,70 @@ const baseRawCheckRun = {
         workflowRun: null,
     },
 } as const;
+
+describe(runGraphql.name, () => {
+    it('reports the rejecting response headers before returning a search error', async () => {
+        const folder = await mkdtemp(join(tmpdir(), 'agent-storm-review-rate-limit-'));
+        const {PATH: previousPath} = process.env;
+        const reported: {message: string; headers: string | undefined}[] = [];
+        try {
+            await writeFile(
+                join(folder, 'gh'),
+                [
+                    '#!/bin/sh',
+                    'if [ "$3" = "--include" ]; then',
+                    String.raw`printf '%s\r\n' 'HTTP/2 429' 'Retry-After: 180' '' '{}'`,
+                    'fi',
+                    String.raw`printf '%s\n' 'Request throttled' >&2`,
+                    'exit 1',
+                ].join('\n'),
+                {
+                    mode: 0o700,
+                },
+            );
+            process.env.PATH = folder;
+            await assert.throws(
+                () => {
+                    return runGraphql(
+                        'query { viewer { login } }',
+                        {},
+                        {
+                            readGitHubPause() {
+                                return undefined;
+                            },
+                            pauseGitHubForRateLimit(message, headers) {
+                                reported.push({
+                                    message,
+                                    headers,
+                                });
+                                return Promise.resolve();
+                            },
+                        },
+                    );
+                },
+                {
+                    matchMessage: 'GitHub request failed: Request throttled',
+                },
+            );
+            assert.deepEquals(reported, [
+                {
+                    message: 'GitHub request failed: Request throttled',
+                    headers: 'HTTP/2 429\r\nRetry-After: 180',
+                },
+            ]);
+        } finally {
+            if (previousPath == undefined) {
+                delete process.env.PATH;
+            } else {
+                process.env.PATH = previousPath;
+            }
+            await rm(folder, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+});
 
 function createRollup(
     rollup: NonNullable<
@@ -132,6 +199,9 @@ describe(toPr.name, () => {
                 commits: createRollup({
                     state,
                     contexts: {
+                        pageInfo: {
+                            hasNextPage: false,
+                        },
                         nodes: [],
                     },
                 }),
@@ -270,6 +340,9 @@ describe(toPr.name, () => {
             commits: createRollup({
                 state: RawCheckResult.Pending,
                 contexts: {
+                    pageInfo: {
+                        hasNextPage: false,
+                    },
                     nodes: [
                         {
                             __typename: RawCheckContextType.CheckRun,
@@ -306,6 +379,9 @@ describe(toPr.name, () => {
             commits: createRollup({
                 state: RawCheckResult.Failure,
                 contexts: {
+                    pageInfo: {
+                        hasNextPage: false,
+                    },
                     nodes: [
                         {
                             ...baseRawCheckRun,
@@ -326,6 +402,7 @@ describe(toPr.name, () => {
                             __typename: RawCheckContextType.StatusContext,
                             context: 'ci/external',
                             state: RawCheckResult.Success,
+                            createdAt: '2026-01-01T00:00:00Z',
                             targetUrl: 'https://ci.example/1',
                             description: 'all good',
                         },
@@ -430,6 +507,9 @@ describe('rawPrShape', () => {
                                     statusCheckRollup: {
                                         state: RawCheckResult.Success,
                                         contexts: {
+                                            pageInfo: {
+                                                hasNextPage: false,
+                                            },
                                             nodes: [
                                                 {
                                                     ...baseRawCheckRun,

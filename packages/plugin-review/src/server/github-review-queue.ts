@@ -1,6 +1,7 @@
 // cspell:words unresolve
 
 import {
+    addLatestCheckContexts,
     collaboratorAssociations,
     findNearestFolderSetting,
     finishedPrStatuses,
@@ -35,8 +36,8 @@ import {
     extractErrorMessage,
     filterMap,
     getOrSetFromMap,
-    groupArrayBy,
     log,
+    PromiseQueue,
     removeDuplicates,
     wait,
     wrapInTry,
@@ -65,6 +66,7 @@ import {
     canReuseForForcedRefresh,
     commentFields,
     createPrFetchFailureHandler,
+    GitHubGatewayError,
     isAfterLastGitHubWrite,
     rawReviewRequestShape,
     rawReviewShape,
@@ -198,12 +200,11 @@ export type RawReviewPr = typeof rawReviewPrShape.runtimeType;
 
 const userFields = 'login avatarUrl';
 
-/**
- * The most PRs a search page asks for. GitHub charges a point per hundred nested lists the page
- * could return, rounded to the nearest point, and each PR below has four: this is the largest page
- * that still costs 1 point.
- */
-const searchPageSize = 37;
+/** Large search batches have returned gateway errors even within the one-point budget. */
+const searchPageSize = 25;
+const reducedContinuationPageSize = 20;
+const searchListsPerPr = 4;
+const maxRequestsPerSearchGroup = 1 + searchListsPerPr * searchPageSize;
 
 /** What a search page reads, inside its `search` field. */
 const searchPageFields = [
@@ -228,16 +229,17 @@ const searchPageFields = [
     '    }',
 ].join('\n');
 
-/** A later page of one search. First pages go through {@link fetchFirstSearchPage}. */
-const searchGraphql = [
-    'query($afterCursor: String!, $searchQuery: String!) {',
-    '  viewer { login }',
-    '  rateLimit { cost }',
-    `  search(first: ${searchPageSize}, after: $afterCursor, query: $searchQuery, type: ISSUE) {`,
-    searchPageFields,
-    '  }',
-    '}',
-].join('\n');
+function buildNextSearchPageGraphql(pageSize: number) {
+    return [
+        'query($afterCursor: String!, $searchQuery: String!) {',
+        '  viewer { login }',
+        '  rateLimit { cost }',
+        `  search(first: ${pageSize}, after: $afterCursor, query: $searchQuery, type: ISSUE) {`,
+        searchPageFields,
+        '  }',
+        '}',
+    ].join('\n');
+}
 
 /** One aliased `search`, `search<index>`, per page size, so several searches share one call. */
 function buildFirstSearchPagesGraphql(pageSizes: ReadonlyArray<number>) {
@@ -284,10 +286,12 @@ type SearchPage = typeof searchPageShape.runtimeType;
  * A search can match far more PRs than any queue shows, so its pages stop here rather than spending
  * the rate limit on them.
  */
-const maxSearchPages = 10;
+const maxSearchMatches = 370;
 
 /** Each search's match count at its last fetch, which sizes the first page of its next one. */
 const matchCountBySearch = new Map<string, number>();
+const firstPageLimitsBySearch = new Map<string, number>();
+const searchesWithReducedContinuationPages = new Set<string>();
 
 /**
  * Room in a search's first page, past its match count at the last fetch, for PRs that started
@@ -312,6 +316,17 @@ const searchBatch: {
     pages: undefined,
 };
 
+const gitHubPollingPausedMessage = 'GitHub polling is paused.';
+
+/** Lets a rate-limit response pause the other Review polls before they reach GitHub. */
+const reviewPollingQueries = new PromiseQueue();
+
+function runReviewPollingQuery(query: string, variables: Readonly<Record<string, string>>) {
+    return reviewPollingQueries.add(async () => {
+        return await runGraphql(query, variables, readReviewHost());
+    });
+}
+
 /**
  * A search's first page, fetched in one call with every other search that starts within
  * {@link searchBatchWindow}.
@@ -332,21 +347,24 @@ async function fetchFirstSearchPage(searchQuery: string) {
     return await assertWrap.isDefined((await searchBatch.pages).get(searchQuery));
 }
 
-/** Starts the first pages of these searches, packed into as few 1-point calls as fit. */
+/** Starts first pages together when their nested lists fit the request limit. */
 function fetchFirstSearchPages(searchQueries: ReadonlyArray<string>) {
     const groups = packGraphqlParts({
         parts: removeDuplicates(searchQueries).map((searchQuery) => {
             return {
                 searchQuery,
                 pageSize: Math.min(
-                    searchPageSize,
+                    firstPageLimitsBySearch.get(searchQuery) ?? searchPageSize,
                     (matchCountBySearch.get(searchQuery) ?? searchPageSize) + newMatchAllowance,
                 ),
             };
         }),
-        /** The search, plus the four lists inside each PR. */
+        maxRequestsPerGroup: maxRequestsPerSearchGroup,
         countRequests(part) {
-            return 1 + 4 * part.pageSize;
+            /** Other aliases could make the combined request just as expensive after a failure. */
+            return firstPageLimitsBySearch.has(part.searchQuery)
+                ? maxRequestsPerSearchGroup
+                : 1 + searchListsPerPr * part.pageSize;
         },
     });
     const pagesByQuery = new Map<string, Promise<SearchPage>>();
@@ -371,7 +389,7 @@ async function fetchSearchPageGroup(
     >,
 ) {
     const data = assertWrapValidShape(
-        await runGraphql(
+        await runReviewPollingQuery(
             buildFirstSearchPagesGraphql(group.map((part) => part.pageSize)),
             arrayToObject(
                 group,
@@ -385,7 +403,19 @@ async function fetchSearchPageGroup(
                     useRequired: true,
                 },
             ),
-        ),
+        ).catch((error: unknown) => {
+            if (error instanceof GitHubGatewayError) {
+                group.forEach(({searchQuery, pageSize}) => {
+                    const limit =
+                        group.length === 1 ? Math.max(1, Math.floor(pageSize / 2)) : pageSize;
+                    firstPageLimitsBySearch.set(
+                        searchQuery,
+                        Math.min(firstPageLimitsBySearch.get(searchQuery) ?? searchPageSize, limit),
+                    );
+                });
+            }
+            throw error;
+        }),
         recordShape({
             keys: '',
             values: unknownShape(),
@@ -527,8 +557,24 @@ function createPrQueue({
                 });
                 return total + page.rateLimit.cost;
             }, 0);
+            const prs = [...prsByUrl.values()];
             const pullRequests = organize({
-                prs: [...prsByUrl.values()],
+                prs: await wrapInTry(
+                    () => {
+                        return addLatestCheckContexts({
+                            prs,
+                            runQuery: runReviewPollingQuery,
+                        });
+                    },
+                    {
+                        handleError(error) {
+                            log.warning(
+                                `Review queue check lists failed: ${extractErrorMessage(error)}`,
+                            );
+                            return prs;
+                        },
+                    },
+                ),
                 login: cache.viewerLogin,
             });
             await Promise.all(
@@ -586,6 +632,10 @@ function createPrQueue({
      */
     function update() {
         if (!cache.inFlightUpdate) {
+            if (readReviewHost().readGitHubPause()) {
+                cache.error = gitHubPollingPausedMessage;
+                return undefined;
+            }
             const fetching = fetchIntoCache();
             cache.inFlightUpdate = fetching
                 .then(() => undefined)
@@ -623,15 +673,14 @@ function createPrQueue({
             convertDuration(baseUpdateInterval, {
                 milliseconds: true,
             }).milliseconds * costMultiplier;
-        /**
-         * Due at the next multiple of the interval on the clock rather than a full interval from
-         * now, so queues on the same interval update together and their searches share calls.
-         */
+        const now = Date.now();
+        const resumeAtMs = readReviewHost().readGitHubPause()?.resumeAtMs ?? now;
+        /** Align the normal refreshes so queues on the same interval can share search calls. */
         cache.scheduledUpdate = setTimeout(
             () => {
                 void runScheduledUpdate();
             },
-            intervalMs - (Date.now() % intervalMs),
+            Math.max(intervalMs - (now % intervalMs), resumeAtMs - now),
         );
     }
 
@@ -1311,7 +1360,11 @@ export async function findQueuedPr({owner, repoName, number}: Readonly<PullReque
 
     const pullRequest = findRequestedPr() || (await waitForRequestedPr());
     if (!pullRequest?.branchName) {
-        throw new Error(`${owner}/${repoName}#${number} isn't in your Review or Assignee queue.`);
+        throw new Error(
+            !pullRequest && readReviewHost().readGitHubPause()
+                ? gitHubPollingPausedMessage
+                : `${owner}/${repoName}#${number} isn't in your Review or Assignee queue.`,
+        );
     }
     return pullRequest;
 }
@@ -1740,6 +1793,9 @@ async function fetchReviewPr({owner, repoName, number}: Readonly<PullRequestRef>
     });
     const normalizedViewerLogin = page.viewer.login.toLowerCase();
     function mentionsViewer({body}: Readonly<{body: string}>) {
+        if (!body.includes('@')) {
+            return false;
+        }
         for (const [mention] of body.matchAll(/@[\w-]+(?:\/[\w-]+|\[bot\])?/gi)) {
             if (mention.slice(1).toLowerCase() === normalizedViewerLogin) {
                 return true;
@@ -1795,11 +1851,11 @@ async function fetchReviewPr({owner, repoName, number}: Readonly<PullRequestRef>
             threads: (
                 await addReactionGroups({
                     threads: pullRequest.reviewThreads.nodes.filter((rawThread) => {
+                        const isUnresolved = !rawThread.isResolved;
                         return (
-                            (!rawThread.isResolved &&
-                                (isViewerAssigned ||
-                                    rawThread.comments.nodes.some(mentionsViewer))) ||
-                            rawThread.comments.nodes[0]?.author?.login === page.viewer.login
+                            (isUnresolved && isViewerAssigned) ||
+                            rawThread.comments.nodes[0]?.author?.login === page.viewer.login ||
+                            (isUnresolved && rawThread.comments.nodes.some(mentionsViewer))
                         );
                     }),
                     comments: [],
@@ -1951,11 +2007,14 @@ export async function readReviewPr({
 
 async function fetchSearchPages(searchQuery: string) {
     let page = await fetchFirstSearchPage(searchQuery);
+    let remaining = maxSearchMatches - page.search.nodes.length;
+    const useReducedPages = searchesWithReducedContinuationPages.has(searchQuery);
+    const continuationPageSize = useReducedPages ? reducedContinuationPageSize : searchPageSize;
     const pages = [
         page,
     ];
     const seenCursors = new Set<string>();
-    while (page.search.pageInfo.hasNextPage && pages.length < maxSearchPages) {
+    while (page.search.pageInfo.hasNextPage && remaining > 0) {
         const cursor = page.search.pageInfo.endCursor;
         if (!cursor || seenCursors.has(cursor)) {
             throw new Error(
@@ -1963,14 +2022,24 @@ async function fetchSearchPages(searchQuery: string) {
             );
         }
         seenCursors.add(cursor);
+        const pageSize = Math.min(continuationPageSize, remaining);
         page = assertWrapValidShape(
-            await runGraphql(searchGraphql, {
+            await runReviewPollingQuery(buildNextSearchPageGraphql(pageSize), {
                 searchQuery,
                 afterCursor: cursor,
+            }).catch((error: unknown) => {
+                if (error instanceof GitHubGatewayError && pageSize > reducedContinuationPageSize) {
+                    searchesWithReducedContinuationPages.add(searchQuery);
+                }
+                throw error;
             }),
             searchPageShape,
         );
+        remaining -= pageSize;
         pages.push(page);
+    }
+    if (useReducedPages) {
+        searchesWithReducedContinuationPages.delete(searchQuery);
     }
     return pages;
 }
@@ -2050,40 +2119,43 @@ function organizePrs({
         getOrSetFromMap(prsByOwner, pr.baseRepository.owner.login, () => []).push(pr);
     });
 
-    return [...prsByOwner.keys()].toSorted().flatMap((owner) => {
-        return listChainedPrs({
+    const queue: ReviewQueuePr[] = [];
+    [...prsByOwner.keys()].toSorted().forEach((owner) => {
+        forEachChainedPr({
             prs: assertWrap.isDefined(prsByOwner.get(owner)),
             sortNumber,
-        }).map(({pr, chainDepth}): ReviewQueuePr => {
-            return {
-                owner,
-                repoName: pr.baseRepository.name,
-                number: pr.number,
-                title: pr.title,
-                titleHtml: pr.titleHTML,
-                url: pr.url,
-                bodyHtml: pr.bodyHTML,
-                branchName: pr.headRef?.name || '',
-                baseBranchName: pr.baseRef?.name || '',
-                headSha: pr.headRefOid,
-                isDraft: pr.isDraft,
-                chainDepth,
-                prStatus: toOpenPrStatus(pr),
-                isViewerAuthor: !!login && pr.author?.login === login,
-                isAwaitingViewerReview: !!pr.viewerLatestReviewRequest,
-                hasViewerReviewed: !!pr.viewerLatestReview?.submittedAt,
-                threadStatus: PaneStatus.None,
-                author: pr.author?.login || '',
-                authorAvatarUrl: pr.author?.avatarUrl || '',
-                assignees: assigneesOf(pr).map((user) => {
-                    return {
-                        login: user.login,
-                        avatarUrl: user.avatarUrl,
-                    };
-                }),
-            };
+            visit(pr, chainDepth) {
+                queue.push({
+                    owner,
+                    repoName: pr.baseRepository.name,
+                    number: pr.number,
+                    title: pr.title,
+                    titleHtml: pr.titleHTML,
+                    url: pr.url,
+                    bodyHtml: pr.bodyHTML,
+                    branchName: pr.headRef?.name || '',
+                    baseBranchName: pr.baseRef?.name || '',
+                    headSha: pr.headRefOid,
+                    isDraft: pr.isDraft,
+                    chainDepth,
+                    prStatus: toOpenPrStatus(pr),
+                    isViewerAuthor: !!login && pr.author?.login === login,
+                    isAwaitingViewerReview: !!pr.viewerLatestReviewRequest,
+                    hasViewerReviewed: !!pr.viewerLatestReview?.submittedAt,
+                    threadStatus: PaneStatus.None,
+                    author: pr.author?.login || '',
+                    authorAvatarUrl: pr.author?.avatarUrl || '',
+                    assignees: assigneesOf(pr).map((user) => {
+                        return {
+                            login: user.login,
+                            avatarUrl: user.avatarUrl,
+                        };
+                    }),
+                });
+            },
         });
     });
+    return queue;
 }
 
 /** Review-vir counts the author as the assignee when a PR has none. */
@@ -2185,19 +2257,17 @@ function baseKey({baseRepository, baseRef}: Readonly<RawReviewPr>) {
  * even when that PR targets its own head and so can't be a parent, which hides the child entirely.
  * That matches review-vir, which drops the same PRs.
  */
-function listChainedPrs({
+function forEachChainedPr({
     prs,
     sortNumber,
+    visit,
 }: Readonly<{
     prs: ReadonlyArray<Readonly<RawReviewPr>>;
     sortNumber: (pr: Readonly<RawReviewPr>) => number;
+    visit: (pr: Readonly<RawReviewPr>, chainDepth: number) => void;
 }>) {
     const headKeys = new Set(prs.map(headKey));
-    const prsByBase = groupArrayBy(prs, baseKey);
-    const chained: {
-        pr: Readonly<RawReviewPr>;
-        chainDepth: number;
-    }[] = [];
+    const prsByBase = new Map<string, Readonly<RawReviewPr>[]>();
     const ancestorUrls = new Set<string>();
 
     /**
@@ -2205,11 +2275,9 @@ function listChainedPrs({
      * already in the chain above isn't nested again.
      */
     function appendChained(pr: Readonly<RawReviewPr>, chainDepth: number) {
-        chained.push({
-            pr,
-            chainDepth,
-        });
-        const children = pr.headRef?.name === pr.baseRef?.name ? undefined : prsByBase[headKey(pr)];
+        visit(pr, chainDepth);
+        const children =
+            pr.headRef?.name === pr.baseRef?.name ? undefined : prsByBase.get(headKey(pr));
         if (!children) {
             return;
         }
@@ -2225,7 +2293,9 @@ function listChainedPrs({
     filterMap(
         prs,
         (pr) => {
-            if (headKeys.has(baseKey(pr))) {
+            const base = baseKey(pr);
+            if (headKeys.has(base)) {
+                getOrSetFromMap(prsByBase, base, () => []).push(pr);
                 return undefined;
             }
             return {
@@ -2253,7 +2323,6 @@ function listChainedPrs({
             return sortNumber(second.pr) - (sortNumber(first.pr) + readyOrder);
         })
         .forEach(({pr}) => appendChained(pr, 0));
-    return chained;
 }
 
 /**

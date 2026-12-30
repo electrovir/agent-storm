@@ -204,6 +204,42 @@ describe(classifyPrCheck.name, () => {
         );
     });
 
+    it('counts a queued gating check as pending rather than a block', () => {
+        assert.deepEquals(
+            selectFrom(
+                classifyPrCheck({
+                    trustedBotLogins: [],
+                    pr: {
+                        ...baseRawPr,
+                        mergeStateStatus: RawMergeState.Blocked,
+                        statusCheckRollup: [
+                            {
+                                name: 'Check Review Status',
+                                status: RawCheckStatus.Queued,
+                                startedAt: '2026-10-01T00:00:00Z',
+                            },
+                        ],
+                    },
+                    threads: [],
+                    viewerLogin: 'viewer',
+                    checkedAt: '2026-10-31T00:00:00Z',
+                }),
+                {
+                    pendingCount: true,
+                    failingChecks: true,
+                    needs: true,
+                    isReadyToMerge: true,
+                },
+            ),
+            {
+                pendingCount: 1,
+                failingChecks: [],
+                needs: [],
+                isReadyToMerge: false,
+            },
+        );
+    });
+
     it('takes the newest workflow run as latest even when its job started first', () => {
         assert.deepEquals(
             selectFrom(
@@ -574,6 +610,47 @@ describe(classifyPrCheck.name, () => {
                 summaryOnlyReReviewLogins: [
                     'summary-only',
                 ],
+            },
+        );
+    });
+
+    it('keeps a summary-only change request when someone else has an open thread', () => {
+        const changeRequest = {
+            author: {
+                login: 'summary-reviewer',
+            },
+            authorAssociation: RawAuthorAssociation.Member,
+            state: RawReviewState.ChangesRequested,
+            submittedAt: '2026-10-02T00:00:00Z',
+        };
+        assert.deepEquals(
+            selectFrom(
+                classifyPrCheck({
+                    trustedBotLogins: [],
+                    pr: {
+                        ...baseRawPr,
+                        latestReviews: [changeRequest],
+                        reviews: [changeRequest],
+                    },
+                    threads: [
+                        createThread([
+                            {
+                                login: 'assignee',
+                                body: 'Please clarify this.',
+                            },
+                        ]),
+                    ],
+                    viewerLogin: 'viewer',
+                    checkedAt: '2026-10-31T00:00:00Z',
+                }),
+                {
+                    reReviewLogins: true,
+                    summaryOnlyReReviewLogins: true,
+                },
+            ),
+            {
+                reReviewLogins: ['summary-reviewer'],
+                summaryOnlyReReviewLogins: ['summary-reviewer'],
             },
         );
     });

@@ -1,4 +1,5 @@
 import {
+    addLatestCheckContexts,
     countAwaitedReviewers,
     GitHubPollingDisableReason,
     openPrNodeShape,
@@ -12,10 +13,13 @@ import {
     ensureError,
     extractErrorMessage,
     filterMap,
+    getObjectTypedEntries,
     getObjectTypedKeys,
+    HttpStatus,
     log,
     mapObjectValuesSync,
     wait,
+    wrapInTry,
 } from '@augment-vir/common';
 import {
     deleteMovedFolder,
@@ -28,10 +32,13 @@ import {
     normalizePath,
     packGraphqlParts,
     readFolderGitEnv,
+    readGhHttpStatus,
     readGitWorktrees,
     readOnlyGitEnv,
+    readRetryAfterResumeAtMs,
     runCommand,
     runGh,
+    splitGhResponseHeaders,
     tryGit,
 } from 'agent-storm-util';
 import {
@@ -53,6 +60,7 @@ import {
     nullableShape,
     parseJsonWithShape,
     recordShape,
+    unknownShape,
 } from 'object-shape-tester';
 import {repoCacheKey} from './branch-prs.js';
 
@@ -193,7 +201,7 @@ export function getGitInfo(
         const {key, stored} = readStoreEntry(gitInfoStore, folder);
         if (
             stored &&
-            Date.now() - stored.readAtMs <
+            performance.now() - stored.readAtMs <
                 (maxAge === defaultGitInfoMaxAge
                     ? defaultGitInfoMaxAge.milliseconds
                     : convertDuration(maxAge, {
@@ -231,7 +239,7 @@ function cacheGitInfo(folder: string, info: Readonly<GitInfo>) {
     const previous = gitInfoStore.get(folder)?.info;
     gitInfoStore.set(folder, {
         info,
-        readAtMs: Date.now(),
+        readAtMs: performance.now(),
     });
     if (previous && gitInfoKeys.some((key) => previous[key] !== info[key])) {
         gitInfoListeners.forEach((listener) => {
@@ -710,29 +718,28 @@ function looksUnauthenticated(stderr: string): boolean {
     );
 }
 
-/**
- * GitHub's docs say to wait at least this long after a secondary rate limit that sends no
- * `retry-after` header, which `gh` never shows us anyway.
- */
+/** Fallback when a secondary rate limit has no retry deadline. */
 const secondaryRateLimitWait: AnyDuration = {
     minutes: 1,
 };
 
 /**
- * When GitHub's GraphQL budget refills, read from the headers of the response that turned the
- * request away: `gh api rate_limit` can report a different GraphQL budget than the one that did. A
- * rate-limit error with points still remaining is a secondary limit, which has no reset time to
- * read. Undefined when the headers don't say.
+ * Uses the response that rejected the request, since `gh api rate_limit` can report a different
+ * GraphQL budget. An exhausted budget and Retry-After can each extend the pause.
  */
-function readRateLimitResumeAtMs(headers: string) {
+export function readRateLimitResumeAtMs(headers: string) {
+    const retryAtMs = readRetryAfterResumeAtMs(
+        /^retry-after:[ \t]*([^\r\n]+)/im.exec(headers)?.[1],
+    );
     const remaining = /^x-ratelimit-remaining:\s*(\d+)/im.exec(headers)?.[1];
     const reset = /^x-ratelimit-reset:\s*(\d+)/im.exec(headers)?.[1];
     if (remaining == undefined || reset == undefined) {
-        return undefined;
+        return retryAtMs;
     }
     return Number(remaining)
-        ? toTimestamp(calculateRelativeDate(getNowInUtcTimezone(), secondaryRateLimitWait))
-        : Number(reset) * 1000;
+        ? (retryAtMs ??
+              toTimestamp(calculateRelativeDate(getNowInUtcTimezone(), secondaryRateLimitWait)))
+        : Math.max(Number(reset) * 1000, retryAtMs ?? 0);
 }
 
 /**
@@ -763,27 +770,10 @@ export async function fetchRateLimitResumeAtMs() {
     ]);
     const restReset = restResult.exitCode === 0 ? Number(restResult.stdout.trim()) : 0;
     const resumeTimes = [
-        readRateLimitResumeAtMs(splitIncludedHeaders(graphqlResult.stdout).headers),
+        readRateLimitResumeAtMs(splitGhResponseHeaders(graphqlResult.stdout).headers),
         restReset ? restReset * 1000 : undefined,
     ].filter(check.isNumber);
     return resumeTimes.length ? Math.max(...resumeTimes) : undefined;
-}
-
-/**
- * Splits what `gh api --include` printed into the response headers and the body. Output without a
- * status line, as when `gh` fails before reaching GitHub, is all body.
- */
-function splitIncludedHeaders(stdout: string) {
-    const headerEnd = /\r?\n\r?\n/.exec(stdout);
-    return stdout.startsWith('HTTP/') && headerEnd
-        ? {
-              headers: stdout.slice(0, headerEnd.index),
-              body: stdout.slice(headerEnd.index + headerEnd[0].length),
-          }
-        : {
-              headers: '',
-              body: stdout,
-          };
 }
 
 /** How long a merged or closed PR keeps its branch's "this branch had a PR" marker. */
@@ -855,7 +845,7 @@ const missingSlugRecheck = {
 
 function readRepoSlugEntry(folder: string) {
     const entry = readStoreEntry(repoSlugStore, folder);
-    return entry.stored?.expiresAtMs != undefined && Date.now() >= entry.stored.expiresAtMs
+    return entry.stored?.expiresAtMs != undefined && performance.now() >= entry.stored.expiresAtMs
         ? {
               key: entry.key,
               stored: undefined,
@@ -901,9 +891,9 @@ function fetchRepoSlug(key: string) {
                 ({stdout}) => parseGithubRemote(stdout),
                 (error: unknown) => {
                     /**
-                     * Git exits with a code when there's no `origin`. Git that never finished, such
-                     * as at the user's process limit, says nothing about the remote, so that read
-                     * isn't kept.
+                     * Git exits with a code when there's no `origin`. Git that never finished, such as
+                     * at the user's process limit, says nothing about the remote, so that read isn't
+                     * kept.
                      */
                     return checkValidShape(error, gitErrorCodeShape) ? null : undefined;
                 },
@@ -912,7 +902,9 @@ function fetchRepoSlug(key: string) {
                 repoSlugStore.set(key, {
                     slug,
                     read: reading,
-                    expiresAtMs: slug ? undefined : Date.now() + missingSlugRecheck.milliseconds,
+                    expiresAtMs: slug
+                        ? undefined
+                        : performance.now() + missingSlugRecheck.milliseconds,
                 });
             }
             return slug || null;
@@ -933,18 +925,14 @@ function fetchRepoSlug(key: string) {
  * [OPEN, CLOSED, MERGED]` list, because a single ordered list lets merge churn push a still-open PR
  * off the end: a repo where twenty PRs merged this week would return zero open ones, and every
  * worktree branch would silently lose its sidebar marker.
- *
- * Both connections are fetched in one call. GitHub charges by how many nested lists the query could
- * return, so each open PR's nested lists count against the open-PR cap: past this cap the query
- * costs 2 points instead of 1.
  */
-const openPrsBatchSize = 70;
+const maxOpenPrsPerRepo = 70;
+/** Bounds the number of PRs whose nested reviews and threads GitHub resolves in one page. */
+const openPrPageSize = 25;
+const reducedOpenPrPageSize = 20;
 /** Terminal PRs only feed the "recently merged" marker, so a short list is plenty. */
 const terminalPrsBatchSize = 20;
-/**
- * Room in a repo's open-PR list, past its count at the last lookup, for PRs opened since. A repo
- * that outgrows it anyway is asked again with the full list.
- */
+/** Room in a repo's first page, past its count at the last lookup, for PRs opened since. */
 const newOpenPrAllowance = 5;
 
 /**
@@ -952,6 +940,11 @@ const newOpenPrAllowance = 5;
  * costs fewer requests, which leaves room for more repos in the same 1-point call.
  */
 const openPrCountByRepo = new Map<string, number>();
+const reposWithReducedOpenPrPages = new Set<string>();
+
+function readOpenPrPageSize(repoKey: string) {
+    return reposWithReducedOpenPrPages.has(repoKey) ? reducedOpenPrPageSize : openPrPageSize;
+}
 
 const terminalPrNodeFields = [
     '      nodes {',
@@ -988,34 +981,47 @@ const openPrNodeFields = [
     '      }',
 ].join('\n');
 
-/** One aliased `repository`, `repo<index>`, per open-PR limit, so a group of repos shares one call. */
-function buildRepoPrsQuery(openPrLimits: ReadonlyArray<number>) {
+type RepoPrsRequest = RepoSlug & {
+    key: ReturnType<typeof repoCacheKey>;
+    openPrLimit: number;
+    afterCursor?: string | undefined;
+};
+
+/** One aliased `repository`, `repo<index>`, per request, so repos can share a first-page call. */
+function buildRepoPrsQuery(group: ReadonlyArray<Readonly<RepoPrsRequest>>) {
     const lines = [
-        `query(${openPrLimits
-            .map((_openPrLimit, index) => `$owner${index}: String!, $name${index}: String!`)
+        `query(${group
+            .map(({afterCursor}, index) => {
+                const cursorVariable = afterCursor ? `, $after${index}: String!` : '';
+                return `$owner${index}: String!, $name${index}: String!${cursorVariable}`;
+            })
             .join(', ')}) {`,
     ];
-    openPrLimits.forEach((openPrLimit, index) => {
-        /** Pushes onto `lines` rather than allocating a `flatMap` array per repo. */
+    group.forEach(({openPrLimit, afterCursor}, index) => {
+        const cursorArgument = afterCursor ? `, after: $after${index}` : '';
         lines.push(
             `  repo${index}: repository(owner: $owner${index}, name: $name${index}) {`,
-            `    open: pullRequests(states: [OPEN], first: ${openPrLimit}, orderBy: {field: UPDATED_AT, direction: DESC}) {`,
-            '      pageInfo { hasNextPage }',
+            `    open: pullRequests(states: [OPEN], first: ${openPrLimit}, orderBy: {field: UPDATED_AT, direction: DESC}${cursorArgument}) {`,
+            '      pageInfo { hasNextPage endCursor }',
             openPrNodeFields,
             '    }',
-            `    terminal: pullRequests(states: [CLOSED, MERGED], first: ${terminalPrsBatchSize}, orderBy: {field: UPDATED_AT, direction: DESC}) {`,
-            terminalPrNodeFields,
-            '    }',
-            '  }',
         );
+        if (!afterCursor) {
+            lines.push(
+                `    terminal: pullRequests(states: [CLOSED, MERGED], first: ${terminalPrsBatchSize}, orderBy: {field: UPDATED_AT, direction: DESC}) {`,
+                terminalPrNodeFields,
+                '    }',
+            );
+        }
+        lines.push('  }');
     });
     lines.push('}');
     return lines.join('\n');
 }
 
-const fullSingleRepoPrsQuery = buildRepoPrsQuery([
-    openPrsBatchSize,
-]);
+const graphqlDataShape = defineShape({
+    data: unknownShape(),
+});
 
 /** One node of {@link terminalPrNodeFields}. */
 const terminalPrNodeShape = defineShape({
@@ -1037,41 +1043,33 @@ const repoPrsResponseShape = defineShape({
                 open: {
                     pageInfo: {
                         hasNextPage: false,
+                        endCursor: nullableShape(''),
                     },
                     nodes: [
                         openPrNodeShape,
                     ],
                 },
-                terminal: {
+                terminal: nullableShape({
                     nodes: [
                         terminalPrNodeShape,
                     ],
-                },
+                }),
             }),
         }),
     ),
 });
 
-type RepoPrsRequest = RepoSlug & {
-    key: ReturnType<typeof repoCacheKey>;
-    openPrLimit: number;
-};
-
 /**
- * Fetch repos' open PRs, plus the terminal ones within {@link terminalPrDisplayWindow}, in as few
- * GraphQL calls as fit in a point each. Answers each repo's `Map<headRefName, PrInfo>` by
- * {@link repoCacheKey}, so callers can resolve a folder's branch to its PR with no further API
- * traffic. Older terminal-state PRs (closed/merged) are dropped from the returned maps so they
- * don't show stale "this branch had a PR" markers in the UI.
+ * Fetches open PRs and recent closed or merged PRs, indexed by repo and then by head branch.
+ * Repositories with more open PRs are read one page at a time to limit the work of each query.
  *
- * Throws {@link GitHubPollingError} on rate-limit or auth failure so the caller can flip the polling
- * kill-switch instead of retrying immediately. A repo that fails any other way (no `gh`, repo not
- * on GitHub, network blip, a timeout, an answer that doesn't match the query) is left out, so the
- * caller keeps what it already knows instead of treating the repo as having no PRs.
+ * Throws {@link GitHubPollingError} when GitHub rate-limits or rejects authentication. If a repo
+ * can't be read through the PR limit, omit it so the caller keeps its previous branch statuses.
  */
 export async function fetchRepoPrs(slugs: ReadonlyArray<Readonly<RepoSlug>>) {
+    const answers = new Map<string, Map<string, PrInfo>>();
     if (!(await isGhAvailable())) {
-        return new Map<string, RepoPrsAnswer>();
+        return answers;
     }
     const requests = slugs.map((slug) => {
         const key = repoCacheKey(slug);
@@ -1079,42 +1077,11 @@ export async function fetchRepoPrs(slugs: ReadonlyArray<Readonly<RepoSlug>>) {
             ...slug,
             key,
             openPrLimit: Math.min(
-                openPrsBatchSize,
-                (openPrCountByRepo.get(key) ?? openPrsBatchSize) + newOpenPrAllowance,
+                readOpenPrPageSize(key),
+                (openPrCountByRepo.get(key) ?? openPrPageSize) + newOpenPrAllowance,
             ),
         };
     });
-    const answers = await fetchRepoPrGroups(requests);
-    const fullRequests = filterMap(
-        requests,
-        (request) => {
-            return request.openPrLimit < openPrsBatchSize &&
-                answers.get(request.key)?.hasMoreOpenPrs
-                ? {
-                      ...request,
-                      openPrLimit: openPrsBatchSize,
-                  }
-                : undefined;
-        },
-        check.isDefined,
-    );
-    if (fullRequests.length) {
-        const fullAnswers = await fetchRepoPrGroups(fullRequests);
-        fullRequests.forEach(({key}) => {
-            if (!fullAnswers.has(key)) {
-                answers.delete(key);
-            }
-        });
-        fullAnswers.forEach((answer, key) => answers.set(key, answer));
-    }
-    answers.forEach((answer, key) => {
-        openPrCountByRepo.set(key, answer.openPrCount);
-    });
-    return answers;
-}
-
-/** Each answered repo by {@link repoCacheKey}, one call per group at a time. */
-async function fetchRepoPrGroups(requests: ReadonlyArray<Readonly<RepoPrsRequest>>) {
     const groups = packGraphqlParts({
         parts: requests,
         /** The open and terminal lists, plus the two lists inside each open PR. */
@@ -1122,105 +1089,211 @@ async function fetchRepoPrGroups(requests: ReadonlyArray<Readonly<RepoPrsRequest
             return 2 + 2 * request.openPrLimit;
         },
     });
-    const answers = new Map<string, RepoPrsAnswer>();
-    /** Sequential, in a loop because `awaitedBlockingMap` would build a results array nobody reads. */
     for (const group of groups) {
-        const groupAnswers = await fetchRepoPrGroup(group);
-        groupAnswers.forEach(
-            ([
-                key,
-                answer,
-            ]) => answers.set(key, answer),
-        );
+        const firstPages = await fetchRepoPrGroup(group);
+        for (const [
+            index,
+            request,
+        ] of group.entries()) {
+            const page = firstPages[`repo${index}`];
+            if (!page?.terminal) {
+                continue;
+            }
+            const openNodes = await fetchOpenPrNodes({
+                request,
+                open: page.open,
+                remaining: maxOpenPrsPerRepo,
+            });
+            if (openNodes) {
+                openPrCountByRepo.set(request.key, openNodes.length);
+                answers.set(
+                    request.key,
+                    buildPrsByBranch({
+                        openNodes: await wrapInTry(
+                            () => {
+                                return addLatestCheckContexts({
+                                    prs: openNodes,
+                                    runQuery: runGraphqlQuery,
+                                });
+                            },
+                            {
+                                handleError(error) {
+                                    if (error instanceof GitHubPollingError) {
+                                        throw error;
+                                    }
+                                    log.warning(
+                                        `PR check lists for ${request.key} failed: ${extractErrorMessage(error)}`,
+                                    );
+                                    return openNodes;
+                                },
+                            },
+                        ),
+                        terminalNodes: page.terminal.nodes,
+                    }),
+                );
+            }
+        }
     }
     return answers;
 }
 
-async function fetchRepoPrGroup(group: ReadonlyArray<Readonly<RepoPrsRequest>>) {
-    const query =
-        check.isLengthExactly(group, 1) && group[0].openPrLimit === openPrsBatchSize
-            ? fullSingleRepoPrsQuery
-            : buildRepoPrsQuery(group.map((request) => request.openPrLimit));
-    const args = [
+function assertGithubPollingAllowed({
+    stderr,
+    headers,
+}: Readonly<{
+    stderr: string;
+    headers: string;
+}>) {
+    if (
+        looksRateLimited(stderr, {
+            headers,
+        })
+    ) {
+        throw new GitHubPollingError(
+            GitHubPollingDisableReason.RateLimited,
+            `GitHub API rate limit hit: ${stderr.trim()}`,
+            readRateLimitResumeAtMs(headers),
+        );
+    } else if (looksUnauthenticated(stderr)) {
+        throw new GitHubPollingError(
+            GitHubPollingDisableReason.Unauthenticated,
+            `GitHub authentication failed: ${stderr.trim()}`,
+        );
+    }
+}
+
+async function runGraphqlQuery(query: string, variables: Readonly<Record<string, string>>) {
+    const result = await runGh([
         'api',
         'graphql',
         '--include',
         '-f',
         `query=${query}`,
+        ...getObjectTypedEntries(variables).flatMap(
+            ([
+                key,
+                value,
+            ]) => {
+                return [
+                    '-f',
+                    `${key}=${value}`,
+                ];
+            },
+        ),
+    ]);
+    const response = splitGhResponseHeaders(result.stdout);
+    if (result.exitCode !== 0) {
+        assertGithubPollingAllowed({
+            stderr: result.stderr,
+            headers: response.headers,
+        });
+        throw new Error(`GitHub request failed: ${result.stderr.trim()}`);
+    }
+    return parseJsonWithShape(response.body, graphqlDataShape).data;
+}
+
+/** The return type is required for recursion. */
+async function fetchOpenPrNodes({
+    request,
+    open,
+    remaining,
+}: Readonly<{
+    request: Readonly<RepoPrsRequest>;
+    open: RepoPrPage['open'];
+    remaining: number;
+}>): Promise<OpenPrNode[] | undefined> {
+    const remainingAfterPage = remaining - open.nodes.length;
+    if (!open.pageInfo.hasNextPage || remainingAfterPage <= 0) {
+        return open.nodes;
+    }
+    const afterCursor = open.pageInfo.endCursor;
+    if (!afterCursor || afterCursor === request.afterCursor || !open.nodes.length) {
+        return undefined;
+    }
+    const nextRequest = {
+        ...request,
+        afterCursor,
+        openPrLimit: Math.min(readOpenPrPageSize(request.key), remainingAfterPage),
+    };
+    const {repo0} = await fetchRepoPrGroup([
+        nextRequest,
+    ]);
+    const laterNodes =
+        repo0 &&
+        (await fetchOpenPrNodes({
+            request: nextRequest,
+            open: repo0.open,
+            remaining: remainingAfterPage,
+        }));
+    return laterNodes
+        ? [
+              ...open.nodes,
+              ...laterNodes,
+          ]
+        : undefined;
+}
+
+async function fetchRepoPrGroup(group: ReadonlyArray<Readonly<RepoPrsRequest>>) {
+    const args = [
+        'api',
+        'graphql',
+        '--include',
+        '-f',
+        `query=${buildRepoPrsQuery(group)}`,
     ];
-    group.forEach(({owner, name}, index) => {
+    group.forEach(({owner, name, afterCursor}, index) => {
         /** Pushes onto `args` rather than allocating a `flatMap` array per repo. */
         args.push('-f', `owner${index}=${owner}`, '-f', `name${index}=${name}`);
+        if (afterCursor) {
+            args.push('-f', `after${index}=${afterCursor}`);
+        }
     });
     const result = await runGh(args);
-    const response = splitIncludedHeaders(result.stdout);
-    if (result.exitCode !== 0 && looksRateLimited(result.stderr)) {
-        throw new GitHubPollingError(
-            GitHubPollingDisableReason.RateLimited,
-            `GitHub API rate limit hit: ${result.stderr.trim()}`,
-            readRateLimitResumeAtMs(response.headers),
-        );
-    } else if (result.exitCode !== 0 && looksUnauthenticated(result.stderr)) {
-        throw new GitHubPollingError(
-            GitHubPollingDisableReason.Unauthenticated,
-            `GitHub authentication failed: ${result.stderr.trim()}`,
-        );
+    const response = splitGhResponseHeaders(result.stdout);
+    if (result.exitCode !== 0) {
+        assertGithubPollingAllowed({
+            stderr: result.stderr,
+            headers: response.headers,
+        });
+        const httpStatus = readGhHttpStatus({
+            headers: response.headers,
+            stderr: result.stderr,
+        });
+        if (httpStatus === HttpStatus.BadGateway || httpStatus === HttpStatus.GatewayTimeout) {
+            group.forEach(({key, openPrLimit}) => {
+                if (openPrLimit > reducedOpenPrPageSize) {
+                    reposWithReducedOpenPrPages.add(key);
+                }
+            });
+        }
     }
     try {
         /**
          * `gh` exits non-zero when GitHub fails any one repo, such as one deleted since, but still
          * prints GitHub's answers for the rest.
          */
-        const answers = parseRepoPrsAnswer(response.body);
-        return filterMap(
-            group,
-            ({key}, index) => {
-                const answer = answers[`repo${index}`];
-                return answer
-                    ? ([
-                          key,
-                          answer,
-                      ] satisfies [
-                          string,
-                          RepoPrsAnswer,
-                      ])
-                    : undefined;
-            },
-            check.isDefined,
-        );
+        return parseRepoPrsAnswer(response.body);
     } catch (error) {
         if (result.exitCode === 0) {
             log.warning(
                 `Unreadable PR list for ${group.map(({key}) => key).join(', ')}: ${extractErrorMessage(error)}`,
             );
         }
-        return [];
+        return {};
     }
 }
 
-type RepoPrsAnswer = NonNullable<ReturnType<typeof parseRepoPrsAnswer>[string]>;
+type RepoPrPage = NonNullable<ReturnType<typeof parseRepoPrsAnswer>[string]>;
 
 /**
- * Each `repo<index>` alias's answer to {@link buildRepoPrsQuery}, undefined for a repository GitHub
- * didn't answer. Throws when the answer doesn't match the query.
+ * Reads each `repo<index>` page, leaving repositories GitHub didn't answer undefined.
  *
- * Exported for tests — everything above it in {@link fetchRepoPrs} needs a live `gh`.
+ * Exported for tests of partial GitHub responses.
  */
 export function parseRepoPrsAnswer(graphqlOutput: string) {
     return mapObjectValuesSync(
         parseJsonWithShape(graphqlOutput, repoPrsResponseShape).data || {},
-        (_alias, repository) => {
-            return repository
-                ? {
-                      prsByBranch: buildPrsByBranch({
-                          openNodes: repository.open.nodes,
-                          terminalNodes: repository.terminal.nodes,
-                      }),
-                      openPrCount: repository.open.nodes.length,
-                      hasMoreOpenPrs: repository.open.pageInfo.hasNextPage,
-                  }
-                : undefined;
-        },
+        (_alias, repository) => repository || undefined,
     );
 }
 
@@ -1238,8 +1311,6 @@ const terminalPrStatuses: Readonly<Record<RawPrState, PrStatus | undefined>> = {
  * Collapse both PR connections into one branch → PR lookup. Open PRs are walked first so a branch
  * that has both an open PR and an older closed one keeps the open one, whatever their update times.
  * Within each list, nodes arrive ordered by `UPDATED_AT` descending and first wins.
- *
- * Exported for tests — everything above it in {@link fetchRepoPrs} needs a live `gh`.
  */
 export function buildPrsByBranch({
     openNodes,

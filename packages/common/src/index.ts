@@ -6,6 +6,7 @@ export * from './folder-paths.js';
 export * from './folder-settings.js';
 export * from './generated/enums.js';
 export * from './generated/shapes.gen.js';
+export * from './github-check-rollup.js';
 export * from './github-pr-status.js';
 export * from './github-raw-enums.js';
 export * from './https-setup-api.js';

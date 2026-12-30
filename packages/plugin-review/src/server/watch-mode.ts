@@ -68,7 +68,7 @@ import {
     unknownShape,
 } from 'object-shape-tester';
 import {isSafeBranchName} from './branch-name.js';
-import {isGitHubRateLimitError} from './github-pr.js';
+import {GitHubPollingPausedError, isGitHubRateLimitError} from './github-pr.js';
 import {listenToAssigneeQueue} from './github-review-queue.js';
 import {
     listenToManualReviewState,
@@ -229,6 +229,7 @@ const gitHubPauseReasons: Readonly<Record<GitHubPollingDisableReason, string>> =
     [GitHubPollingDisableReason.RateLimited]: "GitHub's rate limit is used up",
     [GitHubPollingDisableReason.Unauthenticated]:
         'GitHub rejected the sign-in. Run `gh auth login`',
+    [GitHubPollingDisableReason.Unavailable]: 'The GitHub CLI did not return a response',
 };
 
 const maxPushCount = 10;
@@ -284,11 +285,14 @@ export function getWatchModeInfo(folder: string) {
     }
     const status = entry.isEnabled ? entry.status : WatchModeStatus.Off;
     const message = status === entry.status ? entry.message : '';
-    const watchMode = Object.freeze({
-        status,
-        message: status === WatchModeStatus.Off && isSettledStop(message) ? '' : message,
-        sessionId: '',
-    });
+    const watchMode =
+        status === WatchModeStatus.Off && isSettledStop(message)
+            ? offWatchModeInfo
+            : Object.freeze({
+                  status,
+                  message,
+                  sessionId: '',
+              });
     watchModeInfoByEntry.set(entry, watchMode);
     return watchMode;
 }
@@ -385,21 +389,18 @@ const watchFoldersByEntries = new WeakMap<
 >();
 
 function readWatchFolders() {
-    return getOrSetFromMap(watchFoldersByEntries, watchState.entries, () => {
+    const entries = watchState.entries;
+    return getOrSetFromMap(watchFoldersByEntries, entries, () => {
         const enabledFolders: string[] = [];
         const stoppedEntriesByFolder = new Map<string, Readonly<WatchEntry>>();
-        getObjectTypedEntries(watchState.entries).forEach(
-            ([
-                folder,
-                entry,
-            ]) => {
-                if (entry.isEnabled) {
-                    enabledFolders.push(folder);
-                } else if (entry.closedPrNumber) {
-                    stoppedEntriesByFolder.set(folder, entry);
-                }
-            },
-        );
+        getObjectTypedKeys(entries).forEach((folder) => {
+            const entry = entries[folder];
+            if (entry?.isEnabled) {
+                enabledFolders.push(folder);
+            } else if (entry?.closedPrNumber) {
+                stoppedEntriesByFolder.set(folder, entry);
+            }
+        });
         return {
             enabledFolders,
             stoppedEntriesByFolder,
@@ -445,14 +446,11 @@ async function resumeFoldersWithNewPr(deps: Readonly<WatchModeDeps>) {
     let resuming: Promise<void>[] | undefined;
     stoppedEntriesByFolder.forEach((entry, folder) => {
         const info = foldersByPath.get(folder);
-        const prNumber = Number(info?.prUrl?.split('/').at(-1));
-        if (
-            watchState.entries[folder] === entry &&
-            info &&
-            prNumber &&
-            prNumber !== entry.closedPrNumber &&
-            !finishedPrStatuses[info.prStatus]
-        ) {
+        if (!info || finishedPrStatuses[info.prStatus] || watchState.entries[folder] !== entry) {
+            return;
+        }
+        const prNumber = Number(info.prUrl?.split('/').at(-1));
+        if (prNumber && prNumber !== entry.closedPrNumber) {
             resuming ||= [];
             resuming.push(
                 resumeFolderForPr({
@@ -1798,9 +1796,13 @@ async function checkFolder({
             });
             return;
         }
-        await stopWatching({
-            folder,
-            message: 'This branch has no open PR.',
+        /** Starts over, since the PR this branch gets has nothing to do with an earlier branch's. */
+        await updateEntry(folder, {
+            ...defaultEntry,
+            isEnabled: true,
+            status: WatchModeStatus.Paused,
+            message: 'Waiting for this branch to have an open PR.',
+            lastCheckAt: Date.now(),
         });
         return;
     }
@@ -2354,7 +2356,18 @@ async function runFolder(
         if (cancellation.signal.aborted) {
             return;
         }
-        const failureCount = (watchState.entries[folder]?.failureCount || 0) + 1;
+        const entry = watchState.entries[folder];
+        if (error instanceof GitHubPollingPausedError) {
+            if (entry?.isEnabled) {
+                await pauseWatching({
+                    folder,
+                    entry,
+                    message: `${error.message} Watch will retry.`,
+                });
+            }
+            return;
+        }
+        const failureCount = (entry?.failureCount || 0) + 1;
         const message = extractErrorMessage(error);
         if (isGitHubRateLimitError(error)) {
             /** The next run shows the pause. */
@@ -2430,7 +2443,8 @@ async function loadEntries() {
 
 /**
  * Turns watch mode back on for folders it used to stop on its own and now keeps watching: after
- * passes in a row pushed nothing, when only the user's review was left, and on a detached HEAD.
+ * passes in a row pushed nothing, when only the user's review was left, on a detached HEAD, and on
+ * a branch with no open PR.
  */
 async function resumeIdleStoppedFolders() {
     if (await isAutoWatchModeDisabled()) {
@@ -2449,6 +2463,7 @@ async function resumeIdleStoppedFolders() {
                             'passes in a row pushed nothing',
                             'Only your review is left',
                             'HEAD is detached',
+                            'This branch has no open PR',
                         ].some((message) => entry.message.includes(message))
                     );
                 },

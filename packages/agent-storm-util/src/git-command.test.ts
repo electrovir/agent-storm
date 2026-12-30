@@ -13,6 +13,9 @@ import {
     readFolderGitEnv,
     readGitWorktrees,
     readOnlyGitEnv,
+    runGhCommand,
+    setGhCallLogger,
+    type GhRequestCost,
 } from './git-command.js';
 import {runCommand} from './run-command.js';
 
@@ -206,6 +209,31 @@ describe(packGraphqlParts.name, () => {
             ],
         );
     });
+
+    it('keeps batches below a smaller caller-supplied limit', () => {
+        assert.deepEquals(
+            packGraphqlParts({
+                parts: [
+                    101,
+                    81,
+                    45,
+                    17,
+                ],
+                countRequests(part) {
+                    return part;
+                },
+                maxRequestsPerGroup: 101,
+            }),
+            [
+                [101],
+                [
+                    81,
+                    17,
+                ],
+                [45],
+            ],
+        );
+    });
 });
 
 describe(parseGhDebugOutput.name, () => {
@@ -231,6 +259,9 @@ describe(parseGhDebugOutput.name, () => {
             ),
             {
                 stderr: 'GraphQL: Could not resolve to a PullRequest',
+                httpStatuses: [
+                    200,
+                ],
                 rateLimits: [
                     {
                         resource: 'graphql',
@@ -253,8 +284,122 @@ describe(parseGhDebugOutput.name, () => {
             ),
             {
                 stderr: 'error connecting to api.github.com',
+                httpStatuses: [],
                 rateLimits: [],
             },
         );
+    });
+    it('records each HTTP response even without rate-limit headers', () => {
+        assert.deepEquals(
+            parseGhDebugOutput(
+                [
+                    '* Request at fixture',
+                    '< HTTP/2.0 429 Too Many Requests',
+                    '',
+                    '< HTTP/2.0 403',
+                    '* Request took 2ms',
+                    '* Request at fixture',
+                    '< HTTP/2 200',
+                    '* Request took 3ms',
+                    '* Request at fixture',
+                    '< HTTP/1.1 503 Service Unavailable',
+                    'stream closed',
+                ].join('\n'),
+            ),
+            {
+                stderr: 'stream closed',
+                httpStatuses: [
+                    429,
+                    200,
+                    503,
+                ],
+                rateLimits: [],
+            },
+        );
+    });
+});
+
+describe(runGhCommand.name, () => {
+    it('keeps the highest GitHub counter when commands return older readings', async () => {
+        const root = await mkdtemp(join(tmpdir(), 'agent-storm-gh-fixture-'));
+        const {PATH: originalPath} = process.env;
+        const costs: GhRequestCost['cost'][] = [];
+        const firstResetAt = 2_200_000_000;
+        async function logReadings({
+            resetAt,
+            readings,
+        }: Readonly<{resetAt: number; readings: ReadonlyArray<number>}>) {
+            await runGhCommand({
+                args: readings.flatMap((used) => {
+                    return [
+                        '* Request at fixture',
+                        '< X-Ratelimit-Resource: graphql',
+                        `< X-Ratelimit-Used: ${used}`,
+                        `< X-Ratelimit-Reset: ${resetAt}`,
+                        '* Request took 1ms',
+                    ];
+                }),
+            });
+        }
+
+        try {
+            await writeFile(join(root, 'gh'), '#!/bin/sh\nprintf "%s\\n" "$@" >&2\n', {
+                mode: 0o700,
+            });
+            process.env.PATH = root;
+            setGhCallLogger({
+                isEnabled() {
+                    return true;
+                },
+                log({requests}) {
+                    requests.forEach(({cost}) => costs.push(cost));
+                },
+            });
+            await logReadings({
+                resetAt: firstResetAt,
+                readings: [
+                    Number.NaN,
+                    10,
+                    13,
+                ],
+            });
+            await logReadings({
+                resetAt: firstResetAt,
+                readings: [
+                    11,
+                    13,
+                    15,
+                ],
+            });
+            await logReadings({
+                resetAt: 2_200_003_600,
+                readings: [
+                    2,
+                    4,
+                ],
+            });
+
+            assert.deepEquals(costs, [
+                undefined,
+                undefined,
+                3,
+                undefined,
+                0,
+                2,
+                undefined,
+                2,
+            ]);
+        } finally {
+            setGhCallLogger(undefined);
+            if (originalPath == undefined) {
+                delete process.env.PATH;
+            } else {
+                process.env.PATH = originalPath;
+            }
+            await rm(root, {
+                recursive: true,
+                force: true,
+            });
+        }
     });
 });

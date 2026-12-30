@@ -1,13 +1,17 @@
 import {
+    checkContextFields,
     collaboratorAssociations,
-    failedCheckResults,
+    fetchCheckContexts,
     ForgeType,
     GitHubReaction,
+    isStatusRunning,
     isTrustedBot,
     mergeableMergeStates,
     openPrNodeShape,
     RawActorType,
     RawAuthorAssociation,
+    rawCheckContextPageShape,
+    type rawCheckContextShape,
     RawCheckResult,
     RawCheckStatus,
     RawMergeable,
@@ -15,7 +19,10 @@ import {
     RawPrState,
     RawReviewDecision,
     RawReviewState,
-    runningCheckStatuses,
+    type RawStatusCheck,
+    rawStatusCheckShape,
+    summarizeCheckRollup,
+    toStatusCheck,
 } from '@agent-storm/common';
 import {assertWrap, check} from '@augment-vir/assert';
 import {
@@ -42,6 +49,7 @@ import {
 } from 'object-shape-tester';
 import {
     findOwnPr,
+    GitHubPollingPausedError,
     isGitHubRateLimitError,
     prStatusFields,
     rawPrStatusFields,
@@ -50,36 +58,11 @@ import {
 } from './github-pr.js';
 import {readReviewHost} from './review-host.js';
 
-/** Gating jobs that only go green once everything else does, so they never count as failing work. */
-const gatingCheckNames: ReadonlyArray<string> = [
-    'Check Review Status',
-    'All Tests Done',
-    'PR Review',
-];
-
 const rawLoginShape = defineShape(
     nullableShape({
         login: '',
     }),
 );
-
-/** An empty string for a field the check has no value for, as `gh pr view --json` prints it. */
-const rawStatusCheckShape = defineShape(
-    partialShape({
-        name: '',
-        context: '',
-        workflowName: '',
-        status: unionShape(enumShape(RawCheckStatus), exactShape('')),
-        conclusion: unionShape(enumShape(RawCheckResult), exactShape('')),
-        state: unionShape(enumShape(RawCheckResult), exactShape('')),
-        startedAt: '',
-        createdAt: '',
-        /** An Actions job's is `…/actions/runs/<run id>/job/<job id>`. */
-        detailsUrl: '',
-    }),
-);
-
-export type RawStatusCheck = typeof rawStatusCheckShape.runtimeType;
 
 const rawRequestedReviewerShape = defineShape(
     partialShape({
@@ -197,39 +180,6 @@ const rawReviewThreadShape = defineShape({
 
 export type RawReviewThread = typeof rawReviewThreadShape.runtimeType;
 
-/** A status check rollup entry: an Actions job's `CheckRun` or a third-party `StatusContext`. */
-const rawCheckContextShape = defineShape(
-    partialShape({
-        name: '',
-        /** Null until the run finishes. */
-        conclusion: nullableShape(enumShape(RawCheckResult)),
-        status: nullableShape(enumShape(RawCheckStatus)),
-        startedAt: nullableShape(''),
-        detailsUrl: nullableShape(''),
-        checkSuite: nullableShape({
-            workflowRun: nullableShape({
-                workflow: {
-                    name: '',
-                },
-            }),
-        }),
-        context: '',
-        state: enumShape(RawCheckResult),
-        createdAt: '',
-    }),
-);
-
-const rawCheckContextPageShape = defineShape({
-    totalCount: 0,
-    pageInfo: {
-        hasNextPage: false,
-        endCursor: nullableShape(''),
-    },
-    nodes: [
-        rawCheckContextShape,
-    ],
-});
-
 const rawWatchedPrFields = {
     /**
      * `statusCheckRollup` is never filled here. The rollup is read from `commits` instead.
@@ -329,16 +279,6 @@ const watchedPrResponseShape = defineShape({
                 },
             ],
         },
-    }),
-});
-
-const moreCheckContextsResponseShape = defineShape({
-    repository: nullableShape({
-        object: nullableShape({
-            statusCheckRollup: nullableShape({
-                contexts: rawCheckContextPageShape,
-            }),
-        }),
     }),
 });
 
@@ -541,204 +481,6 @@ export function classifyThread({
     }
 }
 
-function checkName(statusCheck: Readonly<RawStatusCheck>) {
-    return statusCheck.name || statusCheck.context || '';
-}
-
-/** Missing times sort last, so a run that has not started counts as the newest one. */
-function checkStartedAt(statusCheck: Readonly<RawStatusCheck>) {
-    return statusCheck.startedAt || statusCheck.createdAt || '9999';
-}
-
-/**
- * A `CheckRun` reports `conclusion` and a `StatusContext` reports `state`. A cancelled run is
- * usually one a newer run superseded and has nothing for a pass to fix; when it does block the
- * merge, the PR reads as merge blocked instead.
- */
-function isFailed(statusCheck: Readonly<RawStatusCheck>) {
-    const result = statusCheck.conclusion || statusCheck.state;
-    return !!result && result !== RawCheckResult.Cancelled && failedCheckResults[result];
-}
-
-function isStatusRunning(status: RawStatusCheck['status']) {
-    return !!status && runningCheckStatuses[status];
-}
-
-function isRunning(statusCheck: Readonly<RawStatusCheck>) {
-    return (
-        isStatusRunning(statusCheck.status) ||
-        (statusCheck.conclusion || statusCheck.state) === RawCheckResult.Pending
-    );
-}
-
-/** Counts the latest check attempts and uses running jobs to identify stale failures. */
-function summarizeCheckRollup(rollup: ReadonlyArray<Readonly<RawStatusCheck>>) {
-    const runIdsByUrl = new Map<string, number | false>();
-    function workflowRunId({detailsUrl}: Readonly<RawStatusCheck>) {
-        if (!detailsUrl) {
-            return undefined;
-        }
-        const cached = runIdsByUrl.get(detailsUrl);
-        if (cached != undefined) {
-            return cached === false ? undefined : cached;
-        }
-        const runIdText = /\/actions\/runs\/(\d+)/.exec(detailsUrl)?.[1];
-        const runId = runIdText ? Number(runIdText) : undefined;
-        runIdsByUrl.set(detailsUrl, runId ?? false);
-        return runId;
-    }
-
-    /**
-     * A newer workflow run's job can start before an older run's job does, which made a stale pass
-     * look like the latest run while GitHub blocked the merge on the newer failure. GitHub hands
-     * out run ids in creation order, so those decide. A re-run attempt keeps its run id, so start
-     * time breaks ties between attempts of the same job.
-     */
-    function isNewerCheck({
-        statusCheck,
-        than,
-    }: Readonly<{
-        statusCheck: Readonly<RawStatusCheck>;
-        than: Readonly<RawStatusCheck>;
-    }>) {
-        const runId = workflowRunId(statusCheck);
-        const otherRunId = workflowRunId(than);
-        if (runId != undefined && otherRunId != undefined) {
-            if (runId !== otherRunId) {
-                return runId > otherRunId;
-            } else if (checkName(statusCheck) !== checkName(than)) {
-                return false;
-            }
-        }
-        return checkStartedAt(statusCheck) > checkStartedAt(than);
-    }
-
-    function indexRunningChecks(runningChecks: ReadonlyArray<Readonly<RawStatusCheck>>) {
-        const latestByName = new Map<string, Readonly<RawStatusCheck>>();
-        let highestRunId = -Infinity;
-        let latestStart = '';
-        let latestStartWithoutRunId = '';
-        runningChecks.forEach((statusCheck) => {
-            const startedAt = checkStartedAt(statusCheck);
-            latestStart = startedAt > latestStart ? startedAt : latestStart;
-            const runId = workflowRunId(statusCheck);
-            if (runId == undefined) {
-                latestStartWithoutRunId =
-                    startedAt > latestStartWithoutRunId ? startedAt : latestStartWithoutRunId;
-                return;
-            }
-            highestRunId = Math.max(highestRunId, runId);
-            const name = checkName(statusCheck);
-            const latest = latestByName.get(name);
-            if (
-                !latest ||
-                isNewerCheck({
-                    statusCheck,
-                    than: latest,
-                })
-            ) {
-                latestByName.set(name, statusCheck);
-            }
-        });
-        return function hasNewerRunningCheck(failed: Readonly<RawStatusCheck>) {
-            const runId = workflowRunId(failed);
-            const startedAt = checkStartedAt(failed);
-            if (runId == undefined) {
-                return latestStart > startedAt;
-            } else if (highestRunId > runId || latestStartWithoutRunId > startedAt) {
-                return true;
-            }
-            const latest = latestByName.get(checkName(failed));
-            return (
-                !!latest &&
-                isNewerCheck({
-                    statusCheck: latest,
-                    than: failed,
-                })
-            );
-        };
-    }
-
-    const checksByWorkflow = new Map<
-        string,
-        {
-            latestByName: Map<string, Readonly<RawStatusCheck>>;
-            runningChecks: Readonly<RawStatusCheck>[];
-        }
-    >();
-    rollup.forEach((statusCheck) => {
-        const workflowName = statusCheck.workflowName || '';
-        const name = checkName(statusCheck);
-        const isRunningWorkflowJob = !!workflowName && isStatusRunning(statusCheck.status);
-        if (!name && !isRunningWorkflowJob) {
-            return;
-        }
-        let workflow = checksByWorkflow.get(workflowName);
-        if (!workflow) {
-            workflow = {
-                latestByName: new Map(),
-                runningChecks: [],
-            };
-            checksByWorkflow.set(workflowName, workflow);
-        }
-        if (isRunningWorkflowJob) {
-            workflow.runningChecks.push(statusCheck);
-        }
-        if (!name) {
-            return;
-        }
-        const latest = workflow.latestByName.get(name);
-        if (
-            !latest ||
-            isNewerCheck({
-                statusCheck,
-                than: latest,
-            })
-        ) {
-            workflow.latestByName.set(name, statusCheck);
-        }
-    });
-    const failingCheckNames = new Set<string>();
-    let pendingCount = 0;
-    let gatingPendingCount = 0;
-    let hasGatingFailure = false;
-    for (const {latestByName, runningChecks} of checksByWorkflow.values()) {
-        let hasNewerRunningCheck: ReturnType<typeof indexRunningChecks> | undefined;
-        for (const [
-            name,
-            statusCheck,
-        ] of latestByName) {
-            const pending = isRunning(statusCheck) ? 1 : 0;
-            if (gatingCheckNames.includes(name)) {
-                gatingPendingCount += pending;
-                hasGatingFailure ||= isFailed(statusCheck);
-                continue;
-            }
-            pendingCount += pending;
-            /**
-             * A workflow run creates its later jobs only once earlier ones finish, so while a newer
-             * run of the same workflow is still going, an older failure of a job it hasn't created
-             * yet is stale.
-             */
-            if (isFailed(statusCheck)) {
-                if (runningChecks.length) {
-                    hasNewerRunningCheck ||= indexRunningChecks(runningChecks);
-                    if (hasNewerRunningCheck(statusCheck)) {
-                        continue;
-                    }
-                }
-                failingCheckNames.add(name);
-            }
-        }
-    }
-    return {
-        pendingCount,
-        gatingPendingCount,
-        hasGatingFailure,
-        failingChecks: [...failingCheckNames].toSorted(),
-    };
-}
-
 const emptyCheckRollup: ReadonlyArray<Readonly<RawStatusCheck>> = [];
 const checkSummariesByRollup = new WeakMap<
     ReadonlyArray<Readonly<RawStatusCheck>>,
@@ -869,7 +611,7 @@ export function classifyPrCheck({
     if (!cachedCheckSummary) {
         checkSummariesByRollup.set(rollup, checkSummary);
     }
-    const {pendingCount, gatingPendingCount, hasGatingFailure, failingChecks} = checkSummary;
+    const {pendingCount, hasGatingFailure, failingChecks} = checkSummary;
 
     const mergeState = pr.mergeStateStatus || RawMergeState.Unknown;
     const mergeable = pr.mergeable || RawMergeable.Unknown;
@@ -960,7 +702,11 @@ export function classifyPrCheck({
             reReviewLogins.push(login);
         }
     });
-    const summaryOnlyReReviewLogins = reReviewLogins.length ? new Set(reReviewLogins) : undefined;
+    /** `reReviewLogins` already excludes the authors of every thread in `unresolvedThreads`. */
+    const summaryOnlyReReviewLogins =
+        reReviewLogins.length && unresolvedThreads.length < threads.length
+            ? new Set(reReviewLogins)
+            : undefined;
     if (summaryOnlyReReviewLogins) {
         for (const thread of threads) {
             summaryOnlyReReviewLogins.delete(toLogin(thread.comments.nodes[0]?.author));
@@ -988,8 +734,7 @@ export function classifyPrCheck({
      * and review is satisfied means something this check can't see is failing. A failed gate with a
      * review request still open is that reviewer not having approved yet: a human wait.
      */
-    const isBlockedWithNothingOpen =
-        isNothingOpen && !gatingPendingCount && mergeState === RawMergeState.Blocked;
+    const isBlockedWithNothingOpen = isNothingOpen && mergeState === RawMergeState.Blocked;
     const isAwaitingRequestedReview =
         isBlockedWithNothingOpen && hasGatingFailure && requestedReviewers.length > 0;
     const needs = [
@@ -1028,7 +773,6 @@ export function classifyPrCheck({
         actionableThreadIds,
         actionableHumanReplyIds,
         pendingCount,
-        gatingPendingCount,
         /**
          * `failingChecks` belongs to the check summary cached per rollup, so each result gets its
          * own copy.
@@ -1036,7 +780,9 @@ export function classifyPrCheck({
         failingChecks: failingChecks.slice(),
         reReviewLogins,
         /** The `reReviewLogins` who opened no review thread, so left nothing that can be resolved. */
-        summaryOnlyReReviewLogins: summaryOnlyReReviewLogins ? [...summaryOnlyReReviewLogins] : [],
+        summaryOnlyReReviewLogins: summaryOnlyReReviewLogins
+            ? [...summaryOnlyReReviewLogins]
+            : reReviewLogins.slice(),
         needs,
         isReadyToMerge: isNothingOpen && mergeableMergeStates[mergeState],
         isAwaitingRequestedReview,
@@ -1110,7 +856,6 @@ export function formatPrCheck(prCheck: Readonly<PrCheck>) {
             ].join(', ');
         }),
         `pending checks: ${prCheck.pendingCount}`,
-        `pending gating checks: ${prCheck.gatingPendingCount}`,
         `failing checks: ${prCheck.failingChecks.length}`,
         ...prCheck.failingChecks.map((name) => `failing check: ${name}`),
         ...prCheck.needs.map((need) => `needs: ${need}`),
@@ -1118,15 +863,6 @@ export function formatPrCheck(prCheck: Readonly<PrCheck>) {
         `blocked on human feedback: ${prCheck.isBlockedOnHuman ? 'yes' : 'no'}`,
     ].join('\n');
 }
-
-const checkContextFields = [
-    'totalCount',
-    'pageInfo { hasNextPage endCursor }',
-    'nodes {',
-    '  ... on CheckRun { name conclusion status startedAt detailsUrl checkSuite { workflowRun { workflow { name } } } }',
-    '  ... on StatusContext { context state createdAt }',
-    '}',
-].join('\n');
 
 /**
  * Everything one watch mode check reads about the branch's PR, in one request. Each connection
@@ -1163,102 +899,29 @@ const watchedPrQuery = [
     '}',
 ].join('\n');
 
-const moreCheckContextsQuery = [
-    'query($owner: String!, $repo: String!, $sha: GitObjectID!, $after: String!) {',
-    '  repository(owner: $owner, name: $repo) {',
-    `    object(oid: $sha) { ... on Commit { statusCheckRollup { contexts(first: 100, after: $after) { ${checkContextFields} } } } }`,
-    '  }',
-    '}',
-].join('\n');
-
-/**
- * The full rollup starting with `page`. A rerun adds entries rather than replacing them, so a busy
- * PR can pass one page, and a check missing from the rollup would read as not failing.
- */
-async function fetchCheckContexts({
-    owner,
-    repoName,
-    sha,
-    page,
-}: Readonly<{
-    owner: string;
-    repoName: string;
-    sha: string;
-    page: Readonly<typeof rawCheckContextPageShape.runtimeType>;
-}>) {
-    const seenCursors = new Set<string>();
-    const checks = page.nodes.map(toStatusCheck);
-    let pageInfo = page.pageInfo;
-    while (pageInfo.hasNextPage) {
-        const cursor = pageInfo.endCursor;
-        if (!cursor || seenCursors.has(cursor)) {
-            throw new Error(
-                'The GitHub cursor for the next page of PR checks is missing or repeated.',
-            );
-        }
-        const nextPage = assertWrapValidShape(
-            await runGraphql(moreCheckContextsQuery, {
-                owner,
-                repo: repoName,
-                sha,
-                after: cursor,
-            }),
-            moreCheckContextsResponseShape,
-        ).repository?.object?.statusCheckRollup?.contexts;
-        if (!nextPage) {
-            throw new Error('GitHub response is missing the next page of PR checks.');
-        }
-        seenCursors.add(cursor);
-        pageInfo = nextPage.pageInfo;
-        nextPage.nodes.forEach((node) => {
-            checks.push(toStatusCheck(node));
-        });
-    }
-    return checks;
-}
-
-function toStatusCheck({
-    name,
-    context,
-    checkSuite,
-    status,
-    conclusion,
-    state,
-    startedAt,
-    createdAt,
-    detailsUrl,
-}: Readonly<typeof rawCheckContextShape.runtimeType>) {
-    return {
-        name: name || '',
-        context: context || '',
-        workflowName: checkSuite?.workflowRun?.workflow.name || '',
-        status: status || '',
-        conclusion: conclusion || '',
-        state: state || '',
-        startedAt: startedAt || '',
-        createdAt: createdAt || '',
-        detailsUrl: detailsUrl || '',
-    } satisfies RawStatusCheck;
-}
-
-const pendingCheckContextReads = new Map<string, Promise<ReadonlyArray<RawStatusCheck>>>();
+const pendingCheckContextReads = new Map<
+    string,
+    Promise<Array<typeof rawCheckContextShape.runtimeType>>
+>();
 const checkContextPageHashes = new WeakMap<
     Parameters<typeof fetchCheckContexts>[0]['page'],
     string
 >();
-const singlePageCheckContexts = new WeakMap<
-    Parameters<typeof fetchCheckContexts>[0]['page'],
+const statusChecksByContexts = new WeakMap<
+    ReadonlyArray<Readonly<typeof rawCheckContextShape.runtimeType>>,
     ReadonlyArray<RawStatusCheck>
 >();
 
 function readCheckContexts({
     state,
     ...params
-}: Readonly<Parameters<typeof fetchCheckContexts>[0] & {state: RawCheckResult}>) {
+}: Readonly<
+    Omit<Parameters<typeof fetchCheckContexts>[0], 'runQuery'> & {
+        state: RawCheckResult;
+    }
+>) {
     if (!params.page.pageInfo.hasNextPage) {
-        return getOrSetFromMap(singlePageCheckContexts, params.page, () => {
-            return params.page.nodes.map(toStatusCheck);
-        });
+        return params.page.nodes;
     }
     const pageHash = getOrSetFromMap(checkContextPageHashes, params.page, () => {
         return createHash('sha256').update(JSON.stringify(params.page)).digest('hex');
@@ -1273,7 +936,12 @@ function readCheckContexts({
     if (pending) {
         return pending;
     }
-    const fetching = fetchCheckContexts(params);
+    const fetching = fetchCheckContexts({
+        ...params,
+        runQuery(query, variables) {
+            return runGraphql(query, variables, readReviewHost());
+        },
+    });
     pendingCheckContextReads.set(key, fetching);
     function clearPendingRead() {
         pendingCheckContextReads.delete(key);
@@ -1303,7 +971,7 @@ const checkContextCache = new Map<
         sha: string;
         state: RawCheckResult;
         firstPage: Readonly<typeof rawCheckContextPageShape.runtimeType>;
-        contexts: ReadonlyArray<RawStatusCheck>;
+        contexts: Array<typeof rawCheckContextShape.runtimeType>;
     }
 >();
 
@@ -1446,18 +1114,22 @@ async function fetchBranchChangeKeys({
                 branches: chunk,
                 fullRepoName: `${owner}/${repoName}`,
                 repository: assertWrapValidShape(
-                    await runGraphql(readBranchChangeQuery(chunk.length), {
-                        owner,
-                        repo: repoName,
-                        ...typedObjectFromEntries(
-                            chunk.map((branch, index) => {
-                                return [
-                                    `branch${index}`,
-                                    branch,
-                                ];
-                            }),
-                        ),
-                    }),
+                    await runGraphql(
+                        readBranchChangeQuery(chunk.length),
+                        {
+                            owner,
+                            repo: repoName,
+                            ...typedObjectFromEntries(
+                                chunk.map((branch, index) => {
+                                    return [
+                                        `branch${index}`,
+                                        branch,
+                                    ];
+                                }),
+                            ),
+                        },
+                        readReviewHost(),
+                    ),
                     branchChangeResponseShape,
                 ).repository,
             });
@@ -1468,8 +1140,8 @@ async function fetchBranchChangeKeys({
 
 /**
  * The {@link toBranchChangeKeys} key of `branch`, from calls shared with every branch of the same
- * repo checked recently. An empty result prompts a full PR check. Rate limits reject so Watch can
- * pause before making another request.
+ * repo checked recently. An empty result prompts a full PR check. Rate limits and an unavailable
+ * GitHub CLI reject so Watch can pause before trying again.
  */
 export async function readBranchChangeKey({
     owner,
@@ -1546,7 +1218,7 @@ export async function readBranchChangeKey({
                 batch: undefined,
             });
         }
-        if (isGitHubRateLimitError(error)) {
+        if (error instanceof GitHubPollingPausedError || isGitHubRateLimitError(error)) {
             throw error;
         }
         return '';
@@ -1619,11 +1291,15 @@ export async function fetchPrCheck({
     const pending = pendingWatchedPrReads.get(branchKey);
     const read = pending || {
         checkedAt: toUtcIsoString(getNowInUtcTimezone()),
-        response: runGraphql(watchedPrQuery, {
-            owner,
-            repo: repoName,
-            branch,
-        })
+        response: runGraphql(
+            watchedPrQuery,
+            {
+                owner,
+                repo: repoName,
+                branch,
+            },
+            readReviewHost(),
+        )
             .then((response) => assertWrapValidShape(response, watchedPrResponseShape))
             .finally(() => {
                 pendingWatchedPrReads.delete(branchKey);
@@ -1656,14 +1332,6 @@ export async function fetchPrCheck({
             prCheck: undefined,
         };
     }
-    await shareFolderPrStatus({
-        folder,
-        slug: {
-            owner,
-            name: repoName,
-        },
-        pr,
-    });
     /** Watch stops for closed and merged PRs regardless of their check results. */
     const headCommit = pr.state === RawPrState.Open ? pr.commits.nodes[0]?.commit : undefined;
     const cachedCheckContexts = checkContextCache.get(branchKey);
@@ -1706,6 +1374,38 @@ export async function fetchPrCheck({
             checkContextCache.delete(branchKey);
         }
     }
+    await shareFolderPrStatus({
+        folder,
+        slug: {
+            owner,
+            name: repoName,
+        },
+        pr: headCommit?.statusCheckRollup
+            ? {
+                  ...pr,
+                  commits: {
+                      nodes: [
+                          {
+                              commit: {
+                                  statusCheckRollup: {
+                                      ...headCommit.statusCheckRollup,
+                                      contexts: {
+                                          pageInfo: {
+                                              hasNextPage: false,
+                                          },
+                                          nodes: checkContexts,
+                                      },
+                                  },
+                              },
+                          },
+                      ],
+                  },
+              }
+            : pr,
+    });
+    const statusChecks = getOrSetFromMap(statusChecksByContexts, checkContexts, () => {
+        return checkContexts.map(toStatusCheck);
+    });
     const [
         settings,
         folderSettings,
@@ -1721,10 +1421,10 @@ export async function fetchPrCheck({
     const queuedSuiteChecks = findQueuedSuiteChecks(headCommit?.checkSuites.nodes || []);
     const statusCheckRollup = queuedSuiteChecks.length
         ? [
-              ...checkContexts,
+              ...statusChecks,
               ...queuedSuiteChecks,
           ]
-        : checkContexts;
+        : statusChecks;
     const prCheck = classifyPrCheck({
         pr: {
             ...pr,

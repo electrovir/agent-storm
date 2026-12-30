@@ -1,6 +1,7 @@
 // cspell:words hooray reactable unresolve
 
 import {
+    checkContextFields,
     checkResultStates,
     countAwaitedReviewers,
     GitHubCheckState,
@@ -10,14 +11,16 @@ import {
     GitHubReviewState,
     openPrNodeShape,
     PrStatus,
+    rawCheckContextPageShape,
     RawCheckContextType,
     RawCheckResult,
     RawCheckStatus,
     RawPrState,
     RawReviewState,
     toOpenPrStatus,
+    type OpenPrNode,
 } from '@agent-storm/common';
-import {type RepoSlug} from '@agent-storm/core/server';
+import {type PluginServerHost, type RepoSlug} from '@agent-storm/core/server';
 import {check} from '@augment-vir/assert';
 import {
     chunkArray,
@@ -25,10 +28,18 @@ import {
     extractErrorMessage,
     filterMap,
     getObjectTypedEntries,
+    HttpStatus,
     wrapInTry,
     type SelectFrom,
 } from '@augment-vir/common';
-import {extractCommandStderr, looksRateLimited, normalizePath, runGh} from 'agent-storm-util';
+import {
+    extractCommandStderr,
+    looksRateLimited,
+    normalizePath,
+    readGhHttpStatus,
+    runGh,
+    splitGhResponseHeaders,
+} from 'agent-storm-util';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {
     assertWrapValidShape,
@@ -103,16 +114,17 @@ export const commentFields = [
  * union: Actions jobs are `CheckRun` (with a `conclusion` once finished) and third-party statuses
  * are `StatusContext` (with a `state`).
  */
-const maxCheckRuns = 50;
+const maxCheckRuns = 100;
 
 const statusCheckRollupFields = [
     'statusCheckRollup {',
     '  state',
     `  contexts(first: ${maxCheckRuns}) {`,
+    '    pageInfo { hasNextPage }',
     '    nodes {',
     '      __typename',
-    '      ... on CheckRun { name conclusion status detailsUrl checkSuite { workflowRun { workflow { name } } } }',
-    '      ... on StatusContext { context state targetUrl description }',
+    '      ... on CheckRun { name conclusion status startedAt detailsUrl checkSuite { workflowRun { workflow { name } } } }',
+    '      ... on StatusContext { context state createdAt targetUrl description }',
     '    }',
     '  }',
     '}',
@@ -207,7 +219,7 @@ const threadPrStatusFields = [
     'thread { pullRequest {',
     `  url state headRefName baseRefName mergeStateStatus reviewDecision body author { login } ${prStatusFields}`,
     '  baseRepository { name owner { login } }',
-    '  commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }',
+    `  commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { ${checkContextFields} } } } } }`,
     `  reviewThreads(first: ${maxThreads}) { nodes { isResolved } }`,
     '  reviewRequests { totalCount }',
     '} }',
@@ -252,6 +264,7 @@ const threadMutationResponseShape = defineShape({
                             commit: {
                                 statusCheckRollup: nullableShape({
                                     state: enumShape(RawCheckResult),
+                                    contexts: rawCheckContextPageShape,
                                 }),
                             },
                         },
@@ -281,13 +294,24 @@ const graphqlResponseShape = defineShape({
     ]),
 });
 
+export class GitHubPollingPausedError extends Error {
+    public override readonly name = 'GitHubPollingPausedError';
+}
+
+export class GitHubGatewayError extends Error {
+    public override readonly name = 'GitHubGatewayError';
+}
+
 /** Whether `error` is GitHub rejecting a request for going over its rate limits. */
 export function isGitHubRateLimitError(error: unknown) {
-    return looksRateLimited(
-        [
-            extractErrorMessage(error),
-            extractCommandStderr(error),
-        ].join('\n'),
+    return (
+        !(error instanceof GitHubGatewayError) &&
+        looksRateLimited(
+            [
+                extractErrorMessage(error),
+                extractCommandStderr(error),
+            ].join('\n'),
+        )
     );
 }
 
@@ -297,14 +321,32 @@ export function isGitHubRateLimitError(error: unknown) {
  * which GraphQL coerces into the declared variable types — including the `ReactionContent` enum,
  * whose values are already GitHub's own literals.
  *
- * Throws with GitHub's own message on failure. Unlike the sidebar's polling sweep, this runs
- * because the user opened the pane, so a rate-limit or auth failure belongs on screen rather than
- * silently flipping a kill-switch.
+ * Background polls consult the host's shared pause and report rate limits and unavailable
+ * responses.
  */
-export async function runGraphql(query: string, variables: Readonly<Record<string, string>>) {
+export async function runGraphql(
+    query: string,
+    variables: Readonly<Record<string, string>>,
+    pollingHost?:
+        | Readonly<
+              SelectFrom<
+                  PluginServerHost,
+                  {
+                      readGitHubPause: true;
+                      pauseGitHubForRateLimit: true;
+                      pauseGitHubForUnavailable: true;
+                  }
+              >
+          >
+        | undefined,
+) {
+    if (pollingHost?.readGitHubPause()) {
+        throw new GitHubPollingPausedError('GitHub polling is paused.');
+    }
     const result = await runGh([
         'api',
         'graphql',
+        ...(pollingHost ? ['--include'] : []),
         '-f',
         `query=${query}`,
         ...getObjectTypedEntries(variables).flatMap(
@@ -323,28 +365,50 @@ export async function runGraphql(query: string, variables: Readonly<Record<strin
      * On an HTTP error `gh` prints the response body to stdout, and GitHub's 5xx bodies are HTML
      * pages, not JSON.
      */
-    const parsed = wrapInTry(
-        () => parseJsonWithShape(result.stdout || '{}', graphqlResponseShape),
-        {
-            fallbackValue: undefined,
-        },
-    );
-    if (!parsed) {
-        throw new Error(
-            `GitHub request failed: ${result.stderr.trim() || 'GitHub sent back a non-JSON response'}. Try again shortly.`,
-        );
-    }
-    const errorMessage = parsed.errors?.map((error) => error.message).join('; ');
-    if (errorMessage) {
-        /** `isGitHubRateLimitError` finds a rate limit in the error's `stderr`. */
-        throw Object.assign(new Error(`GitHub rejected the request: ${errorMessage}`), {
-            stderr: result.stderr,
-        });
-    } else if (result.exitCode === 0) {
+    const {body, headers} = splitGhResponseHeaders(result.stdout);
+    const parsed = wrapInTry(() => parseJsonWithShape(body || '{}', graphqlResponseShape), {
+        fallbackValue: undefined,
+    });
+    const errorMessage = parsed?.errors?.map((error) => error.message).join('; ');
+    if (parsed && !errorMessage && result.exitCode === 0) {
         return parsed.data;
-    } else {
-        throw new Error(`GitHub request failed: ${result.stderr.trim() || 'unknown gh failure'}`);
     }
+    /** With an empty stderr, Node's exit error repeats the command arguments. */
+    const stderr = result.stderr.startsWith('Command failed: gh ') ? '' : result.stderr.trim();
+    const spawnError = /^spawn gh (E[A-Z]+)$/.exec(stderr)?.[1];
+    if (result.exitCode && spawnError) {
+        const message = `The GitHub CLI (gh) could not start (${spawnError}).`;
+        pollingHost?.pauseGitHubForUnavailable?.(message);
+        throw new GitHubPollingPausedError(message);
+    }
+    const message = parsed
+        ? errorMessage
+            ? `GitHub rejected the request: ${errorMessage}`
+            : `GitHub request failed: ${stderr || 'unknown gh failure'}`
+        : `GitHub request failed: ${stderr || 'GitHub sent back a non-JSON response'}. Try again shortly.`;
+    const httpStatus = readGhHttpStatus({
+        headers,
+        stderr,
+    });
+    const isGatewayError =
+        httpStatus === HttpStatus.BadGateway || httpStatus === HttpStatus.GatewayTimeout;
+    if (pollingHost && !isGatewayError) {
+        if (
+            looksRateLimited(`${message}\n${stderr}`, {
+                headers,
+            })
+        ) {
+            await pollingHost.pauseGitHubForRateLimit(message, headers);
+            throw new GitHubPollingPausedError(message);
+        } else if (result.exitCode && !headers && !httpStatus && !body.trim()) {
+            const unavailableMessage = 'The GitHub CLI (gh) failed without returning a response.';
+            pollingHost.pauseGitHubForUnavailable?.(unavailableMessage);
+            throw new GitHubPollingPausedError(unavailableMessage);
+        }
+    }
+    throw Object.assign(isGatewayError ? new GitHubGatewayError(message) : new Error(message), {
+        stderr,
+    });
 }
 
 const prStates: Readonly<Record<RawPrState, GitHubPrState>> = {
@@ -541,6 +605,7 @@ const rawCheckRunShape = defineShape({
     /** Null until the run finishes. */
     conclusion: nullableShape(enumShape(RawCheckResult)),
     status: enumShape(RawCheckStatus),
+    startedAt: nullableShape(''),
     detailsUrl: nullableShape(''),
     checkSuite: {
         workflowRun: nullableShape({
@@ -555,6 +620,7 @@ const rawStatusContextShape = defineShape({
     __typename: exactShape(RawCheckContextType.StatusContext),
     context: '',
     state: enumShape(RawCheckResult),
+    createdAt: '',
     targetUrl: nullableShape(''),
     description: nullableShape(''),
 });
@@ -595,6 +661,9 @@ export const rawPrShape = defineShape({
                     statusCheckRollup: nullableShape({
                         state: enumShape(RawCheckResult),
                         contexts: {
+                            pageInfo: {
+                                hasNextPage: false,
+                            },
                             nodes: [
                                 rawCheckContextShape,
                             ],
@@ -1083,12 +1152,9 @@ type StatusFieldsPr = Readonly<
             nodes: ReadonlyArray<
                 Readonly<{
                     commit: Readonly<{
-                        statusCheckRollup?:
-                            | Readonly<{
-                                  state: RawCheckResult;
-                              }>
-                            | null
-                            | undefined;
+                        statusCheckRollup?: NonNullable<
+                            NonNullable<OpenPrNode['headRef']>['target']
+                        >['statusCheckRollup'];
                     }>;
                 }>
             >;

@@ -1,23 +1,31 @@
-// cspell:words gitdir
+// cspell:words esac gitdir
 
 import {PrStatus, RawPrState, type OpenPrNode} from '@agent-storm/common';
-import {assert} from '@augment-vir/assert';
-import {createArray} from '@augment-vir/common';
+import {assert, assertWrap} from '@augment-vir/assert';
+import {createArray, shellQuote} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {runCommand, startPerfTrace} from 'agent-storm-util';
-import {calculateRelativeDate, getNowInUtcTimezone, toUtcIsoString} from 'date-vir';
+import {
+    calculateRelativeDate,
+    getNowInUtcTimezone,
+    toHttpDateString,
+    toUtcIsoString,
+} from 'date-vir';
 import {execFile} from 'node:child_process';
 import {mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {mock} from 'node:test';
 import {promisify} from 'node:util';
 import {
     addWorktree,
     buildPrsByBranch,
+    fetchRepoPrs,
     forgetGitInfo,
     getCurrentBranch,
     getGitInfo,
     getRepoSlug,
+    GitHubPollingError,
     isWorktreeRoot,
     listenToGitInfoChanges,
     listWorktreeChildren,
@@ -575,14 +583,9 @@ describe(parseRepoPrsAnswer.name, () => {
     }
 
     it('reads a well-formed answer', () => {
-        assert.deepEquals(
-            parseRepoPrsAnswer(graphqlOutput(RawPrState.Merged)).repo0?.prsByBranch.get('feature'),
-            {
-                url: 'https://github.com/owner/name/pull/1',
-                title: 'Fix the feature',
-                status: PrStatus.Merged,
-                baseBranch: 'main',
-            },
+        assert.strictEquals(
+            parseRepoPrsAnswer(graphqlOutput(RawPrState.Merged)).repo0?.terminal?.nodes[0]?.state,
+            RawPrState.Merged,
         );
     });
     it('rejects a PR state the query never returns', () => {
@@ -598,6 +601,252 @@ describe(parseRepoPrsAnswer.name, () => {
                 }),
             ).repo0,
         );
+    });
+});
+
+describe(fetchRepoPrs.name, () => {
+    it('reduces open PR pages on the next refresh after a GitHub gateway failure', async () => {
+        const folder = await mkdtemp(join(tmpdir(), 'agent-storm-pr-gateway-'));
+        const {PATH: previousPath} = process.env;
+        const nodes = openPrNodes(
+            createArray(41, (index) => {
+                return {
+                    url: `https://github.com/owner/name/pull/${index + 1}`,
+                    headRefName: `feature-${index + 1}`,
+                };
+            }),
+        );
+        try {
+            await writeFile(
+                join(folder, 'gh'),
+                [
+                    '#!/bin/sh',
+                    `exec ${shellQuote(process.execPath)} - "$@" <<'JAVASCRIPT'`,
+                    String.raw`
+const args = process.argv.slice(2);
+if (args[0] === 'auth') process.exit(0);
+const query = args.find((arg) => arg.startsWith('query='));
+const names = args.filter((arg) => /^name\d+=/.test(arg)).map((arg) => arg.split('=')[1]);
+const limits = [...query.matchAll(/open: pullRequests\(states: \[OPEN\], first: (\d+),/g)];
+const largePage = Number(limits[0][1]);
+const after = Number(args.find((arg) => arg.startsWith('after0='))?.split('=')[1] || 0);
+if (largePage === 25 && (names.length > 1 || after)) {
+    if (after) {
+        process.stderr.write('gh: HTTP 504\n');
+    } else {
+        process.stdout.write('HTTP/2 502\r\n\r\n<html></html>');
+    }
+    process.exitCode = 1;
+} else {
+    const data = Object.fromEntries(names.map((name, index) => {
+        const end = after + Number(limits[index][1]);
+        const remaining = name === 'small' ? [] : ${JSON.stringify(nodes)};
+        if (name === 'small' && names.length > 1 && end !== 5) process.exit(1);
+        return ['repo' + index, {
+            open: {
+                pageInfo: {hasNextPage: end < remaining.length, endCursor: String(end)},
+                nodes: remaining.slice(after, end),
+            },
+            ...(!after && {terminal: {nodes: []}}),
+        }];
+    }));
+    process.stdout.write(JSON.stringify({data}));
+}
+`,
+                    'JAVASCRIPT',
+                ].join('\n'),
+                {
+                    mode: 0o700,
+                },
+            );
+            process.env.PATH = folder;
+
+            const small = {
+                owner: 'owner',
+                name: 'small',
+            };
+            const packed = [
+                {
+                    owner: 'owner',
+                    name: 'packed',
+                },
+                small,
+            ];
+            const continued = [
+                {
+                    owner: 'owner',
+                    name: 'continued',
+                },
+            ];
+            await fetchRepoPrs([small]);
+            assert.isEmpty(await fetchRepoPrs(packed));
+            assert.isEmpty(await fetchRepoPrs(continued));
+
+            for (const repos of [
+                packed,
+                continued,
+            ]) {
+                const answers = await fetchRepoPrs(repos);
+                const prs = assertWrap.isDefined(answers.get(`owner/${repos[0]?.name}`));
+                assert.deepEquals(
+                    [...prs.keys()],
+                    nodes.map((node) => node.headRefName),
+                );
+                if (repos === packed) {
+                    assert.isEmpty(assertWrap.isDefined(answers.get('owner/small')));
+                }
+            }
+        } finally {
+            if (previousPath == undefined) {
+                delete process.env.PATH;
+            } else {
+                process.env.PATH = previousPath;
+            }
+            await rm(folder, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+
+    it('caps each open PR page, keeps terminal markers, and surfaces a rate limit', async () => {
+        const folder = await mkdtemp(join(tmpdir(), 'agent-storm-repo-prs-'));
+        const {PATH: previousPath} = process.env;
+        const retryAfter = toHttpDateString(
+            calculateRelativeDate(getNowInUtcTimezone(), {
+                minutes: 3,
+            }),
+        );
+        const openNodes = openPrNodes(
+            createArray(70, (index) => {
+                return {
+                    url: `https://github.com/owner/name/pull/${index + 1}`,
+                    headRefName: `feature-${index + 1}`,
+                };
+            }),
+        );
+        const recentlyMerged = [
+            'merged',
+            'feature-70',
+        ].map((headRefName, index) => {
+            return {
+                url: `https://github.com/owner/name/pull/${100 + index}`,
+                headRefName,
+                state: RawPrState.Merged,
+                closedAt: daysAgoIso(1),
+                baseRefName: 'main',
+                title: 'Merged feature',
+            };
+        });
+        function page({
+            start,
+            end,
+            cursor,
+        }: Readonly<{start: number; end: number; cursor: string}>) {
+            return JSON.stringify({
+                data: {
+                    repo0: {
+                        open: {
+                            pageInfo: {
+                                hasNextPage: true,
+                                endCursor: cursor,
+                            },
+                            nodes: openNodes.slice(start, end),
+                        },
+                        ...(!start && {
+                            terminal: {
+                                nodes: recentlyMerged,
+                            },
+                        }),
+                    },
+                },
+            });
+        }
+
+        try {
+            await writeFile(
+                join(folder, 'gh'),
+                [
+                    '#!/bin/sh',
+                    'case "$*" in',
+                    '  "auth status") exit 0 ;;',
+                    String.raw`  *"name0=limited"*"after0="*) printf '%s\r\n' 'HTTP/2 429' 'Retry-After: ${retryAfter}' '' '{}'; printf '%s\n' 'HTTP 429 Too Many Requests' >&2; exit 1 ;;`,
+                    '  *"after0="*"terminal:"* | *"terminal:"*"after0="*) exit 1 ;;',
+                    String.raw`  *"first: 25,"*"terminal:"*) printf '%s\n' '${page({
+                        start: 0,
+                        end: 25,
+                        cursor: 'next-page',
+                    })}' ;;`,
+                    String.raw`  *"first: 25,"*'after: $after0'*"after0=next-page") printf '%s\n' '${page(
+                        {
+                            start: 25,
+                            end: 50,
+                            cursor: 'last-page',
+                        },
+                    )}' ;;`,
+                    String.raw`  *"first: 20,"*'after: $after0'*"after0=last-page") printf '%s\n' '${page(
+                        {
+                            start: 50,
+                            end: 70,
+                            cursor: 'beyond-limit',
+                        },
+                    )}' ;;`,
+                    '  *) exit 1 ;;',
+                    'esac',
+                ].join('\n'),
+                {
+                    mode: 0o700,
+                },
+            );
+            process.env.PATH = folder;
+
+            const answers = await fetchRepoPrs([
+                {
+                    owner: 'owner',
+                    name: 'name',
+                },
+            ]);
+            const prs = assertWrap.isDefined(answers.get('owner/name'));
+            assert.deepEquals(
+                {
+                    count: prs.size,
+                    first: prs.get('feature-1')?.url,
+                    last: prs.get('feature-70')?.url,
+                    merged: prs.get('merged')?.status,
+                },
+                {
+                    count: 71,
+                    first: 'https://github.com/owner/name/pull/1',
+                    last: 'https://github.com/owner/name/pull/70',
+                    merged: PrStatus.Merged,
+                },
+            );
+            const pollingError = await assertWrap.throws(
+                () => {
+                    return fetchRepoPrs([
+                        {
+                            owner: 'owner',
+                            name: 'limited',
+                        },
+                    ]);
+                },
+                {
+                    matchMessage: 'GitHub API rate limit hit',
+                },
+            );
+            assert.instanceOf(pollingError, GitHubPollingError);
+            assert.strictEquals(pollingError.resumeAtMs, Date.parse(retryAfter));
+        } finally {
+            if (previousPath == undefined) {
+                delete process.env.PATH;
+            } else {
+                process.env.PATH = previousPath;
+            }
+            await rm(folder, {
+                recursive: true,
+                force: true,
+            });
+        }
     });
 });
 
@@ -990,7 +1239,54 @@ describe('worktrees', () => {
     });
 });
 
+async function withUnbornCheckout(callback: (folder: string) => Promise<void>) {
+    const folder = await mkdtemp(join(tmpdir(), 'agent-storm-git-'));
+    try {
+        await Promise.all([
+            mkdir(join(folder, '.git', 'objects'), {
+                recursive: true,
+            }),
+            mkdir(join(folder, '.git', 'refs'), {
+                recursive: true,
+            }),
+        ]);
+        await writeFile(join(folder, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+        await callback(folder);
+    } finally {
+        forgetGitInfo(folder);
+        await rm(folder, {
+            recursive: true,
+            force: true,
+        });
+    }
+}
+
 describe(getGitInfo.name, () => {
+    it('expires Git status by elapsed time through wall clock changes', async () => {
+        await withUnbornCheckout(async (folder) => {
+            let wallTime = 100_000;
+            let elapsedTime = 0;
+            const wallClock = mock.method(Date, 'now', () => wallTime);
+            const elapsedClock = mock.method(performance, 'now', () => elapsedTime);
+            try {
+                const clean = await getGitInfo(folder);
+                assert.isFalse(clean.dirty);
+                await writeFile(join(folder, 'new.txt'), 'new\n');
+
+                wallTime = 200_000;
+                elapsedTime = 1000;
+                assert.strictEquals(await getGitInfo(folder), clean);
+
+                wallTime = 40_000;
+                elapsedTime = 2000;
+                assert.isTrue((await getGitInfo(folder)).dirty);
+            } finally {
+                wallClock.mock.restore();
+                elapsedClock.mock.restore();
+            }
+        });
+    });
+
     async function withCheckout(
         callback: (folder: string) => Promise<void>,
         {isUnborn}: Readonly<{isUnborn?: boolean | undefined}> = {},
@@ -1310,6 +1606,39 @@ describe(getCurrentBranch.name, () => {
 });
 
 describe(getRepoSlug.name, () => {
+    it('expires a missing origin by elapsed time through wall clock changes', async () => {
+        await withUnbornCheckout(async (folder) => {
+            let wallTime = 200_000;
+            let elapsedTime = 0;
+            const wallClock = mock.method(Date, 'now', () => wallTime);
+            const elapsedClock = mock.method(performance, 'now', () => elapsedTime);
+            try {
+                const missing = getRepoSlug(folder);
+                assert.isNull(await missing);
+
+                wallTime = 500_000;
+                elapsedTime = 60_000;
+                const cached = getRepoSlug(folder);
+                assert.isNull(await cached);
+                assert.strictEquals(cached, missing);
+
+                await writeFile(
+                    join(folder, '.git', 'config'),
+                    '[remote "origin"]\n\turl = https://github.com/example/project.git\n',
+                );
+                wallTime = 50_000;
+                elapsedTime = 120_000;
+                assert.deepEquals(await getRepoSlug(folder), {
+                    owner: 'example',
+                    name: 'project',
+                });
+            } finally {
+                wallClock.mock.restore();
+                elapsedClock.mock.restore();
+            }
+        });
+    });
+
     it('reuses a checkout lookup during and after the Git command', async () => {
         const folder = await mkdtemp(join(tmpdir(), 'agent-storm-git-'));
         try {

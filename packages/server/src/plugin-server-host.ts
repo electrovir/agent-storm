@@ -29,6 +29,7 @@ import {
     listenToFolderPrChanges,
     listenToNewFolderPrs,
     pauseGitHubForRateLimit,
+    pauseGitHubForUnavailable,
     readGitHubPause,
     recordFolderPrStatus,
     recordFoldersBranchPr,
@@ -82,7 +83,7 @@ async function canCreateWorktree(folder: string) {
 }
 
 /** What every plugin's server part reaches the app's own state through. */
-export const pluginServerHost: PluginServerHost = {
+export const pluginServerHost = {
     readAgentStormCheckoutPath() {
         return releaseBuild ? undefined : monorepoRoot;
     },
@@ -142,6 +143,7 @@ export const pluginServerHost: PluginServerHost = {
     setWatchMode: setPluginWatchMode,
     readGitHubPause,
     pauseGitHubForRateLimit,
+    pauseGitHubForUnavailable,
     attachHostedProcess,
     listHostedProcessIds,
     killHostedProcess,
@@ -254,4 +256,4 @@ export const pluginServerHost: PluginServerHost = {
         await deleteFolderState(worktreePath);
         await tracePerfSpan('refresh folder info', refreshFolderInfoNow);
     },
-};
+} satisfies PluginServerHost;

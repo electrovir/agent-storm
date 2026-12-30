@@ -1,6 +1,19 @@
 // cspell:word pathspecs
 
-import {gitTimeout, runCommand, tryGit} from 'agent-storm-util';
+import {createNulRecordReader, gitTimeout, readFolderGitEnv, runCommand} from 'agent-storm-util';
+
+function findUntouchedPaths(output: string, paths: ReadonlyArray<string>) {
+    const remaining = new Set(paths);
+    const readPath = createNulRecordReader(output);
+    while (remaining.size) {
+        const path = readPath();
+        if (path == undefined) {
+            break;
+        }
+        remaining.delete(path);
+    }
+    return remaining.size ? paths.filter((path) => remaining.has(path)) : [];
+}
 
 /**
  * The files the review branch changes that no commit of the PR at `headSha` touches, each of which
@@ -17,45 +30,55 @@ export async function findStaleReviewFiles({
     folder: string;
     headSha: string;
 }>) {
+    const gitOptions = {
+        cwd: folder,
+        env: await readFolderGitEnv(folder),
+        timeout: gitTimeout,
+    };
+
+    async function readGitOutput(args: ReadonlyArray<string>) {
+        const result = await runCommand('git', [...args], gitOptions).catch(() => undefined);
+        return result?.stdout;
+    }
+
     const [
         reviewedFiles,
-        committedFiles,
         changedFiles,
-    ] = await Promise.all([
-        tryGit(folder, [
-            'diff',
-            '--name-only',
-            '-z',
-            '--no-renames',
+    ] = await Promise.all(
+        [
             `${headSha}...HEAD`,
-        ]),
-        tryGit(folder, [
-            'log',
-            '--format=',
-            '--name-only',
-            '-z',
-            '--no-renames',
-            `HEAD..${headSha}`,
-        ]),
-        /** `git log` lists no files for merge commits, so edits made in one only show up here. */
-        tryGit(folder, [
-            'diff',
-            '--name-only',
-            '-z',
-            '--no-renames',
+            /** `git log` lists no files for merge commits, so edits made in one only show up here. */
             `HEAD...${headSha}`,
-        ]),
-    ]);
-    if (reviewedFiles == undefined || committedFiles == undefined || changedFiles == undefined) {
+        ].map(async (range) => {
+            return await readGitOutput([
+                'diff',
+                '--name-only',
+                '-z',
+                '--no-renames',
+                range,
+            ]);
+        }),
+    );
+    if (!reviewedFiles || changedFiles == undefined) {
         return [];
     }
-    const pullRequestPaths = [
-        ...committedFiles.split('\0'),
-        ...changedFiles.split('\0'),
-    ];
-    return reviewedFiles.split('\0').filter((path) => {
-        return !!path && !pullRequestPaths.includes(path);
-    });
+    const reviewedPaths = reviewedFiles.split('\0').filter(Boolean);
+    const possiblyStale = findUntouchedPaths(changedFiles, reviewedPaths);
+    if (!possiblyStale.length) {
+        return possiblyStale;
+    }
+    const committedFiles = await readGitOutput([
+        'log',
+        '--format=',
+        '--name-only',
+        '-z',
+        '--no-renames',
+        `HEAD..${headSha}`,
+    ]);
+    if (committedFiles == undefined) {
+        return [];
+    }
+    return findUntouchedPaths(committedFiles, possiblyStale);
 }
 
 /**

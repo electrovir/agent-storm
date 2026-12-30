@@ -1,7 +1,32 @@
 import {check} from '@augment-vir/assert';
-import {removeDuplicates, type Overwrite, type SelectFrom} from '@augment-vir/common';
-import {defineShape, enumShape, nullableShape, optionalShape} from 'object-shape-tester';
+import {
+    awaitedBlockingMap,
+    chunkArray,
+    createArray,
+    filterMap,
+    removeDuplicates,
+    typedObjectFromEntries,
+    type Overwrite,
+    type SelectFrom,
+} from '@augment-vir/common';
+import {
+    assertWrapValidShape,
+    defineShape,
+    enumShape,
+    nullableShape,
+    optionalShape,
+    recordShape,
+} from 'object-shape-tester';
 import {PrStatus} from './enums.js';
+import {
+    checkContextFields,
+    fetchCheckContexts,
+    rawCheckContextPageShape,
+    rawCheckContextShape,
+    summarizeCheckRollup,
+    toStatusCheck,
+    type GraphqlQueryRunner,
+} from './github-check-rollup.js';
 import {
     failedCheckResults,
     RawCheckResult,
@@ -33,6 +58,20 @@ export const openPrNodeShape = defineShape({
             statusCheckRollup: optionalShape(
                 nullableShape({
                     state: '',
+                    /** The head commit's job list, absent when the read didn't fetch it. */
+                    contexts: optionalShape(
+                        {
+                            pageInfo: {
+                                hasNextPage: false,
+                            },
+                            nodes: [
+                                rawCheckContextShape,
+                            ],
+                        },
+                        {
+                            alsoUndefined: true,
+                        },
+                    ),
                 }),
             ),
         }),
@@ -65,6 +104,29 @@ export const openPrNodeShape = defineShape({
 });
 
 export type OpenPrNode = typeof openPrNodeShape.runtimeType;
+
+type StatusCheckRollup = NonNullable<
+    NonNullable<OpenPrNode['headRef']>['target']
+>['statusCheckRollup'];
+
+function isFailingRollupState(state: string | undefined) {
+    return check.isEnumValue(state, RawCheckResult) && failedCheckResults[state];
+}
+
+/**
+ * GitHub's rollup state still counts the failed jobs of a workflow run that a newer run replaced,
+ * so with the job list at hand only each job's latest run counts, the way watch mode reads them.
+ */
+function hasFailingChecks(rollup: Readonly<StatusCheckRollup>) {
+    if (!rollup || !isFailingRollupState(rollup.state)) {
+        return false;
+    } else if (!rollup.contexts || rollup.contexts.pageInfo.hasNextPage) {
+        return true;
+    } else {
+        return !!summarizeCheckRollup(rollup.contexts.nodes.map(toStatusCheck)).failingChecks
+            .length;
+    }
+}
 
 /** The verdict each review state gives. Undefined still awaits one. */
 const viewerReviewPrStatuses: Readonly<Record<RawReviewState, PrStatus | undefined>> = {
@@ -189,11 +251,17 @@ export function toOpenPrStatus({
         }
     >
 >) {
+    const hasUnresolvedThread = reviewThreads.nodes.some((thread) => !thread.isResolved);
     /**
      * `CLEAN` only means GitHub would allow the merge, which it does with the viewer's review
-     * request still open when the repo doesn't require reviews.
+     * request still open when the repo doesn't require reviews, and with unresolved threads when it
+     * doesn't require conversation resolution.
      */
-    if (mergeStateStatus === RawMergeState.Clean && !viewerLatestReviewRequest) {
+    if (
+        mergeStateStatus === RawMergeState.Clean &&
+        !viewerLatestReviewRequest &&
+        !hasUnresolvedThread
+    ) {
         return PrStatus.ReadyToMerge;
     }
     const reviews = latestOpinionatedReviews.nodes;
@@ -217,20 +285,18 @@ export function toOpenPrStatus({
     ) {
         return PrStatus.OthersRequestedChanges;
     }
-    const rollupState = headRef?.target?.statusCheckRollup?.state;
-    const hasUnresolvedThread = reviewThreads.nodes.some((thread) => !thread.isResolved);
     const isViewerDone = isViewerSignedOff && !hasUnresolvedThread;
     if (
         isViewerDone &&
         (reviewDecision === RawReviewDecision.ReviewRequired ||
             /**
-             * Re-requesting a review leaves that reviewer's old approval in
-             * `latestOpinionatedReviews`, while pull-request-vir counts them as not approved.
+             * Re-requesting a review leaves that reviewer's old approval in `latestOpinionatedReviews`,
+             * while pull-request-vir counts them as not approved.
              */
             reviewRequests.totalCount > 0 ||
             /**
-             * Pull-request-vir enforces code-owner review with a CI check rather than GitHub's own
-             * rule, which leaves `reviewDecision` at `APPROVED` while a code owner still hasn't.
+             * Pull-request-vir enforces code-owner review with a CI check rather than GitHub's own rule,
+             * which leaves `reviewDecision` at `APPROVED` while a code owner still hasn't.
              */
             countUnapprovedCodeOwners({
                 body,
@@ -239,11 +305,7 @@ export function toOpenPrStatus({
             }) > 0)
     ) {
         return PrStatus.AwaitingOtherReviews;
-    } else if (
-        isViewerDone &&
-        check.isEnumValue(rollupState, RawCheckResult) &&
-        failedCheckResults[rollupState]
-    ) {
+    } else if (isViewerDone && hasFailingChecks(headRef?.target?.statusCheckRollup)) {
         return PrStatus.ChecksFailed;
     } else if (viewerVerdict === PrStatus.ChangesRequested) {
         return viewerVerdict;
@@ -252,4 +314,137 @@ export function toOpenPrStatus({
             ? PrStatus.UnresolvedComments
             : viewerVerdict || PrStatus.AwaitingReview;
     }
+}
+
+/** PRs per job list request: listing every PR's jobs in one request runs past GitHub's time limit. */
+const latestChecksChunkSize = 10;
+
+const latestChecksResponseShape = defineShape(
+    recordShape({
+        keys: '',
+        values: nullableShape({
+            headRef: nullableShape({
+                repository: {
+                    name: '',
+                    owner: {
+                        login: '',
+                    },
+                },
+                target: nullableShape({
+                    oid: '',
+                    statusCheckRollup: optionalShape(
+                        nullableShape({
+                            state: enumShape(RawCheckResult),
+                            contexts: rawCheckContextPageShape,
+                        }),
+                    ),
+                }),
+            }),
+        }),
+    }),
+);
+
+function buildLatestChecksQuery(count: number) {
+    const indexes = createArray(count, (index) => index);
+    const variables = indexes.map((index) => `$url${index}: URI!`).join(', ');
+    return [
+        `query(${variables}) {`,
+        ...indexes.map((index) => {
+            return `  pr${index}: resource(url: $url${index}) { ... on PullRequest { headRef { repository { name owner { login } } target { ... on Commit { oid statusCheckRollup { state contexts(first: 100) { ${checkContextFields} } } } } } } }`;
+        }),
+        '}',
+    ].join('\n');
+}
+
+/**
+ * Adds the head commit's job list to each PR that {@link toOpenPrStatus} reads as failing checks, so
+ * it can drop failures a newer run fixed. Only those PRs are looked up: asking for every PR's jobs
+ * in the list query makes it many times slower.
+ */
+export async function addLatestCheckContexts<
+    const Pr extends Parameters<typeof toOpenPrStatus>[0] & SelectFrom<OpenPrNode, {url: true}>,
+>({
+    prs,
+    runQuery,
+}: Readonly<{
+    prs: ReadonlyArray<Pr>;
+    runQuery: GraphqlQueryRunner;
+}>) {
+    const failedUrls = filterMap(
+        prs,
+        (pr) => {
+            return isFailingRollupState(pr.headRef?.target?.statusCheckRollup?.state) &&
+                toOpenPrStatus(pr) === PrStatus.ChecksFailed
+                ? pr.url
+                : undefined;
+        },
+        check.isDefined,
+    );
+    if (!failedUrls.length) {
+        return prs.slice();
+    }
+    const latestRollupByUrl = new Map(
+        (
+            await awaitedBlockingMap(
+                chunkArray(failedUrls, {
+                    chunkSize: latestChecksChunkSize,
+                }),
+                async (urls) => {
+                    const response = assertWrapValidShape(
+                        await runQuery(
+                            buildLatestChecksQuery(urls.length),
+                            typedObjectFromEntries(
+                                urls.map((url, index) => {
+                                    return [
+                                        `url${index}`,
+                                        url,
+                                    ];
+                                }),
+                            ),
+                        ),
+                        latestChecksResponseShape,
+                    );
+                    return await awaitedBlockingMap(urls, async (url, index) => {
+                        const headRef = response[`pr${index}`]?.headRef;
+                        const rollup = headRef?.target?.statusCheckRollup;
+                        return [
+                            url,
+                            headRef?.target && rollup?.contexts.pageInfo.hasNextPage
+                                ? {
+                                      ...rollup,
+                                      contexts: {
+                                          pageInfo: {
+                                              hasNextPage: false,
+                                          },
+                                          nodes: await fetchCheckContexts({
+                                              owner: headRef.repository.owner.login,
+                                              repoName: headRef.repository.name,
+                                              sha: headRef.target.oid,
+                                              page: rollup.contexts,
+                                              runQuery,
+                                          }),
+                                      },
+                                  }
+                                : rollup,
+                        ] as const;
+                    });
+                },
+            )
+        ).flat(),
+    );
+    return prs.map((pr) => {
+        const rollup = latestRollupByUrl.get(pr.url);
+        return rollup && pr.headRef?.target
+            ? {
+                  ...pr,
+                  headRef: {
+                      ...pr.headRef,
+                      target: {
+                          ...pr.headRef.target,
+                          statusCheckRollup: rollup,
+                      },
+                  },
+              }
+            : pr;
+    });
 }

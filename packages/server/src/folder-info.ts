@@ -62,6 +62,7 @@ import {
     listenToGitInfoChanges,
     listWorktreeRootChildren,
     prInfoShape,
+    readRateLimitResumeAtMs,
     readRepoSlug,
     type PrInfo,
     type RepoSlug,
@@ -155,6 +156,9 @@ const autoDisableDurationByReason: Readonly<Record<GitHubPollingDisableReason, A
      */
     [GitHubPollingDisableReason.Unauthenticated]: {
         minutes: 10,
+    },
+    [GitHubPollingDisableReason.Unavailable]: {
+        minutes: 1,
     },
 };
 
@@ -289,7 +293,15 @@ export function readGitHubPause() {
 }
 
 /** Pauses GitHub polling until the rate limit a GitHub call outside it hit resets. */
-export function pauseGitHubForRateLimit(message: string) {
+export function pauseGitHubForRateLimit(message: string, responseHeaders?: string | undefined) {
+    if (responseHeaders != undefined) {
+        markAutoDisabled({
+            reason: GitHubPollingDisableReason.RateLimited,
+            message,
+            resumeAtMs: readRateLimitResumeAtMs(responseHeaders),
+        });
+        return Promise.resolve();
+    }
     githubPollingState.rateLimitPauseInFlight ||= fetchRateLimitResumeAtMs()
         .then((resumeAtMs) => {
             markAutoDisabled({
@@ -302,6 +314,16 @@ export function pauseGitHubForRateLimit(message: string) {
             githubPollingState.rateLimitPauseInFlight = undefined;
         });
     return githubPollingState.rateLimitPauseInFlight;
+}
+
+export function pauseGitHubForUnavailable(message: string) {
+    if (!isAutoDisabled()) {
+        markAutoDisabled({
+            reason: GitHubPollingDisableReason.Unavailable,
+            message,
+            resumeAtMs: undefined,
+        });
+    }
 }
 
 /**
@@ -321,7 +343,7 @@ function isRepoPrMapDue(key: string, refreshTtl: RepoPrRefreshTtl | undefined) {
     );
 }
 
-const repoPrFetchesInFlight = new Map<string, Promise<void>>();
+const repoPrFetchesInFlight = new Map<string, Promise<Set<string> | undefined>>();
 
 /**
  * Fetches the repos' PR maps into the cache together, so GitHub answers them in as few calls as fit
@@ -334,39 +356,40 @@ function refreshRepoPrMaps(slugs: ReadonlyArray<Readonly<RepoSlug>>) {
         return snapshot.set(key, repoPrCache.get(key)?.prsByBranch);
     }, new Map<string, ReadonlyMap<string, PrInfo> | undefined>());
     const fetching = fetchRepoPrs(slugs)
-        .then(
-            (answers) => {
-                prsByRepoAtStart.forEach((before, key) => {
-                    const fetched = answers.get(key)?.prsByBranch;
-                    const current = repoPrCache.get(key)?.prsByBranch;
-                    const fetchedAt = Date.now();
-                    const shouldMerge = fetched && current && current !== before;
-                    const merged = shouldMerge ? new Map(fetched) : undefined;
-                    if (merged) {
-                        current?.forEach((pr, branchName) => {
-                            if (pr !== before?.get(branchName)) {
-                                merged.set(branchName, pr);
-                            }
-                        });
-                    }
-                    repoPrCache.set(key, {
-                        fetchedAt,
-                        prsByBranch: merged || fetched || current || new Map<string, PrInfo>(),
+        .then((answers) => {
+            prsByRepoAtStart.forEach((before, key) => {
+                const fetched = answers.get(key);
+                const current = repoPrCache.get(key)?.prsByBranch;
+                const fetchedAt = Date.now();
+                const shouldMerge = fetched && current && current !== before;
+                const merged = shouldMerge ? new Map(fetched) : undefined;
+                if (merged) {
+                    current?.forEach((pr, branchName) => {
+                        if (pr !== before?.get(branchName)) {
+                            merged.set(branchName, pr);
+                        }
                     });
-                });
-                persistGithubCache();
-            },
-            (error: unknown) => {
-                if (!(error instanceof GitHubPollingError)) {
-                    throw error;
                 }
+                repoPrCache.set(key, {
+                    fetchedAt,
+                    prsByBranch: merged || fetched || current || new Map<string, PrInfo>(),
+                });
+            });
+            persistGithubCache();
+            return new Set(answers.keys());
+        })
+        .catch((error: unknown) => {
+            if (error instanceof GitHubPollingError) {
                 markAutoDisabled({
                     reason: error.reason,
                     message: error.message,
                     resumeAtMs: error.resumeAtMs,
                 });
-            },
-        )
+            } else {
+                log.warning(`Failed to look up PRs: ${extractErrorMessage(error)}`);
+            }
+            return undefined;
+        })
         .finally(() => {
             prsByRepoAtStart.forEach((_before, key) => repoPrFetchesInFlight.delete(key));
         });

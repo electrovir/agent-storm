@@ -4,7 +4,9 @@ import {check} from '@augment-vir/assert';
 import {
     convertByteSize,
     extractErrorMessage,
+    HttpStatus,
     removeDuplicates,
+    typedObjectFromEntries,
     type AnyByteSize,
     type MaybePromise,
 } from '@augment-vir/common';
@@ -47,7 +49,9 @@ export const readOnlyGitEnv = {
  *
  * @category Util
  */
-export async function readFolderGitEnv(folder: string) {
+export async function readFolderGitEnv(
+    folder: string,
+): Promise<typeof readOnlyGitEnv | Record<string, string | undefined>> {
     if (await isFolderTrusted(folder)) {
         return readOnlyGitEnv;
     }
@@ -112,26 +116,32 @@ export async function readFolderGitEnv(folder: string) {
             ];
         }),
     ];
-    return overrides.reduce<Record<string, string | undefined>>(
-        (
-            env,
-            [
-                key,
-                value,
-            ],
-            index,
-        ) => {
-            return {
-                ...env,
-                [`GIT_CONFIG_KEY_${index}`]: key,
-                [`GIT_CONFIG_VALUE_${index}`]: value,
-            };
-        },
-        {
-            ...readOnlyGitEnv,
-            GIT_CONFIG_COUNT: String(overrides.length),
-        },
-    );
+    return {
+        ...readOnlyGitEnv,
+        GIT_CONFIG_COUNT: String(overrides.length),
+        ...typedObjectFromEntries(
+            overrides.flatMap(
+                (
+                    [
+                        key,
+                        value,
+                    ],
+                    index,
+                ) => {
+                    return [
+                        [
+                            `GIT_CONFIG_KEY_${index}`,
+                            key,
+                        ],
+                        [
+                            `GIT_CONFIG_VALUE_${index}`,
+                            value,
+                        ],
+                    ] as const;
+                },
+            ),
+        ),
+    };
 }
 
 /**
@@ -145,30 +155,63 @@ export const gitTimeout: AnyDuration = {
 };
 
 /**
- * Rate-limit detection on `gh`'s stderr.
- *
- * GitHub itself authoritatively signals rate limits three ways.
- *
- * 1. HTTP `429 Too Many Requests`.
- * 2. HTTP `403 Forbidden` with `x-ratelimit-remaining: 0` (primary rate limit hit).
- * 3. A GraphQL error body with `type: "RATE_LIMIT"` or `code: "graphql_rate_limit"` (secondary /
- *    GraphQL-specific limits).
- *
- * `gh` only surfaces the HTTP status line and the API's `message` field on stderr — never the
- * response headers — so the `x-ratelimit-remaining: 0` signal isn't visible to us. We instead match
- * on what `gh` actually prints: the literal `HTTP 429` / `HTTP 403` status, the API's "API rate
- * limit exceeded" message, secondary-limit phrasing, and the GraphQL `RATE_LIMIT` error type that
- * bleeds through when the error gets printed verbatim.
+ * Detects a GitHub rate limit in a CLI error or the response headers from `gh api --include`.
  *
  * @category Util
  */
-export function looksRateLimited(stderr: string): boolean {
+export function looksRateLimited(
+    stderr: string,
+    {
+        headers = '',
+    }: Readonly<{
+        headers?: string | undefined;
+    }> = {},
+): boolean {
+    const status = readGhHttpStatus({
+        headers,
+    });
     return (
+        status === HttpStatus.TooManyRequests ||
+        (status === HttpStatus.Forbidden &&
+            /^x-ratelimit-remaining:[ \t]*0[ \t]*\r?$/im.test(headers)) ||
         /rate[\s_-]?limit/i.test(stderr) ||
         /HTTP\s+429\b/i.test(stderr) ||
         /\bRATE_LIMIT(?:ED)?\b/.test(stderr) ||
         /graphql_rate_limit/i.test(stderr)
     );
+}
+
+/**
+ * Reads the HTTP status from a `gh api --include` response or the CLI's error line.
+ *
+ * @category Util
+ */
+export function readGhHttpStatus({
+    headers,
+    stderr = '',
+}: Readonly<{headers: string; stderr?: string | undefined}>) {
+    const status =
+        /^HTTP\/\S+[ \t]+(\d+)\b/.exec(headers)?.[1] || /^gh: HTTP (\d+)\b/m.exec(stderr)?.[1];
+    return status ? Number(status) : undefined;
+}
+
+/**
+ * Splits the response headers from the body printed by `gh api --include`. Output without a status
+ * line is all body.
+ *
+ * @category Util
+ */
+export function splitGhResponseHeaders(stdout: string) {
+    const headerEnd = stdout.startsWith('HTTP/') ? /\r?\n\r?\n/.exec(stdout) : undefined;
+    return headerEnd
+        ? {
+              headers: stdout.slice(0, headerEnd.index),
+              body: stdout.slice(headerEnd.index + headerEnd[0].length),
+          }
+        : {
+              headers: '',
+              body: stdout,
+          };
 }
 
 /**
@@ -313,10 +356,9 @@ export type GhRequestCost = {
     /** Unix seconds when the budget resets. */
     resetAt: number;
     /**
-     * How far `used` rose since the previous logged request on the same budget and reset time.
-     * GitHub doesn't report a request's own cost, so this also counts concurrent calls and `gh`
-     * calls made outside agent-storm. GitHub answers from more than one counter at once, each with
-     * its own reset time, so `undefined` for the first request seen on a counter.
+     * Increase over the highest `used` seen on the same budget and reset time. This can include
+     * concurrent calls and calls outside Agent Storm. First readings, lower readings, and unusable
+     * counters have no estimate.
      */
     cost: number | undefined;
 };
@@ -331,6 +373,8 @@ export type GhCallLog = {
     cwd: string | undefined;
     exitCode: number;
     durationMs: number;
+    /** HTTP response status codes in order, including responses without rate-limit headers. */
+    httpStatuses: number[];
     requests: GhRequestCost[];
 };
 
@@ -349,7 +393,7 @@ export type GhCallLogger = {
 
 type GhCallLogging = {
     logger: GhCallLogger | undefined;
-    /** `used` per budget and reset time. */
+    /** Highest `used` per budget and reset time. */
     lastUsed: Partial<Record<string, number>>;
 };
 
@@ -379,8 +423,8 @@ export function setGhCallLogger(logger: GhCallLogger | undefined) {
 }
 
 /**
- * Splits `gh`'s stderr under `GH_DEBUG=api` into the rate-limit headers of each response and the
- * stderr `gh` would have printed without it.
+ * Extracts HTTP status codes and rate-limit headers from `GH_DEBUG=api` output and keeps the stderr
+ * `gh` would have printed without it.
  *
  * @category Internal
  */
@@ -393,26 +437,43 @@ export function parseGhDebugOutput(stderr: string) {
     const parsed: {
         stderrLines: string[];
         /** Lines of the request being read, kept in case its closing line never comes. */
-        openRequest: string[] | undefined;
+        openRequest:
+            | {
+                  lines: string[];
+                  hasHttpStatus: boolean;
+              }
+            | undefined;
+        httpStatuses: number[];
         requests: Record<string, string>[];
     } = {
         stderrLines: [],
         openRequest: undefined,
+        httpStatuses: [],
         requests: [],
     };
     stderr.split('\n').forEach((line) => {
         if (line.startsWith('* Request at ')) {
-            parsed.openRequest = [
-                line,
-            ];
+            parsed.openRequest = {
+                lines: [
+                    line,
+                ],
+                hasHttpStatus: false,
+            };
         } else if (parsed.openRequest && line.startsWith('* Request took ')) {
-            const headers = readHeaderLines(parsed.openRequest);
+            const headers = readHeaderLines(parsed.openRequest.lines);
             parsed.openRequest = undefined;
             if (headers['x-ratelimit-resource']) {
                 parsed.requests.push(headers);
             }
         } else if (parsed.openRequest) {
-            parsed.openRequest.push(line);
+            parsed.openRequest.lines.push(line);
+            if (!parsed.openRequest.hasHttpStatus && line.startsWith('< HTTP/')) {
+                const status = /^< HTTP\/\d+(?:\.\d+)? ([1-5]\d{2})(?:\s|$)/.exec(line)?.[1];
+                if (status) {
+                    parsed.openRequest.hasHttpStatus = true;
+                    parsed.httpStatuses.push(Number(status));
+                }
+            }
         } else if (!/^\[git .*\]$/.test(line)) {
             /** `GH_DEBUG` also echoes each git command `gh` runs. */
             parsed.stderrLines.push(line);
@@ -421,10 +482,11 @@ export function parseGhDebugOutput(stderr: string) {
     return {
         stderr: [
             ...parsed.stderrLines,
-            ...(parsed.openRequest || []).filter((line) => !/^[*<>] /.test(line)),
+            ...(parsed.openRequest?.lines || []).filter((line) => !/^[*<>] /.test(line)),
         ]
             .join('\n')
             .trim(),
+        httpStatuses: parsed.httpStatuses,
         rateLimits: parsed.requests.map((headers) => {
             return {
                 resource: headers['x-ratelimit-resource'] || '',
@@ -468,10 +530,19 @@ async function logGhCall({
     const requests = parsed.rateLimits.map((rateLimit): GhRequestCost => {
         const counterKey = `${rateLimit.resource} ${rateLimit.resetAt}`;
         const previousUsed = logging.lastUsed[counterKey];
-        logging.lastUsed[counterKey] = rateLimit.used;
+        const isCurrentReading =
+            Number.isFinite(rateLimit.used) &&
+            Number.isFinite(rateLimit.resetAt) &&
+            (previousUsed == undefined || rateLimit.used >= previousUsed);
+        if (isCurrentReading) {
+            logging.lastUsed[counterKey] = rateLimit.used;
+        }
         return {
             ...rateLimit,
-            cost: previousUsed == undefined ? undefined : rateLimit.used - previousUsed,
+            cost:
+                isCurrentReading && previousUsed != undefined
+                    ? rateLimit.used - previousUsed
+                    : undefined,
         };
     });
     try {
@@ -480,6 +551,7 @@ async function logGhCall({
             cwd,
             exitCode,
             durationMs: Date.now() - startedAt,
+            httpStatuses: parsed.httpStatuses,
             requests,
         });
     } catch {
@@ -545,6 +617,8 @@ export async function runGhCommand({
             check.isNumber(error.code)
                 ? error.code
                 : 1;
+        /** `runCommand` keeps a timed-out call's output on the cause. */
+        const failure = check.hasKey(error, 'cause') ? error.cause : error;
         const stderr = await logGhCall({
             logger,
             args,
@@ -552,17 +626,26 @@ export async function runGhCommand({
             exitCode,
             startedAt,
             stderr:
-                checkValidShape(error, commandErrorShape) && check.hasKey(error, 'stderr')
-                    ? String(error.stderr)
+                checkValidShape(failure, commandErrorShape) && check.hasKey(failure, 'stderr')
+                    ? String(failure.stderr)
                     : '',
         });
-        throw Object.assign(new Error(stderr || extractErrorMessage(error)), {
+        const message =
+            failure === error
+                ? stderr || extractErrorMessage(error)
+                : [
+                      stderr,
+                      extractErrorMessage(error),
+                  ]
+                      .filter(Boolean)
+                      .join('\n');
+        throw Object.assign(new Error(message), {
             code: exitCode,
             stdout:
                 checkValidShape(error, commandErrorShape) && check.hasKey(error, 'stdout')
                     ? String(error.stdout)
                     : '',
-            stderr,
+            stderr: failure === error ? stderr : message,
         });
     }
 }
@@ -608,23 +691,24 @@ export async function runGh(args: ReadonlyArray<string>): Promise<GhExecResult> 
 const maxRequestsPerPoint = 149;
 
 /**
- * Groups the parts of a GraphQL query so each group fits in one 1-point query. Sent one part per
- * query, every part costs a point however small it is. A part too big to fit gets a group of its
- * own.
+ * Groups the parts of a GraphQL query up to the requested limit, which defaults to one point. A
+ * part too big to fit gets a group of its own.
  *
  * @category Util
  */
 export function packGraphqlParts<Part>({
     parts,
     countRequests,
+    maxRequestsPerGroup = maxRequestsPerPoint,
 }: Readonly<{
     parts: ReadonlyArray<Part>;
     countRequests: (part: Part) => number;
+    maxRequestsPerGroup?: number | undefined;
 }>) {
     const sortedParts = parts.toSorted(
         (first, second) => countRequests(second) - countRequests(first),
     );
-    if (sortedParts.every((part) => countRequests(part) > maxRequestsPerPoint / 2)) {
+    if (sortedParts.every((part) => countRequests(part) > maxRequestsPerGroup / 2)) {
         return sortedParts.map((part) => [part]);
     }
     return sortedParts
@@ -636,7 +720,7 @@ export function packGraphqlParts<Part>({
         >((groups, part) => {
             const requestCount = countRequests(part);
             const groupIndex = groups.findIndex(
-                (group) => group.requestCount + requestCount <= maxRequestsPerPoint,
+                (group) => group.requestCount + requestCount <= maxRequestsPerGroup,
             );
             const group = groups[groupIndex];
             return group

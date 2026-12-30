@@ -1,6 +1,7 @@
 import {assert} from '@augment-vir/assert';
 import {awaitedForEach, getObjectTypedEntries} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
+import {startPerfTrace} from 'agent-storm-util';
 import {execFile} from 'node:child_process';
 import {mkdtemp, realpath, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -52,10 +53,11 @@ async function commitFiles(folder: string, files: Readonly<Record<string, string
 }
 
 /**
- * A repo whose PR branch changes `a.txt` and changes then reverts `c.txt`, with HEAD on a review
- * branch from the same base that changes all three files. Returns the PR's head commit.
+ * The PR changes `a.txt` and reverts an edit to a path with a newline. The review branch changes
+ * both paths and `b.txt`. Returns the PR's head commit.
  */
 async function createReviewRepo(folder: string) {
+    const revertedPath = 'c\nreviewed.txt';
     await exec('git', [
         'init',
         '--quiet',
@@ -65,7 +67,7 @@ async function createReviewRepo(folder: string) {
     await commitFiles(folder, {
         'a.txt': 'a',
         'b.txt': 'b',
-        'c.txt': 'c',
+        [revertedPath]: 'c',
     });
     await git(folder, [
         'checkout',
@@ -75,10 +77,10 @@ async function createReviewRepo(folder: string) {
     ]);
     await commitFiles(folder, {
         'a.txt': 'a2',
-        'c.txt': 'c2',
+        [revertedPath]: 'c2',
     });
     const headSha = await commitFiles(folder, {
-        'c.txt': 'c',
+        [revertedPath]: 'c',
     });
     await git(folder, [
         'checkout',
@@ -90,7 +92,7 @@ async function createReviewRepo(folder: string) {
     await commitFiles(folder, {
         'a.txt': 'a2',
         'b.txt': 'b2',
-        'c.txt': 'c2',
+        [revertedPath]: 'c2',
     });
     return headSha;
 }
@@ -108,6 +110,29 @@ async function withReviewRepo(callback: (folder: string, headSha: string) => Pro
 }
 
 describe(findStaleReviewFiles.name, () => {
+    it('skips history when the PR still changes every reviewed file', async () => {
+        await withReviewRepo(async (folder, headSha) => {
+            await git(folder, [
+                'checkout',
+                '--quiet',
+                '--detach',
+                'main',
+            ]);
+            await commitFiles(folder, {
+                'a.txt': 'a2',
+            });
+
+            await startPerfTrace(async ({spans}) => {
+                assert.isEmpty(
+                    await findStaleReviewFiles({
+                        folder,
+                        headSha,
+                    }),
+                );
+                assert.isEmpty(spans.filter(({name}) => name === 'git log'));
+            });
+        });
+    });
     it('lists reviewed files no PR commit touches, skipping ones the PR reverted', async () => {
         await withReviewRepo(async (folder, headSha) => {
             assert.deepEquals(

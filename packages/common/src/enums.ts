@@ -261,6 +261,7 @@ export enum ForgeType {
 export enum GitHubPollingDisableReason {
     RateLimited = 'rate-limited',
     Unauthenticated = 'unauthenticated',
+    Unavailable = 'unavailable',
 }
 
 /** Where a folder's watch mode stands. */

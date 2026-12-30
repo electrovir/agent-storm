@@ -178,9 +178,12 @@ export type PluginServerHost = Readonly<{
     readGitHubPause(): {reason: GitHubPollingDisableReason; resumeAtMs: number} | undefined;
     /**
      * Pauses the app's GitHub polling until the rate limit a plugin's own GitHub call hit resets,
-     * so the app's calls and the plugin's stop spending the same budget.
+     * so the app's calls and the plugin's stop spending the same budget. Supplying the rejecting
+     * response's headers lets the host set the pause directly.
      */
-    pauseGitHubForRateLimit(message: string): Promise<void>;
+    pauseGitHubForRateLimit(message: string, responseHeaders?: string | undefined): Promise<void>;
+    /** Briefly pauses background polling when the GitHub CLI could not return a response. */
+    pauseGitHubForUnavailable?(message: string): void;
     /**
      * Attaches to the daemon-hosted process `processId`, starting it from `spawn` when none runs.
      * The process's stdout written while nobody was attached arrives first. `onExit` also fires
@@ -197,8 +200,8 @@ export type PluginServerHost = Readonly<{
                 env: Record<string, string>;
             }>;
             /**
-             * The process speaks JSON-RPC, one message per line. Its requests a previous attach got
-             * but never answered are sent again on the next attach.
+             * The process speaks JSON-RPC, one message per line. Its requests a previous attach got but
+             * never answered are sent again on the next attach.
              */
             isJsonRpc?: boolean | undefined;
             onStdout(data: Buffer): void;
@@ -235,10 +238,7 @@ export type PluginServerHost = Readonly<{
         params: Readonly<{
             folder: string;
             kind: PaneKind;
-            /**
-             * The pane group the tab joins, as `VirPaneGroup`'s `scope`. Empty for the folder's
-             * own.
-             */
+            /** The pane group the tab joins, as `VirPaneGroup`'s `scope`. Empty for the folder's own. */
             scope?: string | undefined;
         }>,
     ): Promise<FolderSessions>;
