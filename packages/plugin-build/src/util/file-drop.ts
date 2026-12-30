@@ -1,4 +1,7 @@
-export function fileToBase64(file: File): Promise<string> {
+import {convertByteSize, type AnyByteSize} from '@augment-vir/common';
+import {buildClient} from './build-client.js';
+
+export function fileToBase64(file: Blob): Promise<string> {
     return new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.addEventListener('load', () => {
@@ -16,6 +19,49 @@ export function fileToBase64(file: File): Promise<string> {
         });
         reader.readAsDataURL(file);
     });
+}
+
+/**
+ * The server refuses a request over its `bodyLimit`, and base64 makes a part a third larger than
+ * this.
+ */
+const uploadPartSize = {
+    megabytes: 10,
+} as const satisfies AnyByteSize;
+
+/**
+ * Saves the file in as many requests as its size needs and returns its server path. Returns
+ * `undefined` if canceled before the first request. Cancellation stops any remaining parts.
+ */
+export async function uploadFile({
+    file,
+    isCanceled,
+}: Readonly<{file: File; isCanceled: () => boolean}>) {
+    if (isCanceled()) {
+        return undefined;
+    }
+    const partBytes = convertByteSize(uploadPartSize, {
+        bytes: true,
+    }).bytes;
+    const firstPartBase64 = await fileToBase64(file.slice(0, partBytes));
+    if (isCanceled()) {
+        return undefined;
+    }
+    const {path} = await buildClient.call('uploadFile', {
+        filename: file.name,
+        dataBase64: firstPartBase64,
+    });
+    for (let offset = partBytes; offset < file.size && !isCanceled(); offset += partBytes) {
+        const dataBase64 = await fileToBase64(file.slice(offset, offset + partBytes));
+        if (isCanceled()) {
+            break;
+        }
+        await buildClient.call('appendUpload', {
+            uploadPath: path,
+            dataBase64,
+        });
+    }
+    return path;
 }
 
 /**

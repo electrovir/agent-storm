@@ -178,7 +178,7 @@ import {
     type ProviderSink,
 } from './providers/provider-session.js';
 import {buildResumeMessage} from './resume-message.js';
-import {readUpload, saveUpload} from './save-upload.js';
+import {appendUpload, readUpload, saveUpload} from './save-upload.js';
 import {openSpeedTierProblemStore} from './speed-tier-problem-store.js';
 import {
     createThreadTitle,
@@ -3647,6 +3647,13 @@ export default definePluginServer({
                         uploadsDir: tempDir,
                     }),
                 };
+            },
+            async appendUpload(request) {
+                await appendUpload({
+                    ...request,
+                    uploadsDir: tempDir,
+                });
+                return {};
             },
             async readUpload(request) {
                 return {

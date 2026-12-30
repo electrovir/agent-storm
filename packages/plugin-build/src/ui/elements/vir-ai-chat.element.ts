@@ -83,7 +83,12 @@ import {
 } from '../../util/build-state.js';
 import {parseShellCommand} from '../../util/composer-commands.js';
 import {composerShortcutActions} from '../../util/composer-shortcuts.js';
-import {collectDroppedFiles, fileToBase64, toImageThumbnailUrl} from '../../util/file-drop.js';
+import {
+    collectDroppedFiles,
+    fileToBase64,
+    toImageThumbnailUrl,
+    uploadFile,
+} from '../../util/file-drop.js';
 import {appendMarkdownQuote} from '../../util/markdown-quote.js';
 import {
     attachmentPreviewLength,
@@ -1815,16 +1820,13 @@ export const VirAiChat = defineAppElement<{
                 });
             }
             try {
-                const encoding = fileToBase64(file);
-                const thumbnail = file.type.startsWith('image/')
-                    ? toImageThumbnailUrl({
+                const imageUrl = file.type.startsWith('image/')
+                    ? await toImageThumbnailUrl({
                           file,
                           size: attachmentThumbnailSize,
-                      }).catch(() => undefined)
-                    : undefined;
-                const dataBase64 = await encoding;
-                const imageUrl = thumbnail
-                    ? (await thumbnail) || `data:${file.type};base64,${dataBase64}`
+                      }).catch(async () => {
+                          return `data:${file.type};base64,${await fileToBase64(file)}`;
+                      })
                     : undefined;
                 if (!isStillAttached()) {
                     return;
@@ -1836,10 +1838,15 @@ export const VirAiChat = defineAppElement<{
                         };
                     });
                 }
-                const {path} = await buildClient.call('uploadFile', {
-                    filename: file.name,
-                    dataBase64,
+                const path = await uploadFile({
+                    file,
+                    isCanceled() {
+                        return !isStillAttached();
+                    },
                 });
+                if (path == undefined) {
+                    return;
+                }
                 replaceAttachment(id, (existing) => {
                     return {
                         ...existing,

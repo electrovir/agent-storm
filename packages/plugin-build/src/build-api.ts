@@ -1092,6 +1092,17 @@ export const buildApi = definePluginApi({
                 path: '',
             }),
         },
+        /**
+         * Adds to the end of a file saved by `uploadFile`, for a file too large to send in one
+         * request.
+         */
+        appendUpload: {
+            requestShape: defineShape({
+                uploadPath: '',
+                dataBase64: '',
+            }),
+            responseShape: defineShape({}),
+        },
         /** Reads back a file saved by `uploadFile`, to preview it in a sent message. */
         readUpload: {
             requestShape: defineShape({
