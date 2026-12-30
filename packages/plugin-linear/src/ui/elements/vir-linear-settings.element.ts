@@ -12,11 +12,7 @@ import {
 } from 'vira';
 import {type LinearConnection, type LinearPreferences} from '../../linear-api.js';
 import {linearClient} from '../../util/linear-client.js';
-import {
-    applyLinearConnection,
-    isLinearConnected,
-    type LinearState,
-} from '../../util/linear-state.js';
+import {isLinearConnected, type LinearState, refreshLinear} from '../../util/linear-state.js';
 import {linearMessageStyles} from '../linear-ui-shared.js';
 
 /** The Settings modal's Linear section: the API key, and which views do what. */
@@ -64,7 +60,7 @@ export const VirLinearSettings = defineAppElement<{
                 errorMessage: '',
             });
             try {
-                await applyLinearConnection({
+                await refreshLinear({
                     state: inputs.linearState,
                     connection: await write(),
                 });

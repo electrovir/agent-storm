@@ -19,32 +19,43 @@ export function createCachedLoad<Request, Response>({
         string,
         {
             response: Promise<Response>;
-            loadedAtMs: number;
+            expiresAtMs: number;
         }
     >();
+    let earliestExpiryAtMs = Infinity;
 
     return {
         async load(request: Request) {
-            const nowMs = Date.now();
-            entries.forEach((entry, key) => {
-                if (nowMs - entry.loadedAtMs >= freshnessMs) {
-                    entries.delete(key);
-                }
-            });
+            const nowMs = performance.now();
             const key = JSON.stringify(request);
             const cached = entries.get(key);
-            if (cached) {
+            if (cached && nowMs < cached.expiresAtMs) {
                 return await cached.response;
             }
-            const response = load(request);
-            entries.set(key, {
-                response,
-                loadedAtMs: nowMs,
-            });
+            if (nowMs >= earliestExpiryAtMs) {
+                earliestExpiryAtMs = Infinity;
+                entries.forEach((entry, key) => {
+                    if (entry.expiresAtMs <= nowMs) {
+                        entries.delete(key);
+                    } else {
+                        earliestExpiryAtMs = Math.min(earliestExpiryAtMs, entry.expiresAtMs);
+                    }
+                });
+            }
+            const entry = {
+                response: load(request),
+                expiresAtMs: Infinity,
+            };
+            entries.set(key, entry);
             try {
-                return await response;
+                const response = await entry.response;
+                if (entries.get(key) === entry) {
+                    entry.expiresAtMs = performance.now() + freshnessMs;
+                    earliestExpiryAtMs = Math.min(earliestExpiryAtMs, entry.expiresAtMs);
+                }
+                return response;
             } catch (error) {
-                if (entries.get(key)?.response === response) {
+                if (entries.get(key) === entry) {
                     entries.delete(key);
                 }
                 throw error;
@@ -52,6 +63,7 @@ export function createCachedLoad<Request, Response>({
         },
         clear() {
             entries.clear();
+            earliestExpiryAtMs = Infinity;
         },
     };
 }

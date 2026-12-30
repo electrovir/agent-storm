@@ -34,6 +34,10 @@ export function createLinearState() {
             defaultValue: emptyLinearPriority,
             equalityCheck: check.deepEquals,
         }),
+        readOrder: {
+            connection: 0,
+            workspace: 0,
+        },
         /** Each team's field choices, by team id, once a picker for that team first opened. */
         teamOptions: new Observable<Readonly<Partial<Record<string, LinearTeamOptions>>>>({
             defaultValue: {},
@@ -137,64 +141,105 @@ async function loadTeamOptions({
     }
 }
 
-async function loadWorkspace(state: LinearState) {
-    state.workspace.setValue(await linearClient.call('readWorkspace', {}));
+function showConnection({
+    state,
+    connection,
+}: Readonly<{state: LinearState; connection: Readonly<LinearConnection>}>) {
+    state.connection.setValue(connection);
+    if (isLinearConnected(connection)) {
+        return true;
+    }
+    state.readOrder.workspace++;
+    state.workspace.setValue(undefined);
+    state.priority.setValue(emptyLinearPriority);
+    return false;
 }
 
-async function loadPriority(state: LinearState) {
-    state.priority.setValue(await linearClient.call('readPriorityIssues', {}));
-}
-
-/** Runs each load, then shows the first failure in `loadError`, or clears it. */
-async function runLoads(state: LinearState, loads: ReadonlyArray<Promise<void>>) {
-    const failure = (await Promise.allSettled(loads)).find((result) => {
-        return result.status === 'rejected';
-    });
-    state.loadError.setValue(failure ? extractErrorMessage(failure.reason) : '');
-}
-
-/** Shows `connection`, then reloads what depends on it: the workspace and the priority issues. */
-export async function applyLinearConnection({
+export async function refreshLinear({
     state,
     connection,
 }: Readonly<{
     state: LinearState;
-    connection: Readonly<LinearConnection>;
+    connection?: Readonly<LinearConnection> | undefined;
 }>) {
-    state.connection.setValue(connection);
-    state.loadError.setValue('');
-    /** A pull request Linear didn't link to an issue yet may be linked since. */
-    state.pullRequestIssues.setValue(
-        filterObject(state.pullRequestIssues.value, (url, identifier) => !!identifier),
-    );
-    if (!isLinearConnected(connection)) {
-        state.workspace.setValue(undefined);
-        state.priority.setValue(emptyLinearPriority);
-        return;
-    }
-    await runLoads(state, [
-        loadWorkspace(state),
-        loadPriority(state),
-    ]);
-}
-
-/** Reads the saved connection from the server, then everything that depends on it. */
-export async function refreshLinear(state: LinearState) {
+    const connectionRead = ++state.readOrder.connection;
     try {
-        await applyLinearConnection({
-            state,
-            connection: await linearClient.call('readConnection', {}),
-        });
+        const initialConnection =
+            connection ||
+            (state.connection.value == undefined
+                ? await linearClient.call('readConnection', {})
+                : undefined);
+        if (state.readOrder.connection !== connectionRead) {
+            return;
+        }
+        state.loadError.setValue('');
+        /** A pull request Linear didn't link to an issue yet may be linked since. */
+        state.pullRequestIssues.setValue(
+            filterObject(state.pullRequestIssues.value, (url, identifier) => !!identifier),
+        );
+        if (
+            initialConnection &&
+            !showConnection({
+                state,
+                connection: initialConnection,
+            })
+        ) {
+            return;
+        }
+        const workspaceRead = ++state.readOrder.workspace;
+        const {
+            connection: currentConnection,
+            workspace,
+            priority,
+        } = await linearClient.call('readWorkspaceAndPriority', {});
+        if (
+            state.readOrder.connection !== connectionRead ||
+            !showConnection({
+                state,
+                connection: currentConnection,
+            }) ||
+            !workspace ||
+            !priority
+        ) {
+            return;
+        }
+        const isCurrentWorkspaceRead = state.readOrder.workspace === workspaceRead;
+        if (isCurrentWorkspaceRead && 'data' in workspace) {
+            state.workspace.setValue(workspace.data);
+        }
+        if ('data' in priority) {
+            state.priority.setValue(priority.data);
+        }
+        const loadError =
+            isCurrentWorkspaceRead && 'loadError' in workspace
+                ? workspace.loadError
+                : 'loadError' in priority
+                  ? priority.loadError
+                  : undefined;
+        if (loadError != undefined || isCurrentWorkspaceRead) {
+            state.loadError.setValue(loadError || '');
+        }
     } catch (error) {
-        state.loadError.setValue(extractErrorMessage(error));
+        if (state.readOrder.connection === connectionRead) {
+            state.loadError.setValue(extractErrorMessage(error));
+        }
     }
 }
 
 /** Reloads the workspace, as after the user reads a notification in Linear or stars a view. */
 export async function refreshWorkspace(state: LinearState) {
-    await runLoads(state, [
-        loadWorkspace(state),
-    ]);
+    const workspaceRead = ++state.readOrder.workspace;
+    try {
+        const workspace = await linearClient.call('readWorkspace', {});
+        if (state.readOrder.workspace === workspaceRead) {
+            state.workspace.setValue(workspace);
+            state.loadError.setValue('');
+        }
+    } catch (error) {
+        if (state.readOrder.workspace === workspaceRead) {
+            state.loadError.setValue(extractErrorMessage(error));
+        }
+    }
 }
 
 /** Makes the server ask Linear again on the next reads, for a Reload button. */
@@ -211,10 +256,14 @@ export async function clearLinearCache(state: LinearState) {
  * Build's flags follow Linear. Returns the poll's remover.
  */
 export function startLinearPolling(state: LinearState) {
-    void refreshLinear(state);
+    void refreshLinear({
+        state,
+    });
     const pollHandle = setInterval(
         () => {
-            void refreshLinear(state);
+            void refreshLinear({
+                state,
+            });
         },
         convertDuration(
             {

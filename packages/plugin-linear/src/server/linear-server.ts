@@ -35,6 +35,25 @@ const storedConfigShape = intersectShape(
 
 type StoredConfig = typeof storedConfigShape.runtimeType;
 
+function requireApiKey(apiKey: string) {
+    if (!apiKey) {
+        throw new Error('Connect Linear in Settings first.');
+    }
+    return apiKey;
+}
+
+async function readOutcome<Data>(read: () => Promise<Data>) {
+    try {
+        return {
+            data: await read(),
+        };
+    } catch (error) {
+        return {
+            loadError: extractErrorMessage(error),
+        };
+    }
+}
+
 async function readConfig(path: string): Promise<StoredConfig> {
     try {
         const contents: unknown = JSON.parse(await readFile(path, 'utf8'));
@@ -68,14 +87,16 @@ export default definePluginServer({
          */
         const cachedReads = {
             workspace: createCachedLoad({
+                /** Shorter than the window's poll interval, so each poll gets a new answer. */
                 freshness: {
-                    minutes: 5,
+                    minutes: 4,
                 },
                 load: readWorkspace,
             }),
             priorityIssues: createCachedLoad({
+                /** Shorter than the window's poll interval, so each poll gets a new answer. */
                 freshness: {
-                    minutes: 5,
+                    minutes: 4,
                 },
                 load: readPriorityIssues,
             }),
@@ -166,11 +187,7 @@ export default definePluginServer({
         }
 
         async function readApiKey() {
-            const {apiKey} = await readConfig(configPath);
-            if (!apiKey) {
-                throw new Error('Connect Linear in Settings first.');
-            }
-            return apiKey;
+            return requireApiKey((await readConfig(configPath)).apiKey);
         }
 
         return {
@@ -201,6 +218,32 @@ export default definePluginServer({
                 },
                 async readWorkspace() {
                     return await cachedReads.workspace.load(await readApiKey());
+                },
+                async readWorkspaceAndPriority() {
+                    const config = await readConfig(configPath);
+                    const connection = await readConnection(config);
+                    if (!connection.userName) {
+                        return {
+                            connection,
+                        };
+                    }
+                    const [
+                        workspace,
+                        priority,
+                    ] = await Promise.all([
+                        readOutcome(() => cachedReads.workspace.load(config.apiKey)),
+                        readOutcome(() => {
+                            return cachedReads.priorityIssues.load({
+                                apiKey: config.apiKey,
+                                viewIds: config.priorityViewIds,
+                            });
+                        }),
+                    ]);
+                    return {
+                        connection,
+                        workspace,
+                        priority,
+                    };
                 },
                 async readIssueList(request) {
                     return await cachedReads.issueList.load({
@@ -309,13 +352,6 @@ export default definePluginServer({
                             term: request.term,
                         }),
                     };
-                },
-                async readPriorityIssues() {
-                    const config = await readConfig(configPath);
-                    return await cachedReads.priorityIssues.load({
-                        apiKey: config.apiKey,
-                        viewIds: config.priorityViewIds,
-                    });
                 },
             },
         };

@@ -485,7 +485,9 @@ export const VirLinearSidebar = defineAppElement<{
                     label: 'Reload from Linear',
                     async onClick() {
                         await clearLinearCache(inputs.linearState);
-                        await refreshLinear(inputs.linearState);
+                        await refreshLinear({
+                            state: inputs.linearState,
+                        });
                     },
                 })}
                 ${renderIconButton({

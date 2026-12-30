@@ -6,6 +6,7 @@ import {
     intersectShape,
     nullableShape,
     optionalShape,
+    unionShape,
 } from 'object-shape-tester';
 
 /** The Linear plugin's id, which is also its activity's and its pane's id. */
@@ -436,6 +437,10 @@ const optionalIssueFieldsShape = defineShape({
 /** The fields an issue update or creation sets. A field left out keeps its value. */
 export type IssueFieldChanges = typeof optionalIssueFieldsShape.runtimeType;
 
+const loadErrorShape = defineShape({
+    loadError: '',
+});
+
 /** Calls between the Linear plugin's browser part and its server part. */
 export const linearApi = definePluginApi({
     pluginId: linearPluginId,
@@ -459,6 +464,28 @@ export const linearApi = definePluginApi({
         readWorkspace: {
             requestShape: defineShape({}),
             responseShape: linearWorkspaceShape,
+        },
+        readWorkspaceAndPriority: {
+            requestShape: defineShape({}),
+            responseShape: defineShape({
+                connection: linearConnectionShape,
+                workspace: nullableShape(
+                    unionShape(
+                        {
+                            data: linearWorkspaceShape,
+                        },
+                        loadErrorShape,
+                    ),
+                ),
+                priority: nullableShape(
+                    unionShape(
+                        {
+                            data: linearPriorityShape,
+                        },
+                        loadErrorShape,
+                    ),
+                ),
+            }),
         },
         /**
          * A list's issues in its display order, and how to show them. Completed issues the list's
@@ -598,11 +625,6 @@ export const linearApi = definePluginApi({
                 isSubscribed: false,
             }),
             responseShape: defineShape({}),
-        },
-        /** The issues in the priority views. */
-        readPriorityIssues: {
-            requestShape: defineShape({}),
-            responseShape: linearPriorityShape,
         },
     },
 });
