@@ -3566,19 +3566,15 @@ export default definePluginServer({
                     text,
                 });
             },
-            async readPluginThread(threadId) {
-                try {
-                    return await store.findThread(threadId);
-                } catch (error) {
-                    /** Prisma's code for a `findUniqueOrThrow` that matched no row. */
-                    if (hasErrorCode(error, 'P2025')) {
-                        return undefined;
-                    }
-                    throw error;
-                }
-            },
+            readPluginThread: store.readPluginThread,
+            renamePluginThreadOwner: store.renamePluginThreadOwner,
             async interruptPluginThread(threadId) {
                 await calls.interrupt({
+                    threadId,
+                });
+            },
+            async archivePluginThread(threadId) {
+                await calls.archiveThread({
                     threadId,
                 });
             },

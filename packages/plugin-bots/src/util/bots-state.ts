@@ -3,7 +3,7 @@ import {assertWrap} from '@augment-vir/assert';
 import {extractErrorMessage, type SelectFrom} from '@augment-vir/common';
 import {Observable} from 'element-vir';
 import {botsPluginId, type BotsState} from '../bots-api.js';
-import {addBotThreadTab} from './bot-tabs.js';
+import {showBotThread} from './bot-tabs.js';
 import {botsClient} from './bots-client.js';
 
 /** The Bots plugin's server state, as this window last read it. */
@@ -48,22 +48,18 @@ export function startBotsState({
     services: SelectFrom<AppServices, {uiLayout: true}>;
 }>) {
     const refreshes = {
-        started: 0,
-        lastHandled: 0,
+        isReading: false,
+        isQueued: false,
         isStopped: false,
     };
 
-    async function loadSnapshot() {
-        if (refreshes.isStopped) {
-            return;
+    function publishSnapshot(snapshot: BotsSnapshot) {
+        if (!refreshes.isStopped) {
+            state.snapshot.setValue(snapshot);
         }
-        const refreshNumber = ++refreshes.started;
-        function publishSnapshot(snapshot: BotsSnapshot) {
-            if (!refreshes.isStopped && refreshNumber >= refreshes.lastHandled) {
-                refreshes.lastHandled = refreshNumber;
-                state.snapshot.setValue(snapshot);
-            }
-        }
+    }
+
+    async function readSnapshot() {
         try {
             publishSnapshot({
                 state: await botsClient.call('readState', {}),
@@ -77,10 +73,29 @@ export function startBotsState({
         }
     }
 
+    async function loadSnapshot() {
+        if (refreshes.isStopped) {
+            return;
+        }
+        refreshes.isQueued = true;
+        if (refreshes.isReading) {
+            return;
+        }
+        refreshes.isReading = true;
+        try {
+            while (refreshes.isQueued) {
+                refreshes.isQueued = false;
+                await readSnapshot();
+            }
+        } finally {
+            refreshes.isReading = false;
+        }
+    }
+
     /**
-     * Each bot's thread that last had a tab, by bot id, so a tab the user closes stays closed until
-     * the bot moves to another thread. Starts with the threads from before the window opened, which
-     * the bot's view still opens.
+     * Each bot's thread that its tab last got, by bot id, so a tab the user closes stays closed
+     * until the bot moves to another thread. Starts with the threads from before the window opened,
+     * which the bot's view still opens.
      */
     const tabs = {
         threadIds: new Map<string, string>(),
@@ -114,11 +129,10 @@ export function startBotsState({
             .filter(({botId, threadId}) => tabs.threadIds.get(botId) !== threadId)
             .forEach((botThread) => {
                 if (
-                    addBotThreadTab({
+                    showBotThread({
                         ...botThread,
                         uiLayout: services.uiLayout,
                         isShown: false,
-                        replacedThreadId: tabs.threadIds.get(botThread.botId),
                     })
                 ) {
                     tabs.threadIds.set(botThread.botId, botThread.threadId);
@@ -135,6 +149,7 @@ export function startBotsState({
 
     return () => {
         refreshes.isStopped = true;
+        refreshes.isQueued = false;
         removers.forEach((remove) => {
             remove();
         });

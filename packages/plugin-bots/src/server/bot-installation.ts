@@ -105,6 +105,11 @@ async function readOrigin(folder: string) {
         ],
         {
             cwd: folder,
+            /** Git translates its errors, which `migrateBotIds` reads. */
+            env: {
+                ...process.env,
+                LC_ALL: 'C',
+            },
             timeout: {
                 seconds: 10,
             },

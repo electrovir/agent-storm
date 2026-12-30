@@ -1,11 +1,20 @@
 import {defineAppElement} from '@agent-storm/core/frontend';
-import {getObjectTypedKeys} from '@augment-vir/common';
-import {convertDuration} from 'date-vir';
+import {getObjectTypedKeys, getOrSetFromMap} from '@augment-vir/common';
+import {convertDuration, DateUnit} from 'date-vir';
 import {html} from 'element-vir';
+
+const shortDurationFormatters = new Map<DateUnit, Intl.NumberFormat>();
+const countdownClock: {
+    listeners: Map<HTMLElement, (now: number) => void>;
+    intervalId: ReturnType<typeof setInterval> | undefined;
+} = {
+    listeners: new Map(),
+    intervalId: undefined,
+};
 
 function toShortDuration(milliseconds: number) {
     const totals = {
-        day: convertDuration(
+        [DateUnit.Day]: convertDuration(
             {
                 milliseconds,
             },
@@ -13,7 +22,7 @@ function toShortDuration(milliseconds: number) {
                 days: true,
             },
         ).days,
-        hour: convertDuration(
+        [DateUnit.Hour]: convertDuration(
             {
                 milliseconds,
             },
@@ -21,7 +30,7 @@ function toShortDuration(milliseconds: number) {
                 hours: true,
             },
         ).hours,
-        minute: convertDuration(
+        [DateUnit.Minute]: convertDuration(
             {
                 milliseconds,
             },
@@ -29,7 +38,7 @@ function toShortDuration(milliseconds: number) {
                 minutes: true,
             },
         ).minutes,
-        second: convertDuration(
+        [DateUnit.Second]: convertDuration(
             {
                 milliseconds,
             },
@@ -38,12 +47,14 @@ function toShortDuration(milliseconds: number) {
             },
         ).seconds,
     };
-    const unit = getObjectTypedKeys(totals).find((key) => totals[key] >= 1) || 'second';
-    return new Intl.NumberFormat(undefined, {
-        style: 'unit',
-        unit,
-        unitDisplay: 'narrow',
-        maximumFractionDigits: 0,
+    const unit = getObjectTypedKeys(totals).find((key) => totals[key] >= 1) || DateUnit.Second;
+    return getOrSetFromMap(shortDurationFormatters, unit, () => {
+        return new Intl.NumberFormat(undefined, {
+            style: 'unit',
+            unit,
+            unitDisplay: 'narrow',
+            maximumFractionDigits: 0,
+        });
     }).format(totals[unit]);
 }
 
@@ -56,30 +67,40 @@ export const VirBotsTimeUntil = defineAppElement<{
     state() {
         return {
             now: Date.now(),
-            intervalId: undefined as ReturnType<typeof setInterval> | undefined,
         };
     },
-    init({updateState}) {
-        updateState({
-            intervalId: setInterval(
-                () => {
-                    updateState({
-                        now: Date.now(),
-                    });
-                },
-                convertDuration(
-                    {
-                        seconds: 5,
-                    },
-                    {
-                        milliseconds: true,
-                    },
-                ).milliseconds,
-            ),
+    init({host, updateState}) {
+        countdownClock.listeners.set(host, (now) => {
+            updateState({
+                now,
+            });
         });
+        if (countdownClock.intervalId != undefined) {
+            return;
+        }
+        countdownClock.intervalId = setInterval(
+            () => {
+                const now = Date.now();
+                countdownClock.listeners.forEach((update) => {
+                    update(now);
+                });
+            },
+            convertDuration(
+                {
+                    seconds: 5,
+                },
+                {
+                    milliseconds: true,
+                },
+            ).milliseconds,
+        );
     },
-    cleanup({state}) {
-        clearInterval(state.intervalId);
+    cleanup({host}) {
+        countdownClock.listeners.delete(host);
+        if (!countdownClock.listeners.size) {
+            clearInterval(countdownClock.intervalId);
+            countdownClock.intervalId = undefined;
+        }
     },
     render({inputs, state}) {
         return html`

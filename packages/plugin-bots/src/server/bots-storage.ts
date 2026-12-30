@@ -10,6 +10,12 @@ import {botRunShape, botSettingsShape, type BotRun} from '../bots-api.js';
 const maxStoredRuns = 200;
 
 export const botInstallationShape = defineShape({
+    /** The repo's remote, as `readBotRemote` gives its `key`, which identifies the repo. */
+    remoteKey: '',
+    /**
+     * The folder the repo shows under, and its runs and AI threads start in, while it's trusted.
+     * Another copy of the repo in the sidebar doesn't change it.
+     */
     repoPath: '',
     installed: [''],
     dismissed: [''],
@@ -20,7 +26,7 @@ export const botInstallationShape = defineShape({
 
 export type BotInstallation = typeof botInstallationShape.runtimeType;
 
-const storedBotsShape = defineShape({
+export const storedBotsShape = defineShape({
     installations: nullableShape([botInstallationShape]),
     /** Legacy Build approvals never authorize cloning or running setup. */
     approvals: nullableShape([
@@ -38,7 +44,14 @@ const storedBotsShape = defineShape({
     knownBots: nullableShape([
         {
             botId: '',
-            repoPath: '',
+            remoteKey: '',
+        },
+    ]),
+    /** Bot ids that changed, until Build's threads of the old id move to the new one. */
+    threadOwnerRenames: nullableShape([
+        {
+            from: '',
+            to: '',
         },
     ]),
 });
@@ -148,9 +161,14 @@ export function createBotsStorage(dataDir: string) {
     }
 
     return {
+        paths,
         /** The folder a bot keeps its memory in, when it enables memory. */
         toMemoryPath(botId: string) {
             return join(dataDir, 'memory', botId);
+        },
+        /** The clone of a repo that its bots run from. */
+        toCheckoutPath(repoId: string) {
+            return join(dataDir, 'checkouts', repoId);
         },
         async readBots() {
             return (

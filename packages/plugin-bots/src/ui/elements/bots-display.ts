@@ -56,6 +56,10 @@ export const runStatusTags: Readonly<Record<BotRunStatus, TagDisplay>> = {
         text: 'Interrupted',
         color: ViraColorVariant.Warning,
     },
+    [BotRunStatus.Stopped]: {
+        text: 'Stopped',
+        color: ViraColorVariant.Neutral,
+    },
 };
 
 export const listErrorTag: TagDisplay = {

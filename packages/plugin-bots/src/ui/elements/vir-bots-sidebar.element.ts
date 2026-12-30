@@ -17,6 +17,7 @@ import {findSelectedBotsTarget} from '../../util/bots-targets.js';
 import {botStateTags, listErrorTag, renderTag} from './bots-display.js';
 import {VirBotsInstall} from './vir-bots-install.element.js';
 import {VirBotsTimeUntil} from './vir-bots-time-until.element.js';
+import {VirBotsUpdateStatus} from './vir-bots-update-status.element.js';
 
 /**
  * The Bots tab's sidebar: each repo with installed bots and bots in its
@@ -92,6 +93,10 @@ export const VirBotsSidebar = defineAppElement<{
                 font-weight: bold;
             }
 
+            ${VirBotsUpdateStatus} {
+                padding: 4px 8px 4px var(--bot-indent, 20px);
+            }
+
             .row {
                 position: relative;
                 display: flex;
@@ -145,9 +150,12 @@ export const VirBotsSidebar = defineAppElement<{
                 }
 
                 & .note,
-                & .error,
-                & .repo-name {
+                & .error {
                     padding: 0 16px;
+                }
+
+                & .repo-name {
+                    padding: 10px 16px 4px;
                 }
 
                 & .row {
@@ -257,6 +265,14 @@ export const VirBotsSidebar = defineAppElement<{
                     return html`
                         <div class="repo">
                             <div class="repo-name">${repo.name}</div>
+                            ${isAdmin && repo.updateStep
+                                ? html`
+                                      <${VirBotsUpdateStatus.assign({
+                                          repoPath: repo.repoPath,
+                                          updateStep: repo.updateStep,
+                                      })}></${VirBotsUpdateStatus}>
+                                  `
+                                : nothing}
                             ${hasConfigRow
                                 ? html`
                                       <div

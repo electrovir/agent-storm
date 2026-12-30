@@ -1373,6 +1373,27 @@ export function createThreadStore({
                 `;
             });
         },
+        /** Same as `BuildServerExports['renamePluginThreadOwner']`. */
+        async renamePluginThreadOwner(
+            this: void,
+            {
+                pluginId,
+                from,
+                to,
+            }: Readonly<{
+                pluginId: string;
+                from: string;
+                to: string;
+            }>,
+        ) {
+            /** Prisma's `@updatedAt` would move every rewritten thread to the top of the sidebar. */
+            await prismaClient.$executeRaw`
+                UPDATE "Thread"
+                SET "pluginLaunch" = json_set("pluginLaunch", '$.ownerId', ${to})
+                WHERE json_extract("pluginLaunch", '$.pluginId') = ${pluginId}
+                AND json_extract("pluginLaunch", '$.ownerId') = ${from}
+            `;
+        },
         /** Whether a plugin started the thread to run with nobody there to answer its requests. */
         async isThreadUnattended(threadId: string) {
             const thread = await prismaClient.thread.findUnique({

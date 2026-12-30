@@ -13,7 +13,7 @@ import {
 import {css, html, repeat} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
 import {botPaneId} from '../../bots-api.js';
-import {addBotThreadTab} from '../../util/bot-tabs.js';
+import {showBotThread} from '../../util/bot-tabs.js';
 import {botsMemory} from '../../util/bots-memory.js';
 import {type BotsSnapshot} from '../../util/bots-state.js';
 import {findSelectedBotsTarget} from '../../util/bots-targets.js';
@@ -153,7 +153,7 @@ export const VirBotsStage = defineAppElement<{
                     selectedId &&
                     target.bot?.aiThreadIds.includes(selectedId)
                 ) {
-                    addBotThreadTab({
+                    showBotThread({
                         uiLayout: inputs.context.uiLayout,
                         repoPath: target.repo.repoPath,
                         botId: targetId,

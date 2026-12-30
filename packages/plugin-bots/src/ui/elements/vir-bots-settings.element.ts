@@ -14,9 +14,10 @@ import {
     ViraSize,
     type ViraJsonSchema,
 } from 'vira';
-import {BotInstallAction, type BotSettings, type BotsState} from '../../bots-api.js';
+import {BotInstallAction, type BotSettings} from '../../bots-api.js';
 import {setBotArgValue} from '../../util/bot-args.js';
 import {botsClient} from '../../util/bots-client.js';
+import {type BotsSnapshot} from '../../util/bots-state.js';
 import {createBusyAction} from '../../util/busy-action.js';
 import {
     BotSettingsField,
@@ -26,6 +27,7 @@ import {
     type BotSettingsFields,
 } from './bot-settings-fields.js';
 import {botViewStyles} from './bots-styles.js';
+import {VirBotsUpdateStatus} from './vir-bots-update-status.element.js';
 
 /** Saves run one at a time so an older save can't land after a newer one. */
 const saveQueue = new PromiseQueue();
@@ -34,6 +36,7 @@ const saveQueue = new PromiseQueue();
 export const VirBotsSettings = defineAppElement<{
     /** Unset, or a bot that no longer exists, picks the first bot. */
     botId: string | undefined;
+    snapshot: BotsSnapshot;
 }>()({
     tagName: 'vir-bots-settings',
     events: {
@@ -41,8 +44,6 @@ export const VirBotsSettings = defineAppElement<{
     },
     state() {
         return {
-            /** Undefined until the first read answers. */
-            botsState: undefined as Readonly<BotsState> | undefined,
             /** The bot the edits below belong to. */
             editedBotId: undefined as string | undefined,
             /** The form as the user typed it, so a save's refresh doesn't rewrite what's typed. */
@@ -53,34 +54,7 @@ export const VirBotsSettings = defineAppElement<{
             editedArgValues: undefined as BotSettings['argValues'],
             isBusy: false,
             error: undefined as string | undefined,
-            removers: [] as ReadonlyArray<() => void>,
         };
-    },
-    init({updateState}) {
-        async function load() {
-            try {
-                updateState({
-                    botsState: await botsClient.call('readState', {}),
-                });
-            } catch (error) {
-                updateState({
-                    error: extractErrorMessage(error),
-                });
-            }
-        }
-
-        updateState({
-            removers: [
-                botsClient.listen('stateChanged', load),
-                botsClient.listenToReconnect(load),
-            ],
-        });
-        void load();
-    },
-    cleanup({state}) {
-        state.removers.forEach((remove) => {
-            remove();
-        });
     },
     styles: css`
         ${settingsCardCss}
@@ -103,7 +77,7 @@ export const VirBotsSettings = defineAppElement<{
         }
     `,
     render({inputs, state, updateState, dispatch, events, host}) {
-        const bots = (state.botsState?.repos || []).flatMap((repo) => {
+        const bots = (inputs.snapshot.state?.repos || []).flatMap((repo) => {
             return repo.bots.map((bot) => {
                 return {
                     repo,
@@ -127,6 +101,7 @@ export const VirBotsSettings = defineAppElement<{
                 : undefined;
         const fields = edits?.fields || (bot ? createBotSettingsFields(bot) : undefined);
         const argValues = edits?.argValues || bot?.settings.argValues;
+        const error = state.error || inputs.snapshot.loadError;
 
         /** Saves on every change, like the rest of Settings. */
         async function save(
@@ -171,7 +146,7 @@ export const VirBotsSettings = defineAppElement<{
             <div class="card">
                 <${VirSettingsRow.assign({
                     rowTitle: 'Bot',
-                    description: state.botsState
+                    description: inputs.snapshot.state
                         ? bots.length
                             ? 'The bot whose settings to change.'
                             : 'Install a bot in the Bots tab to change its settings.'
@@ -205,9 +180,9 @@ export const VirBotsSettings = defineAppElement<{
                     ></${ViraDropdown}>
                 </${VirSettingsRow}>
             </div>
-            ${state.error
+            ${error
                 ? html`
-                      <div class="error">${state.error}</div>
+                      <div class="error">${error}</div>
                   `
                 : nothing}
             ${bot && repo && fields
@@ -236,7 +211,7 @@ export const VirBotsSettings = defineAppElement<{
                                       })}
                                   ></${ViraForm}>
                                   <${ViraButton.assign({
-                                      text: repo.updateStep ? 'Updating…' : 'Update now',
+                                      text: 'Update now',
                                       buttonSize: ViraSize.Small,
                                       buttonEmphasis: ViraEmphasis.Subtle,
                                       isDisabled: isUpdateDisabled,
@@ -254,6 +229,14 @@ export const VirBotsSettings = defineAppElement<{
                                       })}
                                   ></${ViraButton}>
                               </div>
+                              ${repo.updateStep
+                                  ? html`
+                                        <${VirBotsUpdateStatus.assign({
+                                            repoPath: repo.repoPath,
+                                            updateStep: repo.updateStep,
+                                        })}></${VirBotsUpdateStatus}>
+                                    `
+                                  : nothing}
                               <div class="faint">
                                   Updates pull the default branch and rerun worktree setup in
                                   ${repo.checkout}.

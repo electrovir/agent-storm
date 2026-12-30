@@ -23,24 +23,27 @@ import {definePluginServer, type PluginCallHandlers} from '@agent-storm/core/ser
 import {usageExportsKey} from '@agent-storm/plugin-usage/src/usage-exports.js';
 import {assertWrap, check} from '@augment-vir/assert';
 import {
+    awaitedForEach,
     createBlockingInterval,
     createCuid2,
     extractErrorMessage,
     getObjectTypedEntries,
     getObjectTypedKeys,
+    getOrSetFromMap,
     log,
     omitObjectKeys,
     PromiseQueue,
     removeDuplicates,
     shellQuote,
+    wait,
     type Overwrite,
     type SelectFrom,
 } from '@augment-vir/common';
 import {assertFolderTrusted, isFolderTrusted, writeFileAtomically} from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
 import {createHash, randomBytes, randomUUID} from 'node:crypto';
-import {rm} from 'node:fs/promises';
-import {join} from 'node:path';
+import {rm, stat} from 'node:fs/promises';
+import {basename, join} from 'node:path';
 import {
     BotInstallAction,
     botPaneId,
@@ -60,6 +63,7 @@ import {buildEfforts, buildProviders} from '../util/bot-ai-build.js';
 import {findMissingBotArgs, toBotArgv} from '../util/bot-args.js';
 import {
     findLaneThread,
+    listBotAiThreadIds,
     pruneAiThreads,
     resolveThreadLocation,
     splitRunEnv,
@@ -87,6 +91,7 @@ import {
     type StoredBotEnvs,
     type StoredBots,
 } from './bots-storage.js';
+import {migrateBotIds} from './migrate-bot-ids.js';
 
 const defaultBotSettings: Readonly<BotSettings> = {
     isEnabled: false,
@@ -111,7 +116,17 @@ const isFailedRunStatus: Readonly<Record<BotRunStatus, boolean>> = {
     [BotRunStatus.NothingToDo]: false,
     [BotRunStatus.Failed]: true,
     [BotRunStatus.Interrupted]: true,
+    [BotRunStatus.Stopped]: false,
 };
+
+/** How many failed runs in a row turn a bot off. */
+const maxFailuresInARow = 5;
+
+/** How many of the newest runs failed since the last one that didn't. */
+function countFailuresInARow(runs: ReadonlyArray<Readonly<BotRun>>) {
+    const succeededIndex = runs.findIndex((run) => !isFailedRunStatus[run.status]);
+    return succeededIndex === -1 ? runs.length : succeededIndex;
+}
 
 const aiRunStatuses: Readonly<Record<ThreadStatus, BotAiRunStatus>> = {
     [ThreadStatus.Idle]: BotAiRunStatus.Finished,
@@ -134,6 +149,7 @@ type KnownBot = Readonly<{
 
 type KnownRepo = Readonly<{
     name: string;
+    remoteKey: string;
     repoId: string;
     repoPath: string;
     configPath: string;
@@ -162,6 +178,8 @@ type ActiveRun = {
     heardAt: number;
     /** Whether the run has called Agent Storm yet. */
     isHeard: boolean;
+    /** Set once the user stops the run, which stays active until its command and AI turns end. */
+    isStopping: boolean;
 };
 
 type PendingQuestion = Readonly<
@@ -179,6 +197,7 @@ type GivenAnswer = Readonly<{
 export default definePluginServer({
     api: botsApi,
     async start({emit, dataDir, tempDir, host, waitForPlugin}) {
+        await migrateBotIds(dataDir);
         const storage = createBotsStorage(dataDir);
         const [
             storedBots,
@@ -191,6 +210,7 @@ export default definePluginServer({
             storage.readAllRuns(),
             storage.readAiThreads(),
         ]);
+        const initialRepos: ReadonlyArray<KnownRepo> = [];
 
         const state: {
             stored: StoredBots;
@@ -216,7 +236,7 @@ export default definePluginServer({
             runWriteTimers: Map<string, ReturnType<typeof setTimeout>>;
             /** Epoch milliseconds of the last schedule pass. */
             lastScheduleAt: number;
-            activeRuns: ActiveRun[];
+            activeRuns: Map<string, ActiveRun>;
             questions: PendingQuestion[];
             answers: GivenAnswer[];
             /** Each bot's shell lookup in progress, so two at once don't make two tabs. */
@@ -225,13 +245,14 @@ export default definePluginServer({
                 Promise<Readonly<{folder: string; scope: string; sessionId: string}>>
             >;
             isStopped: boolean;
-            /** Removes the environment variable reader from the Build that last got it. */
-            unregisterThreadOwner: (() => void) | undefined;
+            threadOwner: Readonly<{build: BuildServerExports; unregister: () => void}> | undefined;
             /**
              * Each bot thread's variables from the run that last sent it work, by thread id. Never
              * saved, so they can hold secrets, and a restarted app has none until the next run.
              */
             runThreadEnvs: Map<string, ReturnType<typeof splitRunEnv>['threadEnv']>;
+            /** The bots that are on but missing required args, as of the last state change. */
+            blockedBotIds: Set<string>;
         } = {
             stored: {
                 ...storedBots,
@@ -241,16 +262,17 @@ export default definePluginServer({
             runs: storedRuns,
             aiThreads: storedAiThreads.threads,
             stoppedAiThreads: new Map(),
-            repos: [],
+            repos: initialRepos,
             lists: new Map(),
             runWriteTimers: new Map(),
             lastScheduleAt: Date.now(),
-            activeRuns: [],
+            activeRuns: new Map(),
             questions: [],
             answers: [],
             shellLookups: new Map(),
+            blockedBotIds: new Set(),
             isStopped: false,
-            unregisterThreadOwner: undefined,
+            threadOwner: undefined,
             runThreadEnvs: new Map(),
         };
 
@@ -287,7 +309,45 @@ export default definePluginServer({
         function emitStateChanged() {
             if (!state.isStopped) {
                 emit('stateChanged', {});
+                notifyNewlyBlockedBots().catch((error: unknown) => {
+                    log.error(`Notifying of blocked bots failed: ${extractErrorMessage(error)}`);
+                });
             }
+        }
+
+        /** Notifies once each time a bot that's on starts missing required args. */
+        async function notifyNewlyBlockedBots() {
+            const blockedBots = state.repos.flatMap((repo) => {
+                return readRepoBotLists({
+                    repo,
+                    installed: installationFor(repo).installed,
+                })
+                    .installedBots.filter((bot) => {
+                        return readSettings(bot.botId).isEnabled && findBotMissingArgs(bot).length;
+                    })
+                    .map((bot) => {
+                        return {
+                            repo,
+                            bot,
+                        };
+                    });
+            });
+            const newlyBlocked = blockedBots.filter(({bot}) => !state.blockedBotIds.has(bot.botId));
+            state.blockedBotIds = new Set(blockedBots.map(({bot}) => bot.botId));
+            await Promise.all(
+                newlyBlocked.map(async ({repo, bot}) => {
+                    await host.notify({
+                        type: botsNotificationTypes[BotsNotificationName.NeedsSetup],
+                        title: `The ${bot.entry.name} bot can't run`,
+                        body: `Set its ${findBotMissingArgs(bot).join(', ')} in its settings.`,
+                        paths: [
+                            botsPluginId,
+                            bot.botId,
+                        ],
+                        folder: repo.repoPath,
+                    });
+                }),
+            );
         }
 
         function visibleRepos() {
@@ -298,17 +358,16 @@ export default definePluginServer({
         }
 
         function findBot(botId: string) {
-            return visibleRepos()
-                .map((repo) => {
-                    const bot = repo.bots.find((known) => known.botId === botId);
-                    return bot && installationFor(repo.repoPath).installed.includes(bot.entry.name)
-                        ? {
-                              repo,
-                              bot,
-                          }
-                        : undefined;
-                })
-                .find(check.isDefined);
+            for (const repo of visibleRepos()) {
+                const bot = repo.bots.find((known) => known.botId === botId);
+                if (bot && installationFor(repo).installed.includes(bot.entry.name)) {
+                    return {
+                        repo,
+                        bot,
+                    };
+                }
+            }
+            return undefined;
         }
 
         function requireBot(botId: string) {
@@ -325,11 +384,24 @@ export default definePluginServer({
             );
         }
 
+        const botSettingsBySnapshot = new WeakMap<
+            Readonly<StoredBots['bots']>,
+            ReadonlyMap<string, Readonly<BotSettings>>
+        >();
+
         function readSettings(botId: string) {
-            return (
-                state.stored.bots.find((stored) => stored.botId === botId)?.settings ||
-                defaultBotSettings
-            );
+            const settingsById = getOrSetFromMap(botSettingsBySnapshot, state.stored.bots, () => {
+                /** The first entry wins when a saved list repeats a bot ID. */
+                return new Map(
+                    state.stored.bots.toReversed().map(({botId: storedBotId, settings}) => {
+                        return [
+                            storedBotId,
+                            settings,
+                        ];
+                    }),
+                );
+            });
+            return settingsById.get(botId) || defaultBotSettings;
         }
 
         function readLimits(run: Readonly<ActiveRun>) {
@@ -348,9 +420,10 @@ export default definePluginServer({
             const usage = await waitForPlugin(usageExportsKey);
             const cost = await usage?.readThreadsCost({
                 threadIds: [
-                    ...state.aiThreads
-                        .filter((thread) => thread.botId === run.botId)
-                        .map((thread) => thread.threadId),
+                    ...listBotAiThreadIds({
+                        threads: state.aiThreads,
+                        botId: run.botId,
+                    }),
                     ...(state.runs.get(run.botId) || []).flatMap(
                         (stored) => stored.startedThreadIds,
                     ),
@@ -372,16 +445,49 @@ export default definePluginServer({
             });
         }
 
+        const botEnvsBySnapshot = new WeakMap<
+            Readonly<StoredBotEnvs['bots']>,
+            ReadonlyMap<string, StoredBotEnvs['bots'][number]['env']>
+        >();
+
         function readBotEnv(botId: string) {
-            return state.botEnvs.bots.find((stored) => stored.botId === botId)?.env || {};
+            const envsById = getOrSetFromMap(botEnvsBySnapshot, state.botEnvs.bots, () => {
+                return new Map(
+                    state.botEnvs.bots.toReversed().map(({botId: storedBotId, env}) => {
+                        return [
+                            storedBotId,
+                            env,
+                        ];
+                    }),
+                );
+            });
+            return envsById.get(botId) || {};
         }
 
         const updating = new Map<string, BotUpdateStep>();
         const discovery = new PromiseQueue();
+        const installationsBySnapshot = new WeakMap<
+            ReadonlyArray<Readonly<BotInstallation>>,
+            ReadonlyMap<string, BotInstallation>
+        >();
 
-        function installationFor(repoPath: string): BotInstallation {
+        function installationFor({
+            remoteKey,
+            repoPath,
+        }: Readonly<SelectFrom<KnownRepo, {remoteKey: true; repoPath: true}>>): BotInstallation {
+            const installations = state.stored.installations;
+            const byRepo =
+                installations &&
+                getOrSetFromMap(installationsBySnapshot, installations, () => {
+                    const index = new Map<string, BotInstallation>();
+                    installations.forEach((installation) => {
+                        getOrSetFromMap(index, installation.remoteKey, () => installation);
+                    });
+                    return index;
+                });
             return (
-                state.stored.installations?.find((entry) => entry.repoPath === repoPath) || {
+                byRepo?.get(remoteKey) || {
+                    remoteKey,
                     repoPath,
                     installed: [],
                     dismissed: [],
@@ -389,6 +495,53 @@ export default definePluginServer({
                     lastAttemptAt: 0,
                 }
             );
+        }
+
+        const botListsByRepo = new WeakMap<
+            KnownRepo,
+            Readonly<{
+                installedNames: ReadonlyArray<string> | undefined;
+                installedBots: ReadonlyArray<KnownBot>;
+                pendingBots: KnownRepo['candidates'];
+            }>
+        >();
+
+        function readRepoBotLists({
+            repo,
+            installed,
+        }: Readonly<{repo: KnownRepo; installed: ReadonlyArray<string>}>) {
+            const installedNames = installed.length ? installed : undefined;
+            const cached = botListsByRepo.get(repo);
+            if (cached && cached.installedNames === installedNames) {
+                return cached;
+            }
+            const installedNameSet = installedNames && new Set(installedNames);
+            const lists = {
+                installedNames,
+                installedBots: installedNameSet
+                    ? repo.bots.filter(({entry}) => installedNameSet.has(entry.name))
+                    : [],
+                pendingBots: installedNameSet
+                    ? repo.candidates.filter(({name}) => !installedNameSet.has(name))
+                    : repo.candidates,
+            };
+            botListsByRepo.set(repo, lists);
+            return lists;
+        }
+
+        /** Every stored bot, with the given one turned off. */
+        function turnOffStoredBot(botId: string | undefined) {
+            return state.stored.bots.map((stored) => {
+                return stored.botId === botId
+                    ? {
+                          ...stored,
+                          settings: {
+                              ...stored.settings,
+                              isEnabled: false,
+                          },
+                      }
+                    : stored;
+            });
         }
 
         async function saveInstallation(
@@ -399,26 +552,12 @@ export default definePluginServer({
                 ...state.stored,
                 installations: [
                     ...(state.stored.installations || []).filter(
-                        (entry) => entry.repoPath !== installation.repoPath,
+                        (entry) => entry.remoteKey !== installation.remoteKey,
                     ),
                     installation,
                 ],
-                bots: state.stored.bots.map((stored) => {
-                    return stored.botId === disableBotId
-                        ? {
-                              ...stored,
-                              settings: {
-                                  ...stored.settings,
-                                  isEnabled: false,
-                              },
-                          }
-                        : stored;
-                }),
+                bots: turnOffStoredBot(disableBotId),
             });
-        }
-
-        function findActiveRun(botId: string) {
-            return state.activeRuns.find((run) => run.botId === botId);
         }
 
         function findNextRunAt({
@@ -431,9 +570,8 @@ export default definePluginServer({
                 !settings.isEnabled ||
                 bot.entry.error ||
                 findBotMissingArgs(bot).length ||
-                findActiveRun(bot.botId) ||
-                updating.has(repo.repoPath) ||
-                !installationFor(repo.repoPath).installed.includes(bot.entry.name)
+                state.activeRuns.has(bot.botId) ||
+                updating.has(repo.repoPath)
             ) {
                 return undefined;
             }
@@ -449,14 +587,12 @@ export default definePluginServer({
             const interval = convertDuration(intervalDuration, {
                 milliseconds: true,
             }).milliseconds;
-            const succeededIndex = runs.findIndex((run) => !isFailedRunStatus[run.status]);
-            const failureCount = succeededIndex === -1 ? runs.length : succeededIndex;
             /**
              * Each failure in a row doubles the wait, so a broken bot doesn't notify every
              * interval.
              */
             const backoff = Math.min(
-                interval * 2 ** Math.max(failureCount - 1, 0),
+                interval * 2 ** Math.max(countFailuresInARow(runs) - 1, 0),
                 convertDuration(
                     {
                         hours: 6,
@@ -469,18 +605,33 @@ export default definePluginServer({
             return lastRun.startedAt + Math.max(interval, backoff);
         }
 
+        const missingArgsByBot = new WeakMap<
+            KnownBot,
+            Readonly<{argValues: BotSettings['argValues']; missingArgs: ReadonlyArray<string>}>
+        >();
+
         function findBotMissingArgs(bot: KnownBot) {
-            return findMissingBotArgs({
+            const argValues = readSettings(bot.botId).argValues;
+            const cached = missingArgsByBot.get(bot);
+            if (cached && cached.argValues === argValues) {
+                return cached.missingArgs;
+            }
+            const missingArgs = findMissingBotArgs({
                 args: bot.entry.args,
-                argValues: readSettings(bot.botId).argValues,
+                argValues,
             });
+            missingArgsByBot.set(bot, {
+                argValues,
+                missingArgs,
+            });
+            return missingArgs;
         }
 
         function findBotState(bot: KnownBot) {
             const lastRun = state.runs.get(bot.botId)?.[0];
             if (state.questions.some((question) => question.botId === bot.botId)) {
                 return BotState.Waiting;
-            } else if (findActiveRun(bot.botId)) {
+            } else if (state.activeRuns.has(bot.botId)) {
                 return BotState.Running;
             } else if (findBotMissingArgs(bot).length) {
                 return BotState.NeedsSetup;
@@ -512,12 +663,10 @@ export default definePluginServer({
                     now: Date.now(),
                 }),
                 lastRun: state.runs.get(bot.botId)?.[0],
-                aiThreadIds: removeDuplicates(
-                    state.aiThreads
-                        .filter((stored) => stored.botId === bot.botId)
-                        .map((stored) => stored.threadId)
-                        .toReversed(),
-                ),
+                aiThreadIds: listBotAiThreadIds({
+                    threads: state.aiThreads,
+                    botId: bot.botId,
+                }),
             };
         }
 
@@ -552,21 +701,22 @@ export default definePluginServer({
             sources: ReadonlyArray<NonNullable<Awaited<ReturnType<typeof readSource>>>>;
             isForced: boolean;
         }>) {
-            /** Keep the existing checkout, bot settings and history when another copy appears. */
-            const source = assertWrap.isDefined(
-                sources.find((candidate) => installationFor(candidate.repoPath).lastAttemptAt) ||
-                    sources.find(
-                        (candidate) => installationFor(candidate.repoPath).dismissed.length,
-                    ) ||
-                    sources[0],
-            );
+            const firstSource = assertWrap.isDefined(sources[0]);
+            const remoteKey = firstSource.remote.key;
+            const installation = installationFor({
+                remoteKey,
+                repoPath: firstSource.repoPath,
+            });
+            const source =
+                sources.find((candidate) => candidate.repoPath === installation.repoPath) ||
+                firstSource;
             const repoPath = source.repoPath;
-            const installation = installationFor(repoPath);
-            const repoId = createRepoId(repoPath);
-            const checkout = join(dataDir, 'checkouts', repoId);
+            const repoId = createRepoId(remoteKey);
+            const checkout = storage.toCheckoutPath(repoId);
             const discovered = sources.flatMap(({names}) => names);
             const base = {
                 name: source.remote.name,
+                remoteKey,
                 repoId,
                 repoPath,
                 sourcePath: source.folder,
@@ -648,7 +798,7 @@ export default definePluginServer({
                         listed.list?.bots.map((entry) => {
                             return {
                                 botId: createBotId({
-                                    repoPath,
+                                    repoKey: remoteKey,
                                     name: entry.name,
                                 }),
                                 entry: {
@@ -681,29 +831,37 @@ export default definePluginServer({
                 )
             ).filter(check.isDefined);
             const detached = await Promise.all(
-                (state.stored.installations || []).map(async ({repoPath, lastAttemptAt}) => {
-                    if (
-                        !lastAttemptAt ||
-                        sources.some((source) => source.repoPath === repoPath) ||
-                        !(await isFolderTrusted(repoPath))
-                    ) {
-                        return undefined;
-                    }
-                    const folder = join(dataDir, 'checkouts', createRepoId(repoPath));
-                    if (!(await isFolderTrusted(folder))) {
-                        return undefined;
-                    }
-                    const remote = await readBotRemote(folder).catch(() => undefined);
-                    return (
-                        remote && {
-                            folder,
-                            repoPath,
-                            remote,
-                            names: [],
-                            configPath: '',
+                (state.stored.installations || []).map(
+                    async ({remoteKey, repoPath, lastAttemptAt}) => {
+                        if (
+                            !lastAttemptAt ||
+                            sources.some((source) => source.repoPath === repoPath) ||
+                            /** A moved or deleted folder gives way to a copy in the sidebar. */
+                            (sources.some((source) => source.remote.key === remoteKey) &&
+                                !(await stat(repoPath).catch(() => undefined))) ||
+                            !(await isFolderTrusted(repoPath))
+                        ) {
+                            return undefined;
                         }
-                    );
-                }),
+                        const folder = storage.toCheckoutPath(createRepoId(remoteKey));
+                        if (!(await isFolderTrusted(folder))) {
+                            return undefined;
+                        }
+                        const remote = await readBotRemote(folder).catch(() => undefined);
+                        return (
+                            remote && {
+                                folder,
+                                repoPath,
+                                remote: {
+                                    ...remote,
+                                    key: remoteKey,
+                                },
+                                names: [],
+                                configPath: '',
+                            }
+                        );
+                    },
+                ),
             );
             const grouped = Map.groupBy(
                 [
@@ -720,8 +878,10 @@ export default definePluginServer({
                     });
                 }),
             );
-            state.repos = repos;
-            emitStateChanged();
+            if (state.repos === initialRepos || isForced || !check.deepEquals(state.repos, repos)) {
+                state.repos = repos;
+                emitStateChanged();
+            }
             await pruneLeftovers();
         }
 
@@ -731,14 +891,14 @@ export default definePluginServer({
          */
         async function pruneLeftovers() {
             const listedRepos = state.repos.filter((repo) => {
-                return installationFor(repo.repoPath).lastAttemptAt && !repo.listError;
+                return installationFor(repo).lastAttemptAt && !repo.listError;
             });
-            const listedRepoPaths = new Set(listedRepos.map(({repoPath}) => repoPath));
+            const listedRemoteKeys = new Set(listedRepos.map(({remoteKey}) => remoteKey));
             const listedBots = listedRepos.flatMap((repo) => {
                 return repo.bots.map((bot) => {
                     return {
                         botId: bot.botId,
-                        repoPath: repo.repoPath,
+                        remoteKey: repo.remoteKey,
                     };
                 });
             });
@@ -748,9 +908,9 @@ export default definePluginServer({
             const goneBotIds = knownBots
                 .filter((known) => {
                     return (
-                        listedRepoPaths.has(known.repoPath) &&
+                        listedRemoteKeys.has(known.remoteKey) &&
                         !listedBotIds.has(known.botId) &&
-                        !findActiveRun(known.botId)
+                        !state.activeRuns.has(known.botId)
                     );
                 })
                 .map((known) => known.botId);
@@ -790,21 +950,32 @@ export default definePluginServer({
             ]);
         }
 
+        function findRepoActiveRuns(repoPath: string) {
+            return [...state.activeRuns.values()].filter((run) => run.repoPath === repoPath);
+        }
+
         async function updateCheckout(repo: KnownRepo, isInstall: boolean) {
-            if (
-                updating.has(repo.repoPath) ||
-                state.activeRuns.some((run) => run.repoPath === repo.repoPath)
-            ) {
-                throw new Error('Wait for the current run or update to finish.');
+            if (updating.has(repo.repoPath)) {
+                throw new Error('This checkout is already updating.');
             }
             function setUpdateStep(step: BotUpdateStep) {
                 updating.set(repo.repoPath, step);
                 emitStateChanged();
             }
-            setUpdateStep(BotUpdateStep.Waiting);
+            /** Set before waiting, since it keeps new runs from starting. */
+            setUpdateStep(BotUpdateStep.WaitingForRuns);
             try {
+                while (findRepoActiveRuns(repo.repoPath).length) {
+                    await wait({
+                        milliseconds: 250,
+                    });
+                    if (state.isStopped) {
+                        throw new Error('Agent Storm stopped before the update started.');
+                    }
+                }
+                setUpdateStep(BotUpdateStep.Waiting);
                 await queueDiscovery(false, async () => {
-                    const installation = installationFor(repo.repoPath);
+                    const installation = installationFor(repo);
                     const lastAttemptAt = Date.now();
                     if (installation.lastAttemptAt) {
                         await saveInstallation(
@@ -835,14 +1006,14 @@ export default definePluginServer({
                             });
                         } else if (installation.installed.length) {
                             await saveInstallation({
-                                ...installationFor(repo.repoPath),
+                                ...installationFor(repo),
                                 setupError: extractErrorMessage(error),
                             });
                         }
                         throw error;
                     }
                     await saveInstallation({
-                        ...installationFor(repo.repoPath),
+                        ...installationFor(repo),
                         lastAttemptAt,
                         setupError: undefined,
                     });
@@ -991,27 +1162,25 @@ export default definePluginServer({
         }
 
         async function finishRun({
-            runId,
+            activeRun,
             status,
             error,
         }: Readonly<{
-            runId: string;
+            activeRun: Readonly<ActiveRun>;
             status: BotRunStatus;
             error: string | undefined;
         }>) {
-            const activeRun = state.activeRuns.find((run) => run.runId === runId);
-            if (!activeRun) {
+            if (state.activeRuns.get(activeRun.botId) !== activeRun) {
                 return;
             }
-            state.activeRuns = state.activeRuns.filter((run) => run.runId !== runId);
-            state.questions = state.questions.filter((question) => question.runId !== runId);
-            state.answers = state.answers.filter((answer) => answer.runId !== runId);
-            state.runs
-                .get(activeRun.botId)
-                ?.find((run) => run.id === runId)
-                ?.aiThreadIds.forEach((threadId) => {
-                    state.stoppedAiThreads.delete(threadId);
-                });
+            state.activeRuns.delete(activeRun.botId);
+            state.questions = state.questions.filter(
+                (question) => question.runId !== activeRun.runId,
+            );
+            state.answers = state.answers.filter((answer) => answer.runId !== activeRun.runId);
+            findRunAiThreadIds(activeRun).forEach((threadId) => {
+                state.stoppedAiThreads.delete(threadId);
+            });
             await updateRun(activeRun, (run) => {
                 return {
                     ...run,
@@ -1021,14 +1190,37 @@ export default definePluginServer({
                 };
             }).finally(emitStateChanged);
             /** The CLI deletes it once read, so it is only left when the command never started. */
-            await rm(toRunFilePath(runId), {
+            await rm(toRunFilePath(activeRun.runId), {
                 force: true,
             });
             if (isFailedRunStatus[status]) {
+                const failureCount = countFailuresInARow(state.runs.get(activeRun.botId) || []);
+                /**
+                 * Checks for a multiple since the count keeps growing after the user turns the bot
+                 * back on, and one more failure shouldn't turn it right back off.
+                 */
+                const isTurningOff =
+                    readSettings(activeRun.botId).isEnabled &&
+                    failureCount % maxFailuresInARow === 0;
+                if (isTurningOff) {
+                    appendReport(
+                        activeRun,
+                        `Turned the bot off after ${failureCount} failed runs in a row.`,
+                    );
+                    await saveStoredBots({
+                        ...state.stored,
+                        bots: turnOffStoredBot(activeRun.botId),
+                    });
+                }
+                const reason = error || 'The run failed.';
                 await host.notify({
                     type: botsNotificationTypes[BotsNotificationName.RunFailed],
-                    title: `The ${activeRun.entry.name} bot failed`,
-                    body: error || 'The run failed.',
+                    title: isTurningOff
+                        ? `The ${activeRun.entry.name} bot was turned off`
+                        : `The ${activeRun.entry.name} bot failed`,
+                    body: isTurningOff
+                        ? `It failed ${failureCount} runs in a row. Last error: ${reason}`
+                        : reason,
                     paths: [
                         botsPluginId,
                         activeRun.botId,
@@ -1047,11 +1239,11 @@ export default definePluginServer({
             await assertFolderTrusted(repo.checkout);
             if (
                 updating.has(repo.repoPath) ||
-                installationFor(repo.repoPath).setupError ||
+                installationFor(repo).setupError ||
                 requireBot(botId).repo !== repo
             ) {
                 throw new Error('The bot checkout is changing. Try again.');
-            } else if (findActiveRun(botId)) {
+            } else if (state.activeRuns.has(botId)) {
                 throw new Error('The bot is already running.');
             }
             const runId = randomUUID();
@@ -1066,11 +1258,9 @@ export default definePluginServer({
                 shellSessionId: undefined,
                 heardAt: now,
                 isHeard: false,
+                isStopping: false,
             };
-            state.activeRuns = [
-                ...state.activeRuns,
-                activeRun,
-            ];
+            state.activeRuns.set(botId, activeRun);
             try {
                 await saveRuns(botId, (runs) => {
                     return [
@@ -1125,6 +1315,13 @@ export default definePluginServer({
                     } satisfies BotRunFile),
                     mode: 0o600,
                 });
+                if (activeRun.isStopping) {
+                    /** Stopping the run may have deleted this file before it was written. */
+                    await rm(runFilePath, {
+                        force: true,
+                    });
+                    return;
+                }
                 activeRun.shellSessionId = shell.sessionId;
                 activeRun.heardAt = Date.now();
                 await host.sendPaneText({
@@ -1147,16 +1344,23 @@ export default definePluginServer({
                 });
             } catch (error) {
                 await finishRun({
-                    runId,
+                    activeRun,
                     status: BotRunStatus.Failed,
                     error: `Couldn't start the run: ${extractErrorMessage(error)}`,
                 });
             }
         }
 
+        function findRunAiThreadIds(run: Readonly<{botId: string; runId: string}>) {
+            return (
+                state.runs.get(run.botId)?.find((stored) => stored.id === run.runId)?.aiThreadIds ||
+                []
+            );
+        }
+
         async function requireBuild() {
             return assertWrap.isDefined(
-                await waitForPlugin(buildExportsKey),
+                await registerThreadOwner(),
                 'Turn on Build for bots to run AI.',
             );
         }
@@ -1167,14 +1371,33 @@ export default definePluginServer({
          * again, so they can't be forgotten any sooner.
          */
         function replaceAiThreads(threads: ReadonlyArray<StoredAiThreads['threads'][number]>) {
-            state.aiThreads
-                .filter(({threadId}) => !threads.some((kept) => kept.threadId === threadId))
-                .forEach(({threadId}) => {
+            const retainedThreadIds = new Set(threads.map(({threadId}) => threadId));
+            state.aiThreads.forEach(({threadId}) => {
+                if (!retainedThreadIds.has(threadId)) {
                     state.runThreadEnvs.delete(threadId);
-                });
+                }
+            });
             state.aiThreads = [
                 ...threads,
             ];
+        }
+
+        /**
+         * Puts a line naming the bot above a message it sends to a sidebar thread, the way
+         * `send_to_thread` names its sender, so the user and the thread's agent both see where the
+         * message came from.
+         */
+        function labelBotMessage({
+            run,
+            text,
+        }: Readonly<{
+            run: Readonly<SelectFrom<ActiveRun, {entry: {name: true}; repoPath: true}>>;
+            text: string;
+        }>) {
+            return [
+                `From the "${run.entry.name}" bot in ${basename(run.repoPath)}, which Agent Storm's Bots plugin runs.`,
+                text,
+            ].join('\n\n');
         }
 
         /** Starts a Build thread in the run's repo, on the run's model and its bot's settings. */
@@ -1231,20 +1454,69 @@ export default definePluginServer({
         }
 
         async function registerThreadOwner() {
-            state.unregisterThreadOwner = (
-                await waitForPlugin(buildExportsKey)
-            )?.registerThreadOwner({
-                pluginId: botsPluginId,
-                readEnv({ownerId, threadId}) {
-                    const threadEnv = state.runThreadEnvs.get(threadId);
-                    return {
-                        env: {
-                            ...threadEnv?.env,
-                            ...readBotEnv(ownerId),
+            const build = await waitForPlugin(buildExportsKey);
+            if (state.isStopped) {
+                return undefined;
+            } else if (state.threadOwner?.build !== build) {
+                const ownerRenames = state.stored.threadOwnerRenames;
+                if (build && ownerRenames?.length) {
+                    await awaitedForEach(ownerRenames, async (rename) => {
+                        await build.renamePluginThreadOwner({
+                            ...rename,
+                            pluginId: botsPluginId,
+                        });
+                    });
+                    await saveStoredBots({
+                        ...state.stored,
+                        threadOwnerRenames: undefined,
+                    });
+                }
+                const nextThreadOwner = build && {
+                    build,
+                    unregister: build.registerThreadOwner({
+                        pluginId: botsPluginId,
+                        readEnv({ownerId, threadId}) {
+                            const threadEnv = state.runThreadEnvs.get(threadId);
+                            return {
+                                env: {
+                                    ...threadEnv?.env,
+                                    ...readBotEnv(ownerId),
+                                },
+                                mcpServerEnvs: threadEnv?.mcpServerEnvs || {},
+                            };
                         },
-                        mcpServerEnvs: threadEnv?.mcpServerEnvs || {},
-                    };
-                },
+                    }),
+                };
+                state.threadOwner?.unregister();
+                state.threadOwner = nextThreadOwner;
+            }
+            return build;
+        }
+
+        /** Ends the run's command and its AI turns before the run itself. */
+        async function stopRunForUpdate(run: ActiveRun) {
+            run.isStopping = true;
+            if (run.shellSessionId) {
+                await host.killPaneSession({
+                    folder: run.repoPath,
+                    kind: PaneKind.Shell,
+                    sessionId: run.shellSessionId,
+                });
+            }
+            const build = await waitForPlugin(buildExportsKey);
+            await Promise.all(
+                findRunAiThreadIds(run).map(async (threadId) => {
+                    const thread = await build?.readPluginThread(threadId);
+                    if (thread && isThreadTurnGoing[thread.status]) {
+                        await build?.interruptPluginThread(threadId);
+                    }
+                }),
+            );
+            appendReport(run, 'Stopped to update the bots of this repo.');
+            await finishRun({
+                activeRun: run,
+                status: BotRunStatus.Stopped,
+                error: undefined,
             });
         }
 
@@ -1256,12 +1528,13 @@ export default definePluginServer({
             }
             /** A bot with lanes has one AI run going per lane. */
             await Promise.all(
-                state.activeRuns
+                [...state.activeRuns.values()]
                     .flatMap((run) => {
-                        return (
-                            state.runs.get(run.botId)?.find((stored) => stored.id === run.runId)
-                                ?.aiThreadIds || []
-                        ).map((threadId) => {
+                        const limits = readLimits(run);
+                        if (!limits.maxAiRunDuration && limits.maxSpendPerDayUsd == undefined) {
+                            return [];
+                        }
+                        return findRunAiThreadIds(run).map((threadId) => {
                             return {
                                 run,
                                 threadId,
@@ -1276,13 +1549,16 @@ export default definePluginServer({
                         if (!thread || !isThreadTurnGoing[thread.status]) {
                             return;
                         }
-                        const isTimedOut = isAiRunTimedOut({
-                            maxAiRunDuration: readLimits(run).maxAiRunDuration,
-                            startedAt: state.aiThreads.findLast(
-                                (stored) => stored.threadId === threadId,
-                            )?.startedAt,
-                            now: Date.now(),
-                        });
+                        const maxAiRunDuration = readLimits(run).maxAiRunDuration;
+                        const isTimedOut =
+                            !!maxAiRunDuration &&
+                            isAiRunTimedOut({
+                                maxAiRunDuration,
+                                startedAt: state.aiThreads.findLast(
+                                    (stored) => stored.threadId === threadId,
+                                )?.startedAt,
+                                now: Date.now(),
+                            });
                         const stop = findAiRunStop({
                             isTimedOut,
                             spendBreach: isTimedOut ? undefined : await findSpendLimitBreach(run),
@@ -1371,6 +1647,9 @@ export default definePluginServer({
         async function runSchedule() {
             /** A restarted Build has forgotten the reader. */
             await registerThreadOwner();
+            if (state.isStopped) {
+                return;
+            }
             const now = Date.now();
             /**
              * A long gap since the last pass means the computer slept or the app stalled, which
@@ -1393,12 +1672,12 @@ export default definePluginServer({
             }
             state.lastScheduleAt = now;
             await Promise.all(
-                state.activeRuns.map(async (run) => {
+                Array.from(state.activeRuns.values(), async (run) => {
                     const heardAt = run.heardAt;
                     const ending = await findRunEnding(run, now);
                     if (ending && run.heardAt === heardAt) {
                         await finishRun({
-                            runId: run.runId,
+                            activeRun: run,
                             ...ending,
                         });
                     }
@@ -1406,7 +1685,10 @@ export default definePluginServer({
             );
             await enforceAiLimits();
             const dueBots = state.repos.flatMap((repo) => {
-                return repo.bots.filter((bot) => {
+                return readRepoBotLists({
+                    repo,
+                    installed: installationFor(repo).installed,
+                }).installedBots.filter((bot) => {
                     const nextRunAt = findNextRunAt({
                         repo,
                         bot,
@@ -1435,10 +1717,9 @@ export default definePluginServer({
             },
             reportDefinition({run, request}) {
                 const entry = {
-                    ...request,
+                    ...omitObjectKeys(request, ['error']),
                     name: run.entry.name,
                     args: request.args || [],
-                    error: undefined,
                 };
                 run.entry = entry;
                 const cached = state.lists.get(run.repoPath);
@@ -1452,7 +1733,7 @@ export default definePluginServer({
                         },
                     });
                 }
-                state.repos = state.repos.map((repo) => {
+                const repos = state.repos.map((repo) => {
                     return repo.repoPath === run.repoPath
                         ? {
                               ...repo,
@@ -1467,12 +1748,15 @@ export default definePluginServer({
                           }
                         : repo;
                 });
-                emitStateChanged();
+                if (!check.deepEquals(state.repos, repos)) {
+                    state.repos = repos;
+                    emitStateChanged();
+                }
                 return {};
             },
             async finishRun({run, request}) {
                 await finishRun({
-                    runId: run.runId,
+                    activeRun: run,
                     status: runStatusFromResult[request.result],
                     error: request.error || undefined,
                 });
@@ -1552,6 +1836,25 @@ export default definePluginServer({
                         tools,
                     }));
                 state.stoppedAiThreads.delete(thread.id);
+                if (run.isStopping) {
+                    await build.interruptPluginThread(thread.id);
+                }
+                /**
+                 * A lane only goes back to its latest thread, so the one a new thread replaces is
+                 * never used again. Left alone, a bot starting a thread each run piles them up.
+                 */
+                if (latest && latest.threadId !== thread.id) {
+                    try {
+                        const replaced = await build.readPluginThread(latest.threadId);
+                        if (replaced && !isThreadTurnGoing[replaced.status]) {
+                            await build.archivePluginThread(replaced.id);
+                        }
+                    } catch (error) {
+                        log.warning(
+                            `Archiving bot thread ${latest.threadId} after a new one replaced it failed: ${extractErrorMessage(error)}`,
+                        );
+                    }
+                }
                 const now = Date.now();
                 const oldestMessageAt =
                     now -
@@ -1597,11 +1900,7 @@ export default definePluginServer({
                 };
             },
             async readAi({run, request}) {
-                const isRunThread = state.runs
-                    .get(run.botId)
-                    ?.find((stored) => stored.id === run.runId)
-                    ?.aiThreadIds.includes(request.threadId);
-                if (!isRunThread) {
+                if (!findRunAiThreadIds(run).includes(request.threadId)) {
                     throw new Error('That AI run belongs to another bot run.');
                 }
                 const thread = await (await requireBuild()).readPluginThread(request.threadId);
@@ -1679,7 +1978,10 @@ export default definePluginServer({
                     run,
                     ai: request.ai,
                     origin: ThreadOrigin.User,
-                    text: request.text,
+                    text: labelBotMessage({
+                        run,
+                        text: request.text,
+                    }),
                     isInWorktree: request.isInWorktree,
                     threadEnv: {
                         env: request.env || {},
@@ -1711,6 +2013,10 @@ export default definePluginServer({
                     await requireBuild()
                 ).sendToOwnedPluginThread({
                     ...request,
+                    text: labelBotMessage({
+                        run,
+                        text: request.text,
+                    }),
                     pluginId: botsPluginId,
                     ownerId: run.botId,
                 });
@@ -1745,12 +2051,14 @@ export default definePluginServer({
 
         const callServer = await startBotCallServer({
             findRun(token) {
-                const run = state.activeRuns.find((active) => active.token === token);
-                if (run) {
-                    run.heardAt = Date.now();
-                    run.isHeard = true;
+                for (const run of state.activeRuns.values()) {
+                    if (run.token === token && !run.isStopping) {
+                        run.heardAt = Date.now();
+                        run.isHeard = true;
+                        return run;
+                    }
                 }
-                return run;
+                return undefined;
             },
             handlers: runHandlers,
         });
@@ -1781,37 +2089,40 @@ export default definePluginServer({
 
         const calls: PluginCallHandlers<typeof botsApi> = {
             readState() {
+                const repos = visibleRepos().map((repo) => {
+                    const installation = installationFor(repo);
+                    const {installedBots, pendingBots} = readRepoBotLists({
+                        repo,
+                        installed: installation.installed,
+                    });
+                    return {
+                        repoId: repo.repoId,
+                        repoPath: repo.repoPath,
+                        name: repo.name,
+                        configPath: repo.configPath,
+                        checkout: repo.checkout,
+                        isInstalled: !!installation.lastAttemptAt,
+                        isAutoUpdateEnabled: installation.isAutoUpdateEnabled,
+                        updateStep: updating.get(repo.repoPath),
+                        dismissed: installation.dismissed,
+                        needsInstall: !installation.lastAttemptAt && !pendingBots.length,
+                        pendingBots,
+                        listError: repo.listError,
+                        bots: installedBots.map((bot) => {
+                            return toBotInfo({
+                                repo,
+                                bot,
+                            });
+                        }),
+                    };
+                });
+                const visibleBotIds = state.questions.length
+                    ? new Set(repos.flatMap(({bots}) => bots.map(({botId}) => botId)))
+                    : undefined;
                 return {
-                    repos: visibleRepos().map((repo) => {
-                        const installation = installationFor(repo.repoPath);
-                        const pendingBots = repo.candidates.filter(({name}) => {
-                            return !installation.installed.includes(name);
-                        });
-                        return {
-                            repoId: repo.repoId,
-                            repoPath: repo.repoPath,
-                            name: repo.name,
-                            configPath: repo.configPath,
-                            checkout: repo.checkout,
-                            isInstalled: !!installation.lastAttemptAt,
-                            isAutoUpdateEnabled: installation.isAutoUpdateEnabled,
-                            updateStep: updating.get(repo.repoPath),
-                            dismissed: installation.dismissed,
-                            needsInstall: !installation.lastAttemptAt && !pendingBots.length,
-                            pendingBots,
-                            listError: repo.listError,
-                            bots: repo.bots
-                                .filter((bot) => installation.installed.includes(bot.entry.name))
-                                .map((bot) => {
-                                    return toBotInfo({
-                                        repo,
-                                        bot,
-                                    });
-                                }),
-                        };
-                    }),
+                    repos,
                     questions: state.questions
-                        .filter(({botId}) => findBot(botId))
+                        .filter(({botId}) => visibleBotIds?.has(botId))
                         .map((question) => {
                             return omitObjectKeys(question, [
                                 'runId',
@@ -1830,13 +2141,13 @@ export default definePluginServer({
             },
             async changeInstallation({folder: repoPath, action, name}) {
                 const repo = requireRepo(repoPath);
-                const installation = installationFor(repoPath);
+                const installation = installationFor(repo);
                 if (updating.has(repoPath)) {
                     throw new Error('This checkout is already updating.');
                 }
                 const botName = name || '';
                 const botId = createBotId({
-                    repoPath,
+                    repoKey: repo.remoteKey,
                     name: botName,
                 });
                 const actions: Record<BotInstallAction, () => Promise<void>> = {
@@ -1858,7 +2169,7 @@ export default definePluginServer({
                                     'This bot is not available on the default branch.',
                             );
                         }
-                        const current = installationFor(repoPath);
+                        const current = installationFor(repo);
                         await saveInstallation(
                             {
                                 ...current,
@@ -1881,7 +2192,7 @@ export default definePluginServer({
                         });
                     },
                     async [BotInstallAction.Uninstall]() {
-                        if (findActiveRun(botId)) {
+                        if (state.activeRuns.has(botId)) {
                             throw new Error('Wait for this bot to finish before uninstalling it.');
                         }
                         const installed = installation.installed.filter(
@@ -1908,10 +2219,16 @@ export default definePluginServer({
                 await actions[action]();
                 return {};
             },
-            async setAutoUpdate({folder: repoPath, isEnabled}) {
+            async stopRunsForUpdate({folder: repoPath}) {
                 requireRepo(repoPath);
+                if (updating.get(repoPath) === BotUpdateStep.WaitingForRuns) {
+                    await Promise.all(findRepoActiveRuns(repoPath).map(stopRunForUpdate));
+                }
+                return {};
+            },
+            async setAutoUpdate({folder: repoPath, isEnabled}) {
                 await saveInstallation({
-                    ...installationFor(repoPath),
+                    ...installationFor(requireRepo(repoPath)),
                     isAutoUpdateEnabled: isEnabled,
                 });
                 return {};
@@ -1998,7 +2315,9 @@ export default definePluginServer({
             },
         };
 
-        await registerThreadOwner();
+        registerThreadOwner().catch((error: unknown) => {
+            log.error(`Registering bot thread owners failed: ${extractErrorMessage(error)}`);
+        });
         await queueDiscovery(false);
         const timers = [
             setInterval(
@@ -2007,8 +2326,8 @@ export default definePluginServer({
                         await queueDiscovery(false);
                         const due = state.repos.find((repo) => {
                             return (
-                                needsDailyUpdate(installationFor(repo.repoPath), Date.now()) &&
-                                !state.activeRuns.some((run) => run.repoPath === repo.repoPath)
+                                needsDailyUpdate(installationFor(repo), Date.now()) &&
+                                !findRepoActiveRuns(repo.repoPath).length
                             );
                         });
                         if (due) {
@@ -2048,7 +2367,7 @@ export default definePluginServer({
                     [...state.runWriteTimers.keys()].map(async (botId) => await writeRuns(botId)),
                 );
                 state.isStopped = true;
-                state.unregisterThreadOwner?.();
+                state.threadOwner?.unregister();
                 timers.forEach((timer) => {
                     clearInterval(timer);
                 });

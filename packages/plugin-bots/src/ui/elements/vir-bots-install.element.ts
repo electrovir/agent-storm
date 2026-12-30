@@ -1,23 +1,11 @@
-import {
-    defineAppElement,
-    isAdminLoggedIn,
-    spinAnimationCss,
-    spinKeyframesCss,
-} from '@agent-storm/core/frontend';
+import {defineAppElement, isAdminLoggedIn} from '@agent-storm/core/frontend';
 import {css, html, listen, nothing} from 'element-vir';
-import {
-    createSizedIcon,
-    LucideLoaderIcon,
-    ViraButton,
-    ViraColorVariant,
-    ViraIcon,
-    ViraSize,
-    viraThemeByKeys,
-} from 'vira';
-import {BotInstallAction, BotUpdateStep, type BotRepo} from '../../bots-api.js';
+import {ViraButton, ViraColorVariant, ViraSize, viraThemeByKeys} from 'vira';
+import {BotInstallAction, type BotRepo} from '../../bots-api.js';
 import {botsClient} from '../../util/bots-client.js';
 import {createBusyAction} from '../../util/busy-action.js';
 import {botViewStyles} from './bots-styles.js';
+import {VirBotsUpdateStatus} from './vir-bots-update-status.element.js';
 
 const installActionColors: Readonly<Record<BotInstallAction, ViraColorVariant>> = {
     [BotInstallAction.Install]: ViraColorVariant.Positive,
@@ -25,18 +13,6 @@ const installActionColors: Readonly<Record<BotInstallAction, ViraColorVariant>> 
     [BotInstallAction.Uninstall]: ViraColorVariant.Danger,
     [BotInstallAction.Update]: ViraColorVariant.Danger,
 };
-
-const updateStepLabels: Readonly<Record<BotUpdateStep, string>> = {
-    [BotUpdateStep.Waiting]: 'Waiting…',
-    [BotUpdateStep.Cloning]: 'Cloning the default branch…',
-    [BotUpdateStep.Pulling]: 'Pulling the latest changes…',
-    [BotUpdateStep.RunningSetup]: 'Running the setup command…',
-    [BotUpdateStep.ListingBots]: 'Listing bots…',
-};
-
-const loadingIcon = ViraIcon.assign({
-    icon: createSizedIcon(LucideLoaderIcon, 14),
-});
 
 export const VirBotsInstall = defineAppElement<{
     repo: Readonly<BotRepo>;
@@ -51,10 +27,6 @@ export const VirBotsInstall = defineAppElement<{
     },
     styles: css`
         ${botViewStyles}
-        ${spinKeyframesCss}
-        .spinner {
-            ${spinAnimationCss}
-        }
         :host {
             display: block;
             overflow-wrap: anywhere;
@@ -71,11 +43,6 @@ export const VirBotsInstall = defineAppElement<{
         }
         .status {
             padding: 4px 8px 4px var(--bot-indent, 20px);
-        }
-        .updating {
-            display: flex;
-            align-items: center;
-            gap: 6px;
         }
     `,
     render({inputs, state, updateState, host}) {
@@ -122,6 +89,14 @@ export const VirBotsInstall = defineAppElement<{
                 ? html`
                       <div class="view">
                           <h3>${inputs.repo.name}</h3>
+                          ${inputs.repo.updateStep
+                              ? html`
+                                    <${VirBotsUpdateStatus.assign({
+                                        repoPath: inputs.repo.repoPath,
+                                        updateStep: inputs.repo.updateStep,
+                                    })}></${VirBotsUpdateStatus}>
+                                `
+                              : nothing}
                           <div class="faint">
                               ${inputs.repo.isInstalled
                                   ? inputs.repo.checkout
@@ -138,14 +113,6 @@ export const VirBotsInstall = defineAppElement<{
                                   </div>
                               `;
                           })}
-                      </div>
-                  `
-                : nothing}
-            ${inputs.repo.updateStep
-                ? html`
-                      <div class="status updating" role="status">
-                          <${loadingIcon} class="spinner"></${ViraIcon}>
-                          ${updateStepLabels[inputs.repo.updateStep]}
                       </div>
                   `
                 : nothing}

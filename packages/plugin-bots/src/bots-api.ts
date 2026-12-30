@@ -51,10 +51,14 @@ export enum BotRunStatus {
     Failed = 'failed',
     /** Agent Storm stopped hearing from the run, such as when its shell closed or the app restarted. */
     Interrupted = 'interrupted',
+    /** The user stopped the run. */
+    Stopped = 'stopped',
 }
 
 /** What a repo's bot checkout update is doing, in the order it happens. */
 export enum BotUpdateStep {
+    /** Waits for the repo's running bots to finish. None of its bots start meanwhile. */
+    WaitingForRuns = 'waiting-for-runs',
     /** Waits for a bot listing already in progress. */
     Waiting = 'waiting',
     Cloning = 'cloning',
@@ -248,6 +252,14 @@ export const botsApi = definePluginApi({
                 folder: '',
                 action: enumShape(BotInstallAction),
                 name: nullableShape(''),
+            }),
+            responseShape: defineShape({}),
+        },
+        /** Stops every run a waiting update waits for. Does nothing when no update is waiting. */
+        stopRunsForUpdate: {
+            isAdminOnly: true,
+            requestShape: defineShape({
+                folder: '',
             }),
             responseShape: defineShape({}),
         },

@@ -7,29 +7,29 @@ import {createBotId, createRepoId, readRepoConfig} from './bot-discovery.js';
 
 describe(createBotId.name, () => {
     it('keeps a bot id across calls and tells bots and repos apart', () => {
-        const repoPath = '/repos/example';
+        const repoKey = 'github.com/owner/example';
         const botId = createBotId({
-            repoPath,
+            repoKey,
             name: 'watch-slack',
         });
 
         assert.deepEquals(
             [
                 createBotId({
-                    repoPath,
+                    repoKey,
                     name: 'watch-slack',
                 }),
                 botId ===
                     createBotId({
-                        repoPath,
+                        repoKey,
                         name: 'release',
                     }),
                 botId ===
                     createBotId({
-                        repoPath: '/repos/other',
+                        repoKey: 'github.com/owner/other',
                         name: 'watch-slack',
                     }),
-                botId === createRepoId(repoPath),
+                botId === createRepoId(repoKey),
             ],
             [
                 botId,

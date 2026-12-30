@@ -24,20 +24,23 @@ function hashText(text: string) {
     return createHash('sha256').update(text).digest('hex');
 }
 
-/** Stable across restarts, and safe as a file name and a route path. */
+/**
+ * Stable across restarts and across copies of the repo, and safe as a file name and a route path.
+ * `repoKey` is the repo's remote, as `readBotRemote` gives its `key`.
+ */
 export function createBotId({
-    repoPath,
+    repoKey,
     name,
 }: Readonly<{
-    repoPath: string;
+    repoKey: string;
     name: string;
 }>) {
-    return hashText(`${repoPath}\0${name}`).slice(0, 16);
+    return hashText(`${repoKey}\0${name}`).slice(0, 16);
 }
 
 /** Same as {@link createBotId} for a repo. */
-export function createRepoId(repoPath: string) {
-    return hashText(repoPath).slice(0, 16);
+export function createRepoId(repoKey: string) {
+    return hashText(repoKey).slice(0, 16);
 }
 
 /**

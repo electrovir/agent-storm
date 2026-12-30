@@ -5,6 +5,7 @@ import {
 } from '@agent-storm/core/frontend';
 import {html, listen} from 'element-vir';
 import {botsPluginId} from '../../bots-api.js';
+import {findBotsState} from '../../util/bots-state.js';
 import {VirBotsSettings} from './vir-bots-settings.element.js';
 
 /** Each bot's schedule, permissions, limits, and environment variables. */
@@ -29,6 +30,7 @@ export const botsSettingsSection = defineSettingsSection<
         return html`
             <${VirBotsSettings.assign({
                 botId: details?.botId,
+                snapshot: findBotsState(context).snapshot.value,
             })}
                 ${listen(VirBotsSettings.events.botSelect, (event) => {
                     context.openSettings(

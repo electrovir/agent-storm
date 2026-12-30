@@ -2591,4 +2591,119 @@ describe(createThreadStore.name, () => {
             );
         });
     });
+
+    it("renames the owner of only that plugin's threads without moving them in the sidebar", async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return undefined;
+                },
+                emit() {},
+            });
+            const updatedAt = '1970-01-01T00:00:00.001Z';
+            const launches = [
+                {
+                    id: 'renamed',
+                    pluginId: 'bots',
+                    ownerId: 'old-bot',
+                },
+                {
+                    id: 'other-owner',
+                    pluginId: 'bots',
+                    ownerId: 'other-bot',
+                },
+                {
+                    id: 'other-plugin',
+                    pluginId: 'other',
+                    ownerId: 'old-bot',
+                },
+            ];
+            await prismaClient.thread.createMany({
+                data: [
+                    ...launches.map(({id, pluginId, ownerId}) => {
+                        return {
+                            ...testThread,
+                            id,
+                            cwd: testThread.repoPath,
+                            status: ThreadStatus.Idle,
+                            updatedAt,
+                            pluginLaunch: JSON.stringify({
+                                pluginId,
+                                ownerId,
+                                isUnattended: false,
+                            }),
+                        };
+                    }),
+                    {
+                        ...testThread,
+                        id: 'no-plugin',
+                        cwd: testThread.repoPath,
+                        status: ThreadStatus.Idle,
+                        updatedAt,
+                    },
+                ],
+            });
+
+            await store.renamePluginThreadOwner({
+                pluginId: 'bots',
+                from: 'old-bot',
+                to: 'new-bot',
+            });
+
+            const threads = await prismaClient.thread.findMany({
+                select: {
+                    id: true,
+                    pluginLaunch: true,
+                    updatedAt: true,
+                },
+                orderBy: {
+                    id: 'asc',
+                },
+            });
+            assert.deepEquals(
+                threads.map((thread) => {
+                    return {
+                        ...thread,
+                        pluginLaunch: thread.pluginLaunch && JSON.parse(thread.pluginLaunch),
+                        updatedAt: thread.updatedAt.toISOString(),
+                    };
+                }),
+                [
+                    {
+                        id: 'no-plugin',
+                        pluginLaunch: null,
+                        updatedAt,
+                    },
+                    {
+                        id: 'other-owner',
+                        pluginLaunch: {
+                            pluginId: 'bots',
+                            ownerId: 'other-bot',
+                            isUnattended: false,
+                        },
+                        updatedAt,
+                    },
+                    {
+                        id: 'other-plugin',
+                        pluginLaunch: {
+                            pluginId: 'other',
+                            ownerId: 'old-bot',
+                            isUnattended: false,
+                        },
+                        updatedAt,
+                    },
+                    {
+                        id: 'renamed',
+                        pluginLaunch: {
+                            pluginId: 'bots',
+                            ownerId: 'new-bot',
+                            isUnattended: false,
+                        },
+                        updatedAt,
+                    },
+                ],
+            );
+        });
+    });
 });

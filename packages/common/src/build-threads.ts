@@ -381,8 +381,21 @@ export type BuildServerExports = Readonly<{
     ): Promise<void>;
     /** Undefined for a thread that is archived or never existed. */
     readPluginThread(threadId: string): Promise<PluginThread | undefined>;
+    /**
+     * Moves every thread `pluginId` started for `from` to `to`, archived threads included, for a
+     * plugin whose owner ids changed.
+     */
+    renamePluginThreadOwner(
+        params: Readonly<{
+            pluginId: string;
+            from: string;
+            to: string;
+        }>,
+    ): Promise<void>;
     /** Stops the thread's turn, declining whatever it waits on the user for. */
     interruptPluginThread(threadId: string): Promise<void>;
+    /** Same as archiving it from the sidebar, but leaves its worktree. */
+    archivePluginThread(threadId: string): Promise<void>;
     /**
      * Has `readEnv` give the variables of each thread `pluginId` started, each time that thread's
      * provider starts. Build never saves them, so they can hold secrets. `env` is set on the

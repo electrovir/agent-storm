@@ -1,7 +1,12 @@
 import {type BotCallRequest} from '@agent-storm/bot/src/protocol.js';
 import {ThreadOrigin} from '@agent-storm/common';
 import {type PluginServerHost} from '@agent-storm/core/server';
-import {mapObjectValues, omitObjectKeys, type SelectFrom} from '@augment-vir/common';
+import {
+    getOrSetFromMap,
+    mapObjectValues,
+    omitObjectKeys,
+    type SelectFrom,
+} from '@augment-vir/common';
 import {type assertFolderTrusted} from 'agent-storm-util';
 import {type StoredAiThreads} from './bots-storage.js';
 
@@ -32,6 +37,33 @@ export async function resolveThreadLocation({
 }
 
 type StoredAiThread = StoredAiThreads['threads'][number];
+
+const threadIdsBySnapshot = new WeakMap<
+    ReadonlyArray<Readonly<StoredAiThread>>,
+    ReadonlyMap<string, ReadonlySet<string>>
+>();
+
+/** Lists a bot's unique thread IDs in latest-message order from an immutable history snapshot. */
+export function listBotAiThreadIds({
+    threads,
+    botId,
+}: Readonly<{
+    threads: ReadonlyArray<Readonly<StoredAiThread>>;
+    botId: string;
+}>) {
+    const threadIds = getOrSetFromMap(threadIdsBySnapshot, threads, () => {
+        const idsByBot = new Map<string, Set<string>>();
+        threads.toReversed().forEach(({botId, threadId}) => {
+            getOrSetFromMap(idsByBot, botId, () => new Set<string>()).add(threadId);
+        });
+        return idsByBot;
+    }).get(botId);
+    return threadIds
+        ? [
+              ...threadIds,
+          ]
+        : [];
+}
 
 function toLaneKey({botId, lane}: Readonly<SelectFrom<StoredAiThread, {botId: true; lane: true}>>) {
     return JSON.stringify([

@@ -3,6 +3,7 @@ import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {
     findLaneThread,
+    listBotAiThreadIds,
     pruneAiThreads,
     resolveThreadLocation,
     splitRunEnv,
@@ -110,6 +111,76 @@ const threads = [
         startedAt: 3,
     }),
 ];
+
+describe(listBotAiThreadIds.name, () => {
+    it('lists each thread by its latest message for that bot', () => {
+        const snapshot = [
+            ...threads,
+            {
+                ...createThread({
+                    threadId: 'other-thread',
+                    startedAt: 4,
+                }),
+                botId: 'bot-b',
+            },
+            createThread({
+                threadId: 'default-old',
+                startedAt: 5,
+            }),
+        ];
+        assert.deepEquals(
+            [
+                'bot-a',
+                'bot-b',
+                'missing',
+            ].map((botId) => {
+                return listBotAiThreadIds({
+                    threads: snapshot,
+                    botId,
+                });
+            }),
+            [
+                [
+                    'default-old',
+                    'default-new',
+                    'lane-old',
+                ],
+                ['other-thread'],
+                [],
+            ],
+        );
+    });
+
+    it('reads a replacement snapshot and returns independent arrays', () => {
+        listBotAiThreadIds({
+            threads,
+            botId: 'bot-a',
+        }).pop();
+        assert.deepEquals(
+            [
+                listBotAiThreadIds({
+                    threads,
+                    botId: 'bot-a',
+                }),
+                listBotAiThreadIds({
+                    threads: threads.slice(1),
+                    botId: 'bot-a',
+                }),
+            ],
+            [
+                [
+                    'default-new',
+                    'lane-old',
+                    'default-old',
+                ],
+                [
+                    'default-new',
+                    'lane-old',
+                ],
+            ],
+        );
+    });
+});
 
 describe(findLaneThread.name, () => {
     it('keeps each lane of one bot on its own thread', () => {

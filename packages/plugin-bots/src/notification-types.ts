@@ -6,6 +6,7 @@ export enum BotsNotificationName {
     Question = 'question',
     Message = 'message',
     RunFailed = 'runFailed',
+    NeedsSetup = 'needsSetup',
 }
 
 export const botsNotificationTypes: Readonly<Record<BotsNotificationName, NotificationType>> = {
@@ -26,5 +27,11 @@ export const botsNotificationTypes: Readonly<Record<BotsNotificationName, Notifi
         pluginId: botsPluginId,
         label: 'Bot run failed',
         description: 'A bot run fails or stops reporting back.',
+    }),
+    [BotsNotificationName.NeedsSetup]: defineNotificationType({
+        name: BotsNotificationName.NeedsSetup,
+        pluginId: botsPluginId,
+        label: 'Bot needs setup',
+        description: "A bot that's on can't run until you set its required arguments.",
     }),
 };
