@@ -20,7 +20,7 @@ import {
     speedPriceChangesAt,
 } from './model-prices.js';
 import {openUsageDatabase} from './usage-database.js';
-import {createUsageStore, toLoginAuthMethodKey} from './usage-store.js';
+import {createUsageStore, toLocalDay, toLoginAuthMethodKey} from './usage-store.js';
 
 const codexLoginPlanKey = toLoginAuthMethodKey({
     provider: UsageProvider.Codex,
@@ -98,6 +98,28 @@ async function withUsageStore(
 }
 
 describe('readThreadsCost', () => {
+    it('returns zero without querying usage for an empty thread list', async () => {
+        await withUsageStore(async ({store}) => {
+            await startPerfTrace(async ({spans}) => {
+                const cost = await store.readThreadsCost({
+                    threadIds: [],
+                    since: speedPriceChangesAt,
+                });
+                assert.deepEquals(
+                    {
+                        ...cost,
+                        queryCount: spans.length,
+                    },
+                    {
+                        costUsd: 0,
+                        hasUnpricedTokens: false,
+                        queryCount: 0,
+                    },
+                );
+            });
+        });
+    });
+
     it('adds up only the given threads since the window starts', async () => {
         await withUsageStore(async ({store}) => {
             await store.recordUsages(
@@ -1004,6 +1026,161 @@ describe('setHiddenAuthMethods', () => {
 });
 
 describe('readUsage', () => {
+    it('reads auth methods and spending from the same snapshot during recording', async () => {
+        await withUsageStore(async ({prismaClient, store}) => {
+            const authMethodKey = 'new-account';
+            const day = toLocalDay(baseRecord.occurredAt);
+            await prismaClient.$connect();
+
+            const [during] = await Promise.all([
+                store.readUsage(day, prices),
+                prismaClient.$transaction([
+                    prismaClient.knownAuthMethod.create({
+                        data: {
+                            key: authMethodKey,
+                            provider: baseRecord.provider,
+                            authMethod: baseRecord.authMethod,
+                        },
+                        select: {
+                            id: true,
+                        },
+                    }),
+                    prismaClient.usageRecord.create({
+                        data: {
+                            ...baseRecord,
+                            authMethodKey,
+                            dedupeKey: 'first-account-usage',
+                            day,
+                            reasoningTokens: 0,
+                            costUsd: 1,
+                        },
+                        select: {
+                            id: true,
+                        },
+                    }),
+                ]),
+            ]);
+            assert.deepEquals(
+                during.daily.map((entry) => entry.authMethodKey),
+                during.authMethods.map(({key}) => key),
+            );
+
+            const saved = await store.readUsage(day, prices);
+            assert.deepEquals(
+                {
+                    accounts: saved.authMethods.map(({key}) => key),
+                    spending: saved.daily.map((entry) => entry.authMethodKey),
+                },
+                {
+                    accounts: [
+                        authMethodKey,
+                    ],
+                    spending: [
+                        authMethodKey,
+                    ],
+                },
+            );
+        });
+    });
+
+    it('reads auth methods and custom model prices together', async () => {
+        await withUsageStore(async ({store}) => {
+            const method = {
+                id: 'hosted-key',
+                name: 'Hosted key',
+                provider: UsageProvider.Custom,
+                authMethod: UsageAuthMethod.ApiKey,
+                customProviderName: 'Example',
+                customProviderBaseUrl: 'https://api.example.test/v1',
+            };
+            const model = 'hosted-model';
+            const hostedRecord = {
+                ...baseRecord,
+                provider: method.provider,
+                model,
+            };
+            const price = {
+                input: 1,
+                output: 2,
+                cacheRead: 3,
+                cacheWrite: 4,
+            };
+            const hostedPrices = {
+                [`example/${model}`]: [
+                    {
+                        effectiveAt: 0,
+                        price,
+                    },
+                ],
+            };
+            await store.syncSavedAuthMethods([
+                method,
+            ]);
+            await store.recordUsages(
+                [
+                    {
+                        ...hostedRecord,
+                        dedupeKey: 'hosted-model-read',
+                        occurredAt: Date.parse('2026-12-21T00:00:00Z'),
+                        savedAuthMethodId: method.id,
+                        costUsd: 2,
+                    },
+                    {
+                        ...hostedRecord,
+                        dedupeKey: 'hosted-model-unknown-key',
+                        occurredAt: Date.parse('2026-12-22T00:00:00Z'),
+                        costUsd: 3,
+                    },
+                ],
+                hostedPrices,
+            );
+
+            const usage = await startPerfTrace(async ({spans}) => {
+                const usage = await store.readUsage('2000-01-01', hostedPrices);
+                assert.isLengthExactly(
+                    spans.filter(({name}) => name === 'sqlite SELECT KnownAuthMethod'),
+                    1,
+                );
+                return usage;
+            });
+            assert.deepEquals(
+                {
+                    authMethod: usage.authMethods.find(({key}) => key === method.id),
+                    models: usage.models.map((entry) => {
+                        return {
+                            ...selectFrom(entry, {
+                                model: true,
+                                provider: true,
+                                price: true,
+                            }),
+                            costUsd: entry.totals.costUsd,
+                        };
+                    }),
+                },
+                {
+                    authMethod: {
+                        key: method.id,
+                        label: method.name,
+                        provider: method.provider,
+                        authMethod: method.authMethod,
+                        customProviderName: method.customProviderName,
+                        isHidden: false,
+                    },
+                    models: [
+                        {
+                            model,
+                            provider: method.provider,
+                            costUsd: 5,
+                            price: {
+                                ...price,
+                                sinceDay: undefined,
+                            },
+                        },
+                    ],
+                },
+            );
+        });
+    });
     it('lists each model with the price it has now', async () => {
         await withUsageStore(async ({store}) => {
             await store.recordUsages(
@@ -1049,6 +1226,37 @@ describe('readUsage', () => {
                         price: undefined,
                     },
                 ],
+            );
+        });
+    });
+    it("keeps a renamed thread's latest label when newer usage has no label", async () => {
+        await withUsageStore(async ({store}) => {
+            await store.recordUsages(
+                [
+                    {
+                        ...baseRecord,
+                        dedupeKey: 'original-label',
+                        occurredAt: Date.UTC(2026, 10, 1),
+                        label: 'Original thread name',
+                    },
+                    {
+                        ...baseRecord,
+                        dedupeKey: 'renamed-label',
+                        occurredAt: Date.UTC(2026, 10, 2),
+                        label: 'New thread name',
+                    },
+                    {
+                        ...baseRecord,
+                        dedupeKey: 'unlabeled-record',
+                        occurredAt: Date.UTC(2026, 10, 3),
+                    },
+                ],
+                prices,
+            );
+            const {groups} = await store.readUsage('2000-01-01', prices);
+            assert.deepEquals(
+                groups.map(({label}) => label),
+                ['New thread name'],
             );
         });
     });

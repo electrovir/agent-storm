@@ -3,6 +3,7 @@
 import {assert, assertWrap} from '@augment-vir/assert';
 import {selectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
+import {mock} from 'node:test';
 import {UsageSpeed} from '../usage-api.js';
 import {
     estimateCost,
@@ -107,6 +108,50 @@ describe(findModelPriceChange.name, () => {
 });
 
 describe('findModelPriceChange for a custom provider', () => {
+    it('indexes host prefixes once per price history', () => {
+        const model = 'claude-opus-5';
+        const listModels = mock.fn(Reflect.ownKeys);
+        const original = new Proxy<ModelPriceHistory>(history, {
+            ownKeys: listModels,
+        });
+        const refreshed = new Proxy<ModelPriceHistory>(
+            {
+                ...history,
+                [`example/${model}`]: [
+                    {
+                        effectiveAt: 0,
+                        price: raisedPrice,
+                    },
+                ],
+            },
+            {
+                ownKeys: listModels,
+            },
+        );
+        assert.deepEquals(
+            [
+                original,
+                original,
+                refreshed,
+                refreshed,
+            ].map((snapshot) => {
+                return findModelPriceChange({
+                    history: snapshot,
+                    model,
+                    customProviderBaseUrl: 'https://api.example.test/v1',
+                    occurredAt: 1500,
+                })?.price;
+            }),
+            [
+                prices[model],
+                prices[model],
+                raisedPrice,
+                raisedPrice,
+            ],
+        );
+        assert.strictEquals(listModels.mock.callCount(), 2);
+    });
+
     it("takes the price list's entry for the custom provider's host first", () => {
         const model = 'moonshotai/Kimi-K3.1-Pro';
         const hostedHistory: ModelPriceHistory = {
@@ -142,6 +187,51 @@ describe('findModelPriceChange for a custom provider', () => {
                 prices['claude-opus-5'],
                 prices['claude-opus-5'],
             ],
+        );
+    });
+
+    it('stops reading price history at the first matching candidate', () => {
+        const model = 'fixture-model[1m]';
+        const hostedModel = `example_host/${model}`;
+        const readHistory = mock.fn(Reflect.get);
+        const hostedHistory = new Proxy<ModelPriceHistory>(
+            {
+                [hostedModel]: [
+                    {
+                        effectiveAt: 0,
+                        price: raisedPrice,
+                    },
+                ],
+                [`example_other/${model}`]: assertWrap.isDefined(history['claude-opus-5']),
+                [model]: assertWrap.isDefined(history['claude-opus-5']),
+            },
+            {
+                get: readHistory,
+            },
+        );
+        const priceChange = findModelPriceChange({
+            history: hostedHistory,
+            model,
+            customProviderBaseUrl: 'https://api.example.test/v1',
+            occurredAt: 1500,
+        });
+
+        assert.deepEquals(
+            {
+                price: priceChange?.price,
+                readNames: readHistory.mock.calls.map(
+                    ({
+                        arguments: [
+                            ,
+                            name,
+                        ],
+                    }) => name,
+                ),
+            },
+            {
+                price: raisedPrice,
+                readNames: [hostedModel],
+            },
         );
     });
 });

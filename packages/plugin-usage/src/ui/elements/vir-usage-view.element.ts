@@ -222,7 +222,22 @@ function toAuthMethodBreakdownRows({
 }
 
 type UsageRead = PluginCallResponse<typeof usageApi, 'readUsage'>;
-type PlanHistory = Readonly<NonNullable<UsageRead['planHistory']>>;
+type UsagePlansRead = PluginCallResponse<typeof usageApi, 'readUsagePlans'>;
+type PlanHistory = Readonly<NonNullable<UsagePlansRead['planHistory']>>;
+type UsagePlansSnapshot = Readonly<
+    Omit<UsagePlansRead, 'planHistory'> & {
+        planHistory: PlanHistory;
+        planHistorySince: number;
+    }
+>;
+type UsageSnapshot = Readonly<
+    Omit<UsageRead, keyof UsagePlansRead> & {
+        /** The range this was loaded for, which can lag behind `range`. */
+        dayCount: number;
+        sinceDay: string;
+        plans: UsagePlansSnapshot;
+    }
+>;
 
 function createUsageViewState() {
     return {
@@ -230,19 +245,11 @@ function createUsageViewState() {
         chartedCost:
             UsageMeasure.Cost satisfies keyof typeof chartedCostLabels as keyof typeof chartedCostLabels,
         /** Unset until the first load finishes, so each section waits for all of its data. */
-        usage: undefined as
-            | Readonly<
-                  Omit<UsageRead, 'planHistory'> & {
-                      /** The range this was loaded for, which can lag behind `range`. */
-                      dayCount: number;
-                      planHistory: PlanHistory;
-                      planHistorySince: number;
-                  }
-              >
-            | undefined,
+        usage: undefined as UsageSnapshot | undefined,
         loadError: undefined as string | undefined,
+        planLoadError: undefined as string | undefined,
         authFilterSaveError: undefined as string | undefined,
-        /** Usage changed while the tab was hidden, so showing it again reloads. */
+        /** Usage needs a load when its activity and browser window are both visible. */
         hasMissedChange: false,
         isDark: isDarkMode(),
         usageReadLifecycle: new AbortController(),
@@ -260,12 +267,30 @@ type UsageLoad = Readonly<{
 }>;
 
 const latestUsageReads = new WeakMap<AbortSignal, object>();
+const planReadOrder = new WeakMap<AbortSignal, {started: number; handled: number}>();
 const latestAuthFilterSaves = new WeakMap<AbortSignal, object>();
 
 function startLatestRequest(signal: AbortSignal, requests: WeakMap<AbortSignal, object>) {
     const request = {};
     requests.set(signal, request);
     return () => !signal.aborted && requests.get(signal) === request;
+}
+
+function startPlanRead(signal: AbortSignal) {
+    const order = getOrSetFromMap(planReadOrder, signal, () => {
+        return {
+            started: 0,
+            handled: 0,
+        };
+    });
+    const requestNumber = ++order.started;
+    return () => {
+        if (signal.aborted || requestNumber < order.handled) {
+            return false;
+        }
+        order.handled = requestNumber;
+        return true;
+    };
 }
 
 /** Epoch milliseconds `dayCount` days ago. */
@@ -292,6 +317,50 @@ function trimPlanHistory(history: PlanHistory, since: number) {
           : history.slice(firstInRange);
 }
 
+function preparePlanRead({
+    dayCount,
+    usage,
+}: Readonly<{
+    dayCount: number;
+    usage: UsageSnapshot | undefined;
+}>) {
+    const planHistorySince = findRangeStart(dayCount);
+    const cachedPlans =
+        usage?.dayCount === dayCount && usage.plans.planHistorySince <= planHistorySince
+            ? usage.plans
+            : undefined;
+    return {
+        cachedPlans,
+        request: {
+            planHistorySince,
+            knownPlanHistoryRevision: cachedPlans?.planHistoryRevision,
+        },
+    };
+}
+
+function toUsagePlansSnapshot({
+    response: {planLimits, planHistory, planHistoryRevision},
+    planHistorySince,
+    cachedPlans,
+}: Readonly<{
+    response: Readonly<UsagePlansRead>;
+    planHistorySince: number;
+    cachedPlans: UsagePlansSnapshot | undefined;
+}>) {
+    return {
+        planLimits: planLimits.filter(({windows}) => windows.length),
+        planHistoryRevision,
+        planHistorySince,
+        planHistory: assertWrap.isDefined(
+            planHistory ||
+                (cachedPlans && planHistoryRevision === cachedPlans.planHistoryRevision
+                    ? trimPlanHistory(cachedPlans.planHistory, planHistorySince)
+                    : undefined),
+            'Usage did not return the requested plan history.',
+        ),
+    } satisfies UsagePlansSnapshot;
+}
+
 /** Loads everything the view shows for its selected range. */
 async function loadUsage({state, updateState}: UsageLoad) {
     const signal = state.usageReadLifecycle.signal;
@@ -301,39 +370,48 @@ async function loadUsage({state, updateState}: UsageLoad) {
     const range = state.range;
     const dayCount = countRangeDays(range);
     const isLatestRead = startLatestRequest(signal, latestUsageReads);
+    const acceptPlanRead = startPlanRead(signal);
     /** A range picked while this loaded has its own load, which this mustn't undo. */
     function isCurrent() {
         return isLatestRead() && state.range === range;
     }
     try {
-        const planHistorySince = findRangeStart(dayCount);
-        const cachedUsage =
-            state.usage?.dayCount === dayCount && state.usage.planHistorySince <= planHistorySince
-                ? state.usage
-                : undefined;
-        const usage = await usageClient.call('readUsage', {
-            sinceDay: toSimpleDatePartString(findFirstRecentDay(dayCount)),
-            planHistorySince,
-            knownPlanHistoryRevision: cachedUsage?.planHistoryRevision,
+        const sinceDay = toSimpleDatePartString(findFirstRecentDay(dayCount));
+        const {cachedPlans, request} = preparePlanRead({
+            dayCount,
+            usage: state.usage,
         });
+        const {planLimits, planHistory, planHistoryRevision, ...usage} = await usageClient.call(
+            'readUsage',
+            {
+                sinceDay,
+                ...request,
+            },
+        );
         if (isCurrent()) {
-            const planHistory =
-                usage.planHistory ||
-                (cachedUsage && usage.planHistoryRevision === cachedUsage.planHistoryRevision
-                    ? trimPlanHistory(cachedUsage.planHistory, planHistorySince)
-                    : undefined);
+            const currentPlans = state.usage?.dayCount === dayCount ? state.usage.plans : undefined;
+            const shouldUpdatePlans = acceptPlanRead() || !currentPlans;
             updateState({
                 usage: {
                     ...usage,
-                    planLimits: usage.planLimits.filter(({windows}) => windows.length),
                     dayCount,
-                    planHistory: assertWrap.isDefined(
-                        planHistory,
-                        'Usage did not return the requested plan history.',
-                    ),
-                    planHistorySince,
+                    sinceDay,
+                    plans: shouldUpdatePlans
+                        ? toUsagePlansSnapshot({
+                              response: {
+                                  planLimits,
+                                  planHistory,
+                                  planHistoryRevision,
+                              },
+                              planHistorySince: request.planHistorySince,
+                              cachedPlans,
+                          })
+                        : currentPlans,
                 },
                 loadError: undefined,
+                ...(shouldUpdatePlans && {
+                    planLoadError: undefined,
+                }),
             });
         }
     } catch (error) {
@@ -343,6 +421,61 @@ async function loadUsage({state, updateState}: UsageLoad) {
             });
         }
     }
+}
+
+async function loadUsagePlans({
+    state,
+    updateState,
+    reloadUsage,
+}: UsageLoad & Readonly<{reloadUsage: () => Promise<void>}>) {
+    const signal = state.usageReadLifecycle.signal;
+    if (signal.aborted) {
+        return;
+    }
+    const range = state.range;
+    const dayCount = countRangeDays(range);
+    const sinceDay = toSimpleDatePartString(findFirstRecentDay(dayCount));
+    if (state.usage?.dayCount !== dayCount || state.usage.sinceDay !== sinceDay) {
+        await reloadUsage();
+        return;
+    }
+    const acceptPlanRead = startPlanRead(signal);
+    try {
+        const {cachedPlans, request} = preparePlanRead({
+            dayCount,
+            usage: state.usage,
+        });
+        const response = await usageClient.call('readUsagePlans', request);
+        const currentUsage = state.usage;
+        if (
+            state.range === range &&
+            currentUsage.dayCount === dayCount &&
+            currentUsage.sinceDay === sinceDay &&
+            acceptPlanRead()
+        ) {
+            updateState({
+                usage: {
+                    ...currentUsage,
+                    plans: toUsagePlansSnapshot({
+                        response,
+                        planHistorySince: request.planHistorySince,
+                        cachedPlans,
+                    }),
+                },
+                planLoadError: undefined,
+            });
+        }
+    } catch (error) {
+        if (state.range === range && acceptPlanRead()) {
+            updateState({
+                planLoadError: extractErrorMessage(error),
+            });
+        }
+    }
+}
+
+function isUsageVisible(isShown: boolean) {
+    return isShown && !document.hidden;
 }
 
 /**
@@ -483,28 +616,64 @@ export const VirUsageView = defineAppElement<{
     `,
     state: createUsageViewState,
     init({host, state, updateState}) {
-        void loadUsage({
-            state,
-            updateState,
-        });
-        async function reloadWhenShown() {
-            if (host.instanceInputs.isShown) {
-                await loadUsage({
-                    state,
-                    updateState,
-                });
-            } else {
+        const fullReload = {
+            isQueued: false,
+            isRunning: false,
+        };
+
+        function claimReloadOrMarkMissed() {
+            if (state.hasMissedChange || state.usageReadLifecycle.signal.aborted) {
+                return false;
+            }
+            const isVisible = isUsageVisible(host.instanceInputs.isShown);
+            if (!isVisible) {
                 updateState({
                     hasMissedChange: true,
                 });
             }
+            return isVisible;
         }
+
+        async function reloadUsageWhenShown() {
+            fullReload.isQueued = claimReloadOrMarkMissed();
+            if (fullReload.isRunning || !fullReload.isQueued) {
+                return;
+            }
+            fullReload.isRunning = true;
+            try {
+                while (fullReload.isQueued && claimReloadOrMarkMissed()) {
+                    fullReload.isQueued = false;
+                    await loadUsage({
+                        state,
+                        updateState,
+                    });
+                }
+            } finally {
+                fullReload.isRunning = false;
+            }
+        }
+
+        void reloadUsageWhenShown();
         const removers = [
-            usageClient.listen('authMethodsChanged', reloadWhenShown),
-            usageClient.listen('usageRecorded', reloadWhenShown),
-            usageClient.listen('planLimitsChanged', reloadWhenShown),
+            usageClient.listen('authMethodsChanged', reloadUsageWhenShown),
+            usageClient.listen('usageRecorded', reloadUsageWhenShown),
+            usageClient.listen('planLimitsChanged', async () => {
+                if (claimReloadOrMarkMissed()) {
+                    await loadUsagePlans({
+                        state,
+                        updateState,
+                        reloadUsage: reloadUsageWhenShown,
+                    });
+                }
+            }),
         ];
-        const stopReconnectListener = usageClient.listenToReconnect(reloadWhenShown);
+        const stopReconnectListener = usageClient.listenToReconnect(reloadUsageWhenShown);
+        function handleVisibilityChange() {
+            if (state.hasMissedChange && isUsageVisible(host.instanceInputs.isShown)) {
+                host.requestUpdate();
+            }
+        }
+        document.addEventListener('visibilitychange', handleVisibilityChange);
         const stopThemeListener = listenToDarkMode((isDark) => {
             updateState({
                 isDark,
@@ -513,6 +682,7 @@ export const VirUsageView = defineAppElement<{
         updateState({
             isDark: isDarkMode(),
             stopListening() {
+                document.removeEventListener('visibilitychange', handleVisibilityChange);
                 stopThemeListener();
                 stopReconnectListener();
                 void Promise.all(removers.map(async (remove) => await remove()));
@@ -524,7 +694,7 @@ export const VirUsageView = defineAppElement<{
         state.stopListening?.();
     },
     render({inputs, state, updateState}) {
-        if (inputs.isShown && state.hasMissedChange) {
+        if (state.hasMissedChange && isUsageVisible(inputs.isShown)) {
             updateState({
                 hasMissedChange: false,
             });
@@ -542,8 +712,9 @@ export const VirUsageView = defineAppElement<{
         const visibleAuthMethods = authMethods.filter(({isHidden}) => !isHidden);
         const dailyByAuthMethod = groupDailyByAuthMethod(visibleAuthMethods.length ? daily : []);
         const usageSources = listUsageSources(authMethods);
+        const loadError = state.loadError || state.planLoadError;
         /** Shown in each section in place of its contents until the first load finishes. */
-        const loading = state.loadError
+        const loading = loadError
             ? nothing
             : html`
                   <div class="loading">
@@ -738,16 +909,16 @@ export const VirUsageView = defineAppElement<{
                         })}
                     ></${ViraDropdown}>
                 </div>
-                ${state.loadError
+                ${loadError
                     ? html`
-                          <span class="error">${state.loadError}</span>
+                          <span class="error">${loadError}</span>
                       `
                     : nothing}
                 <section>
                     <h2>Auth usage</h2>
                     ${usage
                         ? html`
-                              ${usage.planLimits.length
+                              ${usage.plans.planLimits.length
                                   ? nothing
                                   : html`
                                         <span class="muted">
@@ -756,12 +927,12 @@ export const VirUsageView = defineAppElement<{
                                     `}
                               <div class="cards">
                                   <${VirUsagePlanLimits.assign({
-                                      planLimits: usage.planLimits,
+                                      planLimits: usage.plans.planLimits,
                                       authMethods,
                                       daily,
                                       days,
-                                      history: usage.planHistory,
-                                      historyStartAt: usage.planHistorySince,
+                                      history: usage.plans.planHistory,
+                                      historyStartAt: usage.plans.planHistorySince,
                                       isDark: state.isDark,
                                       hourCycle: inputs.hourCycle,
                                   })}></${VirUsagePlanLimits}>

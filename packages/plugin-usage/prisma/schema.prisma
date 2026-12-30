@@ -79,9 +79,10 @@ model UsageRecord {
   /// A name for the thread or PR, shown in the breakdowns.
   label            String?
 
-  /// Covers the columns `readUsage` groups and sums, so its query reads only this index.
-  @@index([day, authMethodKey, origin, provider, model, speed, repoPath, folder, threadId, prUrl, isCostEstimated, isPlanCovered, label, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, costUsd], map: "UsageRecord_usage_totals_idx")
+  /// Starts with the `readUsage` grouping columns in query order so SQLite groups directly from the index.
+  @@index([day, origin, provider, model, speed, authMethodKey, repoPath, folder, threadId, prUrl, isPlanCovered, isCostEstimated, label, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, costUsd], map: "UsageRecord_usage_totals_idx")
   @@index([costUsd])
+  @@index([threadId, occurredAt(sort: Desc)])
 }
 
 /// One reading of a plan's rate-limit window.
@@ -101,6 +102,7 @@ model PlanLimitSnapshot {
   resetsAt      Float?
 
   @@index([recordedAt])
+  @@index([authMethodKey, recordedAt])
 }
 
 /// One model's price per token from `effectiveAt` until its next change.

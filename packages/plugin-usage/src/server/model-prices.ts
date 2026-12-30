@@ -4,6 +4,7 @@ import {assertWrap, check} from '@augment-vir/assert';
 import {
     getObjectTypedEntries,
     getObjectTypedKeys,
+    getOrSetFromMap,
     mapObjectValues,
     typedObjectFromEntries,
 } from '@augment-vir/common';
@@ -119,6 +120,21 @@ export function parseModelPrices(list: unknown): ModelPrices {
     );
 }
 
+const pricePrefixesByHistory = new WeakMap<
+    ModelPriceHistory,
+    ReadonlyMap<string, ReadonlySet<string>>
+>();
+
+function indexPricePrefixesByHost(history: ModelPriceHistory) {
+    const prefixesByHost = new Map<string, Set<string>>();
+    getObjectTypedKeys(history).forEach((name) => {
+        const [prefix = ''] = name.split('/');
+        const [host = ''] = prefix.split(/[_-]/);
+        getOrSetFromMap(prefixesByHost, host, () => new Set()).add(prefix);
+    });
+    return prefixesByHost;
+}
+
 /**
  * Finds `model`'s price changes under the names providers report it by, which can carry a
  * context-window suffix such as `[1m]` or a release date the list leaves off. The list prices a
@@ -147,18 +163,34 @@ function findModelPriceChanges({
         ? URL.parse(customProviderBaseUrl)?.hostname.split('.').at(-2)
         : undefined;
     const hostPrefixes = hostName
-        ? new Set(
-              getObjectTypedKeys(history)
-                  .map((name) => name.split('/')[0] || '')
-                  .filter((prefix) => prefix.split(/[_-]/)[0] === hostName),
-          )
-        : new Set<string>();
-    return [
-        ...[...hostPrefixes].flatMap((prefix) => names.map((name) => `${prefix}/${name}`)),
-        ...names,
-    ]
-        .map((name) => history[name])
-        .find(check.isDefined);
+        ? getOrSetFromMap(pricePrefixesByHistory, history, () => {
+              return indexPricePrefixesByHost(history);
+          }).get(hostName)
+        : undefined;
+    if (hostPrefixes) {
+        for (const prefix of hostPrefixes) {
+            for (const name of names) {
+                const changes = history[`${prefix}/${name}`];
+                if (check.isDefined(changes)) {
+                    return changes;
+                }
+            }
+        }
+    }
+    for (const name of names) {
+        const changes = history[name];
+        if (check.isDefined(changes)) {
+            return changes;
+        }
+    }
+    return undefined;
+}
+
+function findEffectivePriceChange(
+    changes: ModelPriceHistory[string] | undefined,
+    occurredAt: number,
+) {
+    return changes?.findLast((change) => change.effectiveAt <= occurredAt) || changes?.[0];
 }
 
 /** The price change in effect for `model` at `occurredAt` (epoch milliseconds). */
@@ -170,8 +202,7 @@ export function findModelPriceChange({
         occurredAt: number;
     }
 >) {
-    const changes = findModelPriceChanges(params);
-    return changes?.findLast((change) => change.effectiveAt <= occurredAt) || changes?.[0];
+    return findEffectivePriceChange(findModelPriceChanges(params), occurredAt);
 }
 
 /**
@@ -284,12 +315,7 @@ export function listPricePeriods({
             startsAt,
             /** Epoch milliseconds, exclusive. */
             endsAt: assertWrap.isDefined(boundaries[index + 1]),
-            price: assertWrap.isDefined(
-                findModelPriceChange({
-                    ...params,
-                    occurredAt: startsAt,
-                })?.price,
-            ),
+            price: assertWrap.isDefined(findEffectivePriceChange(changes, startsAt)?.price),
             speedMultiplier: findSpeedPriceMultiplier({
                 model: params.model,
                 speed,

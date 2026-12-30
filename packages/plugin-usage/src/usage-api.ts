@@ -242,6 +242,25 @@ export const planLimitPointShape = defineShape({
 
 export type PlanLimitPoint = typeof planLimitPointShape.runtimeType;
 
+const usagePlansRequestFields = {
+    /** Epoch milliseconds of the first plan-limit reading to include. */
+    planHistorySince: 0,
+    /** Revision of the history already loaded for this range or a wider one. */
+    knownPlanHistoryRevision: nullableShape(''),
+};
+
+const usagePlansResponseFields = {
+    /** Each plan's latest limits, without reading them again. */
+    planLimits: [
+        planLimitsShape,
+    ],
+    /** Omitted when the caller already has this revision's readings. */
+    planHistory: nullableShape([
+        planLimitPointShape,
+    ]),
+    planHistoryRevision: '',
+};
+
 export const usageApi = definePluginApi({
     pluginId: usagePluginId,
     calls: {
@@ -250,25 +269,14 @@ export const usageApi = definePluginApi({
             requestShape: defineShape({
                 /** The first local day to include, as YYYY-MM-DD. */
                 sinceDay: '',
-                /** Epoch milliseconds of the first plan-limit reading to include. */
-                planHistorySince: 0,
-                /** Revision of the history already loaded for this range or a wider one. */
-                knownPlanHistoryRevision: nullableShape(''),
+                ...usagePlansRequestFields,
             }),
             responseShape: defineShape({
                 /** Every auth method, hidden or not. */
                 authMethods: [
                     authMethodInfoShape,
                 ],
-                /** Each plan's latest limits, without reading them again. */
-                planLimits: [
-                    planLimitsShape,
-                ],
-                /** Omitted when the caller already has this revision's readings. */
-                planHistory: nullableShape([
-                    planLimitPointShape,
-                ]),
-                planHistoryRevision: '',
+                ...usagePlansResponseFields,
                 daily: [
                     dailyUsageShape,
                 ],
@@ -281,6 +289,10 @@ export const usageApi = definePluginApi({
                     modelUsageShape,
                 ],
             }),
+        },
+        readUsagePlans: {
+            requestShape: defineShape(usagePlansRequestFields),
+            responseShape: defineShape(usagePlansResponseFields),
         },
         /** Hides these auth methods from the Usage page and shows every other one. */
         setHiddenAuthMethods: {

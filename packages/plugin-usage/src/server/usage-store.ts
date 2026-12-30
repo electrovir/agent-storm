@@ -1,5 +1,5 @@
 import {ThreadOrigin} from '@agent-storm/common';
-import {assertWrap} from '@augment-vir/assert';
+import {assertWrap, check} from '@augment-vir/assert';
 import {
     arrayToObject,
     awaitedForEach,
@@ -43,7 +43,7 @@ import {
     type UsageTotals,
 } from '../usage-api.js';
 import {type UsageRecordInput, type UsageServerExports} from '../usage-exports.js';
-import {type PrismaClient} from './generated/client.js';
+import {Prisma, type PrismaClient} from './generated/client.js';
 import {
     estimateCost,
     findModelPriceChange,
@@ -110,33 +110,6 @@ function addRowToTotals(totals: Readonly<UsageTotals> | undefined, row: SummedRo
     };
 }
 
-/**
- * Merges rows that differ only in whether a plan covered their cost, which the queries group by to
- * tell those apart.
- */
-export function mergeSummedRows<const Row extends SummedRow, const Key>(
-    rows: ReadonlyArray<Row>,
-    toKey: (row: Row) => Key,
-    isFast?: ((row: Row) => boolean) | undefined,
-) {
-    return [
-        ...rows
-            .reduce((merged, row) => {
-                const key = toKey(row);
-                const serializedKey = JSON.stringify(key);
-                const existing = merged.get(serializedKey);
-                return merged.set(serializedKey, {
-                    key,
-                    totals: addRowToTotals(existing?.totals, row),
-                    fastTotals: isFast?.(row)
-                        ? addRowToTotals(existing?.fastTotals, row)
-                        : existing?.fastTotals,
-                });
-            }, new Map<string, {key: Key; totals: UsageTotals; fastTotals: UsageTotals | undefined}>())
-            .values(),
-    ];
-}
-
 /** Highest real cost first, then highest cost. */
 function sortByCost<Entry extends Readonly<{totals: UsageTotals}>>(entries: ReadonlyArray<Entry>) {
     return entries.toSorted((first, second) => {
@@ -169,6 +142,24 @@ type KnownAuthMethodEntry = Readonly<
 
 export function toLocalDay(epochMilliseconds: number) {
     return toSimpleDatePartString(createFullDateInUserTimezone(epochMilliseconds));
+}
+
+function toCustomProviderBaseUrls(
+    rows: ReadonlyArray<
+        Readonly<{
+            key: string;
+            customProviderBaseUrl: string | null;
+        }>
+    >,
+) {
+    return new Map(
+        rows.map(({key, customProviderBaseUrl}) => {
+            return [
+                key,
+                customProviderBaseUrl || undefined,
+            ];
+        }),
+    );
 }
 
 /** Reads and writes the usage database. */
@@ -239,8 +230,10 @@ export function createUsageStore(prismaClient: PrismaClient) {
         return newEntries.length > 0;
     }
 
-    async function readAuthMethods() {
-        const rows = await prismaClient.knownAuthMethod.findMany({
+    function readAuthMethodRows({
+        knownAuthMethod,
+    }: Readonly<SelectFrom<Prisma.TransactionClient, {knownAuthMethod: true}>> = prismaClient) {
+        return knownAuthMethod.findMany({
             orderBy: {
                 createdAt: 'asc',
             },
@@ -250,23 +243,27 @@ export function createUsageStore(prismaClient: PrismaClient) {
                 provider: true,
                 authMethod: true,
                 customProviderName: true,
+                customProviderBaseUrl: true,
                 isHidden: true,
             },
         });
-        return rows.map((row): AuthMethodInfo => {
-            const provider = assertWrap.isEnumValue(row.provider, UsageProvider);
-            const authMethod = assertWrap.isEnumValue(row.authMethod, UsageAuthMethod);
-            return {
-                key: row.key,
-                label:
-                    row.name ||
-                    `${usageProviderLabels[provider]} login ${loginAuthMethodSuffixes[authMethod]}`,
-                provider,
-                authMethod,
-                customProviderName: row.customProviderName || undefined,
-                isHidden: row.isHidden,
-            };
-        });
+    }
+
+    function toAuthMethodInfo(
+        row: Readonly<Awaited<ReturnType<typeof readAuthMethodRows>>[number]>,
+    ) {
+        const provider = assertWrap.isEnumValue(row.provider, UsageProvider);
+        const authMethod = assertWrap.isEnumValue(row.authMethod, UsageAuthMethod);
+        return {
+            key: row.key,
+            label:
+                row.name ||
+                `${usageProviderLabels[provider]} login ${loginAuthMethodSuffixes[authMethod]}`,
+            provider,
+            authMethod,
+            customProviderName: row.customProviderName || undefined,
+            isHidden: row.isHidden,
+        } satisfies AuthMethodInfo;
     }
 
     /** Each custom provider auth method's base URL, by its key. */
@@ -282,14 +279,7 @@ export function createUsageStore(prismaClient: PrismaClient) {
                 customProviderBaseUrl: true,
             },
         });
-        return new Map(
-            rows.map((row) => {
-                return [
-                    row.key,
-                    row.customProviderBaseUrl || undefined,
-                ];
-            }),
-        );
+        return toCustomProviderBaseUrls(rows);
     }
 
     return {
@@ -327,7 +317,9 @@ export function createUsageStore(prismaClient: PrismaClient) {
                 }),
             ]);
         },
-        readAuthMethods,
+        async readAuthMethods() {
+            return (await readAuthMethodRows()).map(toAuthMethodInfo);
+        },
         /**
          * Returns whether a custom provider's base URL changed, which can price records saved
          * without one.
@@ -579,14 +571,21 @@ export function createUsageStore(prismaClient: PrismaClient) {
             threadIds,
             since,
         }: Readonly<{threadIds: ReadonlyArray<string>; since: number}>) {
+            if (!threadIds.length) {
+                return {
+                    costUsd: 0,
+                    hasUnpricedTokens: false,
+                };
+            }
+            const selectedThreadIds = check.isLengthExactly(threadIds, 1)
+                ? Prisma.sql`${threadIds[0]}`
+                : Prisma.sql`SELECT "value" FROM json_each(${JSON.stringify(threadIds)})`;
             const rows = await prismaClient.$queryRaw`
                 SELECT
                     COALESCE(SUM("costUsd"), 0.0) AS "costUsd",
                     COUNT(*) - COUNT("costUsd") AS "unpricedCount"
                 FROM "UsageRecord"
-                WHERE "threadId" IN (
-                    SELECT "value" FROM json_each(${JSON.stringify(threadIds)})
-                )
+                WHERE "threadId" IN (${selectedThreadIds})
                     AND "occurredAt" >= ${since}
             `;
             assertValidShape(rows, threadCostRowsShape);
@@ -940,42 +939,49 @@ export function createUsageStore(prismaClient: PrismaClient) {
             );
         },
         async readUsage(sinceDay: string, history: Readonly<ModelPriceHistory>) {
-            const authMethods = await readAuthMethods();
-            const customProviderBaseUrls = await readCustomProviderBaseUrls();
-            /**
-             * One query for every breakdown, grouped by all of their columns, which the covering
-             * index answers without reading any rows. Three narrower queries would each read every
-             * row in range.
-             */
-            const rows = await prismaClient.usageRecord.groupBy({
-                by: [
-                    'day',
-                    'origin',
-                    'provider',
-                    'model',
-                    'speed',
-                    'authMethodKey',
-                    'repoPath',
-                    'folder',
-                    'threadId',
-                    'prUrl',
-                    'isPlanCovered',
-                ],
-                where: {
-                    day: {
-                        gte: sinceDay,
+            const {authMethodRows, rows} = await prismaClient.$transaction(async (transaction) => {
+                const authMethodRows = await readAuthMethodRows(transaction);
+                /**
+                 * One query for every breakdown, grouped by all of their columns, which the
+                 * covering index answers without reading any rows. Three narrower queries would
+                 * each read every row in range.
+                 */
+                const rows = await transaction.usageRecord.groupBy({
+                    by: [
+                        'day',
+                        'origin',
+                        'provider',
+                        'model',
+                        'speed',
+                        'authMethodKey',
+                        'repoPath',
+                        'folder',
+                        'threadId',
+                        'prUrl',
+                        'isPlanCovered',
+                    ],
+                    where: {
+                        day: {
+                            gte: sinceDay,
+                        },
+                        authMethodKey: {
+                            notIn: authMethodRows
+                                .filter((authMethod) => authMethod.isHidden)
+                                .map((authMethod) => authMethod.key),
+                        },
                     },
-                    authMethodKey: {
-                        notIn: authMethods
-                            .filter((authMethod) => authMethod.isHidden)
-                            .map((authMethod) => authMethod.key),
+                    _max: {
+                        label: true,
                     },
-                },
-                _max: {
-                    label: true,
-                },
-                ...summedFields,
+                    ...summedFields,
+                });
+                return {
+                    authMethodRows,
+                    rows,
+                };
             });
+            const authMethods = authMethodRows.map(toAuthMethodInfo);
+            const customProviderBaseUrls = toCustomProviderBaseUrls(authMethodRows);
             function toGroupKey(row: (typeof rows)[number]) {
                 return {
                     origin: row.origin,
@@ -986,107 +992,151 @@ export function createUsageStore(prismaClient: PrismaClient) {
                     prUrl: row.prUrl,
                 };
             }
-            /** Each group's label from its latest day, since a thread's name can change. */
-            const groupLabels = rows.reduce((labels, row) => {
-                const key = JSON.stringify(toGroupKey(row));
-                const existing = labels.get(key);
-                return row._max.label != undefined && (!existing || row.day >= existing.day)
-                    ? labels.set(key, {
-                          day: row.day,
-                          label: row._max.label,
-                      })
-                    : labels;
-            }, new Map<string, {day: string; label: string}>());
-            /**
-             * The base URL a custom provider's model ran through, which picks its price. A model
-             * run through two custom providers shows the price of either one.
-             */
-            const modelBaseUrls = new Map(
-                rows.flatMap((row) => {
-                    const baseUrl = customProviderBaseUrls.get(row.authMethodKey);
-                    return baseUrl
-                        ? [
-                              [
-                                  `${row.provider}/${row.model}`,
-                                  baseUrl,
-                              ] as const,
-                          ]
-                        : [];
-                }),
-            );
-            const modelPriceDays = new Map<number, ReturnType<typeof toLocalDay>>();
-            return {
-                authMethods,
-                daily: mergeSummedRows(rows, (row) => {
-                    return {
+            const groups = new Map<
+                string,
+                {
+                    key: ReturnType<typeof toGroupKey>;
+                    totals: UsageTotals;
+                    fastTotals: UsageTotals | undefined;
+                    latestLabel: {day: string; text: string} | undefined;
+                }
+            >();
+            const modelTotals = new Map<
+                string,
+                SelectFrom<
+                    (typeof rows)[number],
+                    {
+                        provider: true;
+                        model: true;
+                    }
+                > & {
+                    totals: UsageTotals;
+                    customProviderBaseUrl: string | undefined;
+                }
+            >();
+            const dailyTotals = new Map<
+                string,
+                {
+                    key: SelectFrom<
+                        (typeof rows)[number],
+                        {
+                            day: true;
+                            provider: true;
+                            speed: true;
+                            authMethodKey: true;
+                        }
+                    >;
+                    totals: UsageTotals;
+                }
+            >();
+            rows.forEach((row) => {
+                const groupKey = toGroupKey(row);
+                const groupId = JSON.stringify(groupKey);
+                const group = groups.get(groupId);
+                const latestLabel = group?.latestLabel;
+                groups.set(groupId, {
+                    key: groupKey,
+                    totals: addRowToTotals(group?.totals, row),
+                    fastTotals:
+                        row.speed === UsageSpeed.Standard
+                            ? group?.fastTotals
+                            : addRowToTotals(group?.fastTotals, row),
+                    /** A thread's name can change, so prefer its latest day with a label. */
+                    latestLabel:
+                        row._max.label != undefined && (!latestLabel || row.day >= latestLabel.day)
+                            ? {
+                                  day: row.day,
+                                  text: row._max.label,
+                              }
+                            : latestLabel,
+                });
+
+                const modelId = `${row.provider}/${row.model}`;
+                const model = modelTotals.get(modelId);
+                modelTotals.set(modelId, {
+                    provider: row.provider,
+                    model: row.model,
+                    totals: addRowToTotals(model?.totals, row),
+                    /** A model run through several custom providers shows one host's price. */
+                    customProviderBaseUrl:
+                        customProviderBaseUrls.get(row.authMethodKey) ||
+                        model?.customProviderBaseUrl,
+                });
+
+                /** Only the saved auth key can contain a NUL, so it goes last. */
+                const dailyId = `${row.day}\0${row.provider}\0${row.speed}\0${row.authMethodKey}`;
+                const daily = dailyTotals.get(dailyId);
+                dailyTotals.set(dailyId, {
+                    key: daily?.key || {
                         day: row.day,
                         provider: row.provider,
                         speed: row.speed,
                         authMethodKey: row.authMethodKey,
+                    },
+                    totals: addRowToTotals(daily?.totals, row),
+                });
+            });
+            const modelPriceDays = new Map<number, ReturnType<typeof toLocalDay>>();
+            return {
+                authMethods,
+                daily: Array.from(dailyTotals.values(), ({key, totals}): DailyUsage => {
+                    return {
+                        day: key.day,
+                        provider: assertWrap.isEnumValue(key.provider, UsageProvider),
+                        speed: assertWrap.isEnumValue(key.speed, UsageSpeed),
+                        authMethodKey: key.authMethodKey,
+                        totals,
                     };
-                })
-                    .map(({key, totals}): DailyUsage => {
-                        return {
-                            day: key.day,
-                            provider: assertWrap.isEnumValue(key.provider, UsageProvider),
-                            speed: assertWrap.isEnumValue(key.speed, UsageSpeed),
-                            authMethodKey: key.authMethodKey,
-                            totals,
-                        };
-                    })
-                    .sort((first, second) => first.day.localeCompare(second.day)),
+                }).sort((first, second) => first.day.localeCompare(second.day)),
                 groups: sortByCost(
-                    mergeSummedRows(rows, toGroupKey, (row) => {
-                        return row.speed !== UsageSpeed.Standard;
-                    }).map(({key, totals, fastTotals}): UsageGroup => {
-                        return {
-                            ...omitObjectKeys(key, [
-                                'origin',
-                                'provider',
-                            ]),
-                            origin: key.origin
-                                ? assertWrap.isEnumValue(key.origin, ThreadOrigin)
-                                : undefined,
-                            provider: assertWrap.isEnumValue(key.provider, UsageProvider),
-                            label: groupLabels.get(JSON.stringify(key))?.label,
-                            totals,
-                            fastTotals,
-                        };
-                    }),
+                    Array.from(
+                        groups.values(),
+                        ({key, totals, fastTotals, latestLabel}): UsageGroup => {
+                            return {
+                                ...omitObjectKeys(key, [
+                                    'origin',
+                                    'provider',
+                                ]),
+                                origin: key.origin
+                                    ? assertWrap.isEnumValue(key.origin, ThreadOrigin)
+                                    : undefined,
+                                provider: assertWrap.isEnumValue(key.provider, UsageProvider),
+                                label: latestLabel?.text,
+                                totals,
+                                fastTotals,
+                            };
+                        },
+                    ),
                 ),
                 models: sortByCost(
-                    mergeSummedRows(rows, (row) => {
-                        return {
-                            provider: row.provider,
-                            model: row.model,
-                        };
-                    }).map(({key, totals}): ModelUsage => {
-                        const priceChange = findModelPriceChange({
-                            history,
-                            model: key.model,
-                            customProviderBaseUrl: modelBaseUrls.get(
-                                `${key.provider}/${key.model}`,
-                            ),
-                            occurredAt: Date.now(),
-                        });
-                        return {
-                            provider: assertWrap.isEnumValue(key.provider, UsageProvider),
-                            model: key.model,
-                            totals,
-                            price: priceChange
-                                ? {
-                                      ...priceChange.price,
-                                      sinceDay: priceChange.effectiveAt
-                                          ? getOrSetFromMap(
-                                                modelPriceDays,
-                                                priceChange.effectiveAt,
-                                                () => toLocalDay(priceChange.effectiveAt),
-                                            )
-                                          : undefined,
-                                  }
-                                : undefined,
-                        };
-                    }),
+                    Array.from(
+                        modelTotals.values(),
+                        ({provider, model, totals, customProviderBaseUrl}): ModelUsage => {
+                            const priceChange = findModelPriceChange({
+                                history,
+                                model,
+                                customProviderBaseUrl,
+                                occurredAt: Date.now(),
+                            });
+                            return {
+                                provider: assertWrap.isEnumValue(provider, UsageProvider),
+                                model,
+                                totals,
+                                price: priceChange
+                                    ? {
+                                          ...priceChange.price,
+                                          sinceDay: priceChange.effectiveAt
+                                              ? getOrSetFromMap(
+                                                    modelPriceDays,
+                                                    priceChange.effectiveAt,
+                                                    () => toLocalDay(priceChange.effectiveAt),
+                                                )
+                                              : undefined,
+                                      }
+                                    : undefined,
+                            };
+                        },
+                    ),
                 ),
             };
         },
