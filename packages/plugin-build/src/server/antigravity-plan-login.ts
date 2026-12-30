@@ -1,20 +1,20 @@
 // cspell:word agy
+import {readAntigravityPlanLimits} from '@agent-storm/plugin-usage/src/server/antigravity-plan-limits.js';
 import {ensureError, extractErrorMessage, log, omitObjectKeys} from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
 import {spawn, type ChildProcess} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
-import {rm} from 'node:fs/promises';
+import {mkdtemp, rm, symlink} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {assertInPlanHomes} from './plan-home.js';
 import {
     AntigravityLoginKind,
+    antigravityPlanHomesDirName,
     createAntigravityEnv,
     prepareAntigravityHome,
     type AntigravityLogin,
 } from './providers/antigravity-home.js';
-
-/** Each saved Antigravity plan login is a Gemini home in here, which keeps its login in a file. */
-const planHomesDirName = 'antigravity-plans';
 
 /**
  * The Google sign-in link `agy acp --login` prints. Followed by whitespace so a link cut off at the
@@ -33,7 +33,7 @@ export async function removeAntigravityPlanHome({
     planHome,
 }: Readonly<{dataDir: string; planHome: string}>) {
     assertInPlanHomes({
-        plansDir: join(dataDir, planHomesDirName),
+        plansDir: join(dataDir, antigravityPlanHomesDirName),
         planHome,
         providerLabel: 'Antigravity',
     });
@@ -41,6 +41,44 @@ export async function removeAntigravityPlanHome({
         recursive: true,
         force: true,
     });
+}
+
+/** Reads a plan login's plan limits from an Antigravity CLI signed in with its folder. */
+export async function readAntigravityPlanHomeLimits({
+    cwd,
+    env,
+    planHome,
+}: Readonly<{
+    cwd: string;
+    env: Readonly<Record<string, string | undefined>>;
+    planHome: string;
+}>) {
+    const login: AntigravityLogin = {
+        kind: AntigravityLoginKind.Plan,
+        home: planHome,
+        apiKey: undefined,
+    };
+    await prepareAntigravityHome(login);
+    /** `agy usage` ignores `GEMINI_HOME` and reads `$HOME/.gemini`. */
+    const usageHome = await mkdtemp(join(tmpdir(), 'agent-storm-agy-usage-'));
+    try {
+        await symlink(planHome, join(usageHome, '.gemini'));
+        return await readAntigravityPlanLimits({
+            cwd,
+            env: {
+                ...createAntigravityEnv({
+                    env,
+                    login,
+                }),
+                HOME: usageHome,
+            },
+        });
+    } finally {
+        await rm(usageHome, {
+            recursive: true,
+            force: true,
+        });
+    }
 }
 
 /**
@@ -58,7 +96,7 @@ export function runAntigravityPlanSignIn({
 }>) {
     const login: AntigravityLogin = {
         kind: AntigravityLoginKind.Plan,
-        home: join(dataDir, planHomesDirName, randomUUID()),
+        home: join(dataDir, antigravityPlanHomesDirName, randomUUID()),
         apiKey: undefined,
     };
     const signInUrl = Promise.withResolvers<string>();

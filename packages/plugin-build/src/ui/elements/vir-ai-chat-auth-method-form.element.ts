@@ -576,7 +576,7 @@ export const VirAiChatAuthMethodForm = defineAppElement<{
                               <${ViraButton.assign({
                                   text: state.isSaving
                                       ? 'Starting sign-in…'
-                                      : kindDetails.signIn?.buttonText || 'Sign in',
+                                      : kindDetails.signIn.buttonText,
                                   color: ViraColorVariant.Info,
                                   isDisabled: isBusy,
                               })}

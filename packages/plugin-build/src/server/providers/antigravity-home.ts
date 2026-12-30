@@ -19,7 +19,20 @@ export function findSharedAntigravityHome() {
 }
 
 /** The folder in a Gemini home `agy` keeps its data in, which `--app-data-dir` defaults to. */
-const appDataDirName = 'antigravity-cli';
+export const antigravityAppDataDirName = 'antigravity-cli';
+
+/** The folder under Agent Storm's data folder that holds each saved plan login's Gemini home. */
+export const antigravityPlanHomesDirName = 'antigravity-plans';
+
+/** The Gemini home the user's own Google login runs in. */
+export function findAntigravityUserLoginHome(dataDir: string) {
+    return join(dataDir, 'antigravity-user-login');
+}
+
+/** Where `agy` puts its built-in skills in a Gemini home. */
+export function findAntigravityBuiltinSkillsDirInHome(home: string) {
+    return join(home, antigravityAppDataDirName, 'builtin', 'skills');
+}
 
 /** Where `agy` keeps a conversation, which a session resumes by. */
 const conversationDirNames = [
@@ -32,7 +45,7 @@ const conversationDirNames = [
 const userEntryPaths = [
     join('config', 'skills'),
     join('config', 'skills.json'),
-    join(appDataDirName, 'skills'),
+    join(antigravityAppDataDirName, 'skills'),
     'AGENTS.md',
     'GEMINI.md',
 ];
@@ -152,7 +165,7 @@ export function findAntigravityLogin({
     } else {
         return {
             kind: AntigravityLoginKind.UserLogin,
-            home: join(dataDir, 'antigravity-user-login'),
+            home: findAntigravityUserLoginHome(dataDir),
             apiKey: undefined,
         };
     }
@@ -234,7 +247,7 @@ const savedSettingsShape = defineShape({});
 
 /** Keeps whatever else `agy` saved in the home's settings, setting only how it logs in. */
 async function writeLoginSettings(login: AntigravityLogin) {
-    const settingsPath = join(login.home, appDataDirName, 'settings.json');
+    const settingsPath = join(login.home, antigravityAppDataDirName, 'settings.json');
     const saved: unknown = await readFile(settingsPath, 'utf8')
         .then((contents): unknown => JSON.parse(contents))
         .catch(() => undefined);
@@ -263,19 +276,19 @@ export async function prepareAntigravityHome(login: AntigravityLogin) {
     if (resolve(sharedHome) === resolve(login.home)) {
         throw new Error(`Agent Storm can't run Antigravity in its own folder, '${sharedHome}'.`);
     }
-    await mkdir(join(login.home, appDataDirName), {
+    await mkdir(join(login.home, antigravityAppDataDirName), {
         recursive: true,
     });
     await Promise.all([
         writeLoginSettings(login),
         ...conversationDirNames.map(async (name) => {
-            const target = join(sharedHome, appDataDirName, name);
+            const target = join(sharedHome, antigravityAppDataDirName, name);
             await mkdir(target, {
                 recursive: true,
             });
             await linkEntry({
                 target,
-                linkPath: join(login.home, appDataDirName, name),
+                linkPath: join(login.home, antigravityAppDataDirName, name),
             });
         }),
         ...userEntryPaths.map(async (path) => {
@@ -308,7 +321,7 @@ export async function removeAntigravityConversation({
     ) {
         return;
     }
-    const appDataDir = join(home, appDataDirName);
+    const appDataDir = join(home, antigravityAppDataDirName);
     await Promise.all(
         [
             /** Along with the SQLite journal files an open conversation has beside it. */

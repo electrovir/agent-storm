@@ -1,17 +1,12 @@
 // cspell:word cwds
 import {parseCodexRateLimits} from '@agent-storm/plugin-usage/src/server/codex-plan-limits.js';
-import {
-    UsageAuthMethod,
-    type PlanLimits,
-    type PlanLimitWindow,
-} from '@agent-storm/plugin-usage/src/usage-api.js';
+import {UsageAuthMethod} from '@agent-storm/plugin-usage/src/usage-api.js';
 import {check} from '@augment-vir/assert';
 import {
     awaitedForEach,
     getObjectTypedValues,
     removeDuplicates,
     wrapInTry,
-    type SelectFrom,
 } from '@augment-vir/common';
 import {runCommand} from 'agent-storm-util';
 import {sep} from 'node:path';
@@ -36,6 +31,7 @@ import {
 } from '../../build-api.js';
 import {parseReasoningEffort, parseReasoningEfforts} from '../../util/reasoning-effort.js';
 import {agentStormSkillsDir, claudePluginName} from '../agent-storm-skills.js';
+import {findSpentPlanWindow} from '../plan-limit.js';
 import {skillMentionPattern, syncedSkillsFolder} from './claude-commands.js';
 import {codexCliUpdater} from './codex-cli-updater.js';
 import {codexDecisions, describeCodexItem, readCodexTokenUsage} from './codex-items.js';
@@ -143,28 +139,8 @@ export function isCodexLimitError(info: unknown) {
     );
 }
 
-function findSpentCodexWindow(windows: ReadonlyArray<PlanLimitWindow>) {
-    return windows
-        .filter(({usedPercent}) => usedPercent >= 100)
-        .toSorted((first, second) => (second.resetsAt ?? 0) - (first.resetsAt ?? 0))[0];
-}
-
-export function resolveCodexPlanLimit(
-    {windows, problem}: Readonly<SelectFrom<PlanLimits, {windows: true; problem: true}>>,
-    previousReset: number | null | undefined,
-) {
-    if (problem || !windows.length) {
-        return previousReset;
-    }
-    const spent = findSpentCodexWindow(windows);
-    if (!spent) {
-        return undefined;
-    }
-    return spent.resetsAt && spent.resetsAt > Date.now() ? spent.resetsAt : previousReset;
-}
-
 export function readSpentCodexWindow(params: unknown) {
-    return wrapInTry(() => findSpentCodexWindow(parseCodexRateLimits(params).windows), {
+    return wrapInTry(() => findSpentPlanWindow(parseCodexRateLimits(params).windows), {
         fallbackValue: undefined,
     });
 }

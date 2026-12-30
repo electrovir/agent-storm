@@ -3,13 +3,16 @@ import {UsageAuthMethod} from '@agent-storm/plugin-usage/src/usage-api.js';
 import {check} from '@augment-vir/assert';
 import {
     awaitedBlockingMap,
+    awaitedFind,
     extractErrorMessage,
     getObjectTypedEntries,
     wrapPromiseInTimeout,
     type SelectFrom,
 } from '@augment-vir/common';
 import {randomUUID} from 'node:crypto';
-import {readdir} from 'node:fs/promises';
+import {lstat, readdir} from 'node:fs/promises';
+import {homedir} from 'node:os';
+import {join} from 'node:path';
 import {
     assertValidShape,
     checkValidShape,
@@ -21,8 +24,6 @@ import {
     ApprovalDecision,
     ApprovalKind,
     AuthBilling,
-    ComposerCommandKind,
-    ComposerCommandSource,
     RuntimeMode,
     ThreadItemKind,
     ThreadItemStatus,
@@ -32,10 +33,20 @@ import {parseReasoningEffort, parseReasoningEfforts} from '../../util/reasoning-
 import {agentStormSkillsDir} from '../agent-storm-skills.js';
 import {agentToolServerName} from '../agent-tool-server.js';
 import {
+    antigravityAvailableCommandShape,
+    classifyAntigravityCommands,
+    dispatchAntigravitySkillMentions,
+    readAntigravitySkills,
+} from './antigravity-commands.js';
+import {
     AntigravityLoginKind,
+    antigravityPlanHomesDirName,
     createAntigravityEnv,
     findAntigravityAuthMethodId,
+    findAntigravityBuiltinSkillsDirInHome,
     findAntigravityLogin,
+    findAntigravityUserLoginHome,
+    findSharedAntigravityHome,
     prepareAntigravityHome,
     removeAntigravityConversation,
     type AntigravityLogin,
@@ -48,6 +59,7 @@ import {
     readAntigravityApprovalKind,
     readAntigravityUsage,
 } from './antigravity-items.js';
+import {hasSkillMention} from './claude-commands.js';
 import {startJsonRpcProcess} from './json-rpc-process.js';
 import {
     type ProviderAdapter,
@@ -66,14 +78,9 @@ const quotaErrorPattern =
 const acpConfigOptionShape = defineShape({
     id: '',
     currentValue: unknownShape(),
-    options: optionalShape(
-        [
-            unknownShape(),
-        ],
-        {
-            alsoUndefined: true,
-        },
-    ),
+    options: optionalShape([unknownShape()], {
+        alsoUndefined: true,
+    }),
 });
 
 const acpConfigValueShape = defineShape({
@@ -83,14 +90,9 @@ const acpConfigValueShape = defineShape({
 
 /** What `session/new`, `session/resume`, and `session/set_config_option` report back. */
 const acpSessionSettingsShape = defineShape({
-    configOptions: optionalShape(
-        [
-            unknownShape(),
-        ],
-        {
-            alsoUndefined: true,
-        },
-    ),
+    configOptions: optionalShape([unknownShape()], {
+        alsoUndefined: true,
+    }),
     modes: optionalShape(
         defineShape({
             currentModeId: '',
@@ -126,25 +128,12 @@ const acpTextChunkShape = defineShape({
 
 const acpCommandsUpdateShape = defineShape({
     availableCommands: [
-        {
-            name: '',
-            description: '',
-            input: optionalShape(
-                defineShape({
-                    hint: '',
-                }),
-                {
-                    alsoUndefined: true,
-                },
-            ),
-        },
+        antigravityAvailableCommandShape,
     ],
 });
 
 const acpConfigUpdateShape = defineShape({
-    configOptions: [
-        unknownShape(),
-    ],
+    configOptions: [unknownShape()],
 });
 
 const acpModeUpdateShape = defineShape({
@@ -407,6 +396,22 @@ async function useThrowawaySession<T>({
 }
 
 /**
+ * Finds Antigravity's built-in skills folder under `dataDir`, checking the default user login home
+ * first and then any signed-in plan login home.
+ */
+async function findAntigravityBuiltinSkillsDir(dataDir: string) {
+    const plansDir = join(dataDir, antigravityPlanHomesDirName);
+    const planEntries = await readdir(plansDir).catch(() => []);
+    return await awaitedFind(
+        [
+            findAntigravityUserLoginHome(dataDir),
+            ...planEntries.map((planEntry) => join(plansDir, planEntry)),
+        ].map(findAntigravityBuiltinSkillsDirInHome),
+        async (candidate) => !!(await lstat(candidate).catch(() => undefined)),
+    );
+}
+
+/**
  * Runs Antigravity through `agy acp`, the Agent Client Protocol, as T3 Code does
  * (`pingdotgg/t3code` `apps/server/src/provider/acp/`). Each login runs in a Gemini home of its own
  * under `dataDir`.
@@ -460,43 +465,50 @@ export function createAntigravityProvider({dataDir}: Readonly<{dataDir: string}>
         },
         async listCommands({cwd}) {
             const commands = Promise.withResolvers<typeof acpCommandsUpdateShape.runtimeType>();
-            const agentStormSkillNames = await readdir(agentStormSkillsDir);
-            return await useThrowawaySession({
-                dataDir,
-                cwd,
-                env: undefined,
-                onNotification(method, params) {
-                    if (
-                        method === 'session/update' &&
-                        checkValidShape(params, acpSessionUpdateShape) &&
-                        params.update.sessionUpdate === 'available_commands_update' &&
-                        checkValidShape(params.update, acpCommandsUpdateShape)
-                    ) {
-                        commands.resolve(params.update);
-                    }
-                },
-                async use({exit}) {
-                    const update = await wrapPromiseInTimeout(
-                        {
-                            seconds: 10,
-                        },
-                        Promise.race([
-                            commands.promise,
-                            exit,
-                        ]),
-                    );
-                    return update.availableCommands.map((command) => {
-                        return {
-                            name: command.name,
-                            description: command.description,
-                            argumentHint: command.input?.hint || '',
-                            kind: ComposerCommandKind.Command,
-                            source: agentStormSkillNames.includes(command.name)
-                                ? ComposerCommandSource.AgentStorm
-                                : ComposerCommandSource.Other,
-                        };
+            const [
+                availableCommands,
+                skills,
+            ] = await Promise.all([
+                useThrowawaySession({
+                    dataDir,
+                    cwd,
+                    env: undefined,
+                    onNotification(method, params) {
+                        if (
+                            method === 'session/update' &&
+                            checkValidShape(params, acpSessionUpdateShape) &&
+                            params.update.sessionUpdate === 'available_commands_update' &&
+                            checkValidShape(params.update, acpCommandsUpdateShape)
+                        ) {
+                            commands.resolve(params.update);
+                        }
+                    },
+                    async use({exit}) {
+                        const update = await wrapPromiseInTimeout(
+                            {
+                                seconds: 10,
+                            },
+                            Promise.race([
+                                commands.promise,
+                                exit,
+                            ]),
+                        );
+                        return update.availableCommands;
+                    },
+                }),
+                findAntigravityBuiltinSkillsDir(dataDir).then((builtinSkillsDir) => {
+                    return readAntigravitySkills({
+                        cwd,
+                        home: homedir(),
+                        sharedHome: findSharedAntigravityHome(),
+                        builtinSkillsDir,
+                        agentStormSkillsDir,
                     });
-                },
+                }),
+            ]);
+            return classifyAntigravityCommands({
+                availableCommands,
+                skills,
             });
         },
         async generateTitle({cwd, model, prompt, env}) {
@@ -968,8 +980,23 @@ export function createAntigravityProvider({dataDir}: Readonly<{dataDir: string}>
             }
 
             return {
-                send({text}) {
+                async send({text, userTextStart}) {
                     state.isTurnActive = true;
+                    const promptText = hasSkillMention(text.slice(userTextStart))
+                        ? dispatchAntigravitySkillMentions({
+                              text,
+                              skills: await readAntigravitySkills({
+                                  cwd,
+                                  home: homedir(),
+                                  sharedHome: findSharedAntigravityHome(),
+                                  builtinSkillsDir: findAntigravityBuiltinSkillsDirInHome(
+                                      login.home,
+                                  ),
+                                  agentStormSkillsDir,
+                              }),
+                              mentionsFrom: userTextStart,
+                          })
+                        : text;
                     /** Answered only once the turn ends, so not awaited. */
                     void rpc
                         .request('session/prompt', {
@@ -977,7 +1004,7 @@ export function createAntigravityProvider({dataDir}: Readonly<{dataDir: string}>
                             prompt: [
                                 {
                                     type: 'text',
-                                    text,
+                                    text: promptText,
                                 },
                             ],
                         })

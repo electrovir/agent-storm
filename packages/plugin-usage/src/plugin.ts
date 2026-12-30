@@ -6,7 +6,7 @@ export const usagePlugin = definePlugin({
     id: usagePluginId,
     name: 'Usage',
     description:
-        "Claude and Codex plan limits, and the tokens and cost each plugin's AI runs spend.",
+        "Claude, Codex, and Antigravity plan limits, and the tokens and cost each plugin's AI runs spend.",
     activities: [
         usageActivity,
     ],

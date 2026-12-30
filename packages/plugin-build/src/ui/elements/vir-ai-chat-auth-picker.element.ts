@@ -412,7 +412,7 @@ export const VirAiChatAuthPicker = defineAppElement<
         const isPlanUsageShown =
             !!inputs.showsPlanUsage &&
             !!pickedMethod &&
-            authMethodKinds[pickedMethod.kind].hasPlanUsage;
+            !!authMethodKinds[pickedMethod.kind].planUsage;
 
         /** Undefined picks `unsetLabel`'s option. */
         function pick(authMethodId: string | undefined) {
@@ -702,7 +702,7 @@ export const VirAiChatAuthPicker = defineAppElement<
                           provider: inputs.provider,
                           pickedMethod,
                           fallbackMethod:
-                              fallbackMethod && authMethodKinds[fallbackMethod.kind].hasPlanUsage
+                              fallbackMethod && authMethodKinds[fallbackMethod.kind].planUsage
                                   ? fallbackMethod
                                   : undefined,
                           hourCycle: inputs.hourCycle,

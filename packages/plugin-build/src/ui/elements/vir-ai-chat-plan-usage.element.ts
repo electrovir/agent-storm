@@ -32,7 +32,10 @@ const ringWindowIds: Readonly<
         [PlanUsageRing.Outer]: 'primary',
         [PlanUsageRing.Inner]: 'secondary',
     },
-    [AiProvider.Antigravity]: undefined,
+    [AiProvider.Antigravity]: {
+        [PlanUsageRing.Outer]: 'gemini-5h',
+        [PlanUsageRing.Inner]: 'gemini-weekly',
+    },
     [AiProvider.Custom]: undefined,
 };
 

@@ -125,7 +125,11 @@ import {
 import {claudePluginName} from './agent-storm-skills.js';
 import {startAgentToolServer} from './agent-tool-server.js';
 import {agentToolInstructions, agentTools} from './agent-tools.js';
-import {removeAntigravityPlanHome, runAntigravityPlanSignIn} from './antigravity-plan-login.js';
+import {
+    readAntigravityPlanHomeLimits,
+    removeAntigravityPlanHome,
+    runAntigravityPlanSignIn,
+} from './antigravity-plan-login.js';
 import {
     openAuthMethodStore,
     providerAuthEnvNames,
@@ -160,14 +164,11 @@ import {applyMcpChange} from './mcp-control.js';
 import {startMcpHub} from './mcp-hub.js';
 import {createModelListings} from './model-listings.js';
 import {readPathEntries} from './path-entries.js';
+import {resolvePlanLimit} from './plan-limit.js';
 import {assertPluginLaunchOwner, type PluginLaunch} from './plugin-launch.js';
 import {createAntigravityProvider} from './providers/antigravity-provider.js';
 import {openClaudeSdk} from './providers/claude-sdk.js';
-import {
-    codexCustomProvider,
-    codexProvider,
-    resolveCodexPlanLimit,
-} from './providers/codex-provider.js';
+import {codexCustomProvider, codexProvider} from './providers/codex-provider.js';
 import {customProviderUrlEnvName} from './providers/codex-rpc.js';
 import {
     filterStringEnv,
@@ -665,27 +666,28 @@ export default definePluginServer({
             return (await readFolderEnv(homedir())) || process.env;
         }
 
+        /** Reads one saved auth method's plan usage. */
+        type PlanLimitReader = (authMethod: Readonly<StoredAuthMethod>) => Promise<
+            SelectFrom<
+                PlanLimits,
+                {
+                    planName: true;
+                    windows: true;
+                    resetCreditCount: true;
+                    resetCredits: true;
+                }
+            > & {
+                /** What the plan billed beyond its limits this billing period, when it says. */
+                overageSpentUsd?: number | undefined;
+            }
+        >;
+
         /** Reads the plan usage of each kind of saved auth method that bills a plan. */
-        const savedPlanLimitReaders: Readonly<
-            Record<
-                AuthMethodKind,
-                | ((authMethod: Readonly<StoredAuthMethod>) => Promise<
-                      SelectFrom<
-                          PlanLimits,
-                          {
-                              planName: true;
-                              windows: true;
-                              resetCreditCount: true;
-                              resetCredits: true;
-                          }
-                      > & {
-                          /** What the plan billed beyond its limits this billing period, when it says. */
-                          overageSpentUsd?: number | undefined;
-                      }
-                  >)
-                | undefined
-            >
-        > = {
+        const savedPlanLimitReaders: Readonly<{
+            [Kind in AuthMethodKind]: (typeof authMethodKinds)[Kind]['planUsage'] extends undefined
+                ? undefined
+                : PlanLimitReader;
+        }> = {
             [AuthMethodKind.ClaudeApiKey]: undefined,
             async [AuthMethodKind.ClaudePlan]({secret}) {
                 return await readClaudePlanLimits({
@@ -705,7 +707,13 @@ export default definePluginServer({
             },
             [AuthMethodKind.AntigravityApiKey]: undefined,
             [AuthMethodKind.CustomApiKey]: undefined,
-            [AuthMethodKind.AntigravityPlan]: undefined,
+            async [AuthMethodKind.AntigravityPlan]({secret}) {
+                return await readAntigravityPlanHomeLimits({
+                    cwd: dataDir,
+                    env: await readUserEnv(),
+                    planHome: secret,
+                });
+            },
         };
         /** Each saved plan login's latest plan usage, by auth method id. Mutated in place. */
         const planLoginLimits = new Map<
@@ -833,8 +841,15 @@ export default definePluginServer({
                         `Giving the Usage plugin a plan login's limits failed: ${extractErrorMessage(error)}`,
                     );
                 });
-            if (authMethod.kind === AuthMethodKind.CodexPlan) {
-                const resetsAt = resolveCodexPlanLimit(planLimits, authMethod.planLimitResetsAt);
+            const spendsLogin = authMethodKinds[authMethod.kind].planUsage?.spendsLogin;
+            if (spendsLogin) {
+                const resetsAt = resolvePlanLimit(
+                    {
+                        ...planLimits,
+                        windows: planLimits.windows.filter(spendsLogin),
+                    },
+                    authMethod.planLimitResetsAt,
+                );
                 if (resetsAt !== authMethod.planLimitResetsAt) {
                     await savePlanLimit({
                         authMethod,

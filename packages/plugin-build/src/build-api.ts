@@ -167,7 +167,119 @@ export enum AuthBilling {
     CustomApiKey = 'custom-api-key',
 }
 
-export const authMethodKinds: Readonly<
+export const authMethodKinds = {
+    [AuthMethodKind.ClaudeApiKey]: {
+        provider: AiProvider.Claude,
+        label: 'API key',
+        secretHint: 'An API key from the Claude Console, billed per token.',
+        signIn: undefined,
+        envName: 'ANTHROPIC_API_KEY',
+        billing: AuthBilling.ClaudeApiKey,
+        planUsage: undefined,
+        keepsThreads: true,
+    },
+    [AuthMethodKind.ClaudePlan]: {
+        provider: AiProvider.Claude,
+        label: 'Plan login',
+        secretHint: undefined,
+        signIn: {
+            buttonText: 'Sign in to Claude',
+            hint: "Approve the sign-in on the page that just opened in your browser, and this finishes on its own. No page opened, or you're on another device? Open the link below, approve, and paste the code Claude shows.",
+            codeLabel: 'Code from Claude',
+        },
+        /**
+         * The secret is the path of the method's own Claude config folder, which names the keychain
+         * entry Claude keeps its login in. Agent Storm copies the user's MCP logins into that
+         * entry.
+         */
+        envName: 'CLAUDE_SECURESTORAGE_CONFIG_DIR',
+        billing: AuthBilling.ClaudePlan,
+        planUsage: {
+            spendsLogin: undefined,
+        },
+        keepsThreads: false,
+    },
+    [AuthMethodKind.CodexApiKey]: {
+        provider: AiProvider.Codex,
+        label: 'API key',
+        secretHint: 'An API key from the OpenAI platform, billed per token.',
+        signIn: undefined,
+        /**
+         * Codex reads `CODEX_API_KEY` first, so a thread's owner plugin that sets either variable
+         * still outranks this.
+         */
+        envName: 'OPENAI_API_KEY',
+        billing: AuthBilling.CodexApiKey,
+        planUsage: undefined,
+        keepsThreads: false,
+    },
+    [AuthMethodKind.CodexPlan]: {
+        provider: AiProvider.Codex,
+        label: 'Plan login',
+        secretHint: undefined,
+        signIn: {
+            buttonText: 'Sign in to ChatGPT',
+            hint: "Open the sign-in page and sign in to the plan's workspace. On this computer, sign-in finishes on its own. On another device, the last page won't load: paste its address here.",
+            codeLabel: 'Address of the last page',
+        },
+        /** The secret is the path of the method's own Codex folder. */
+        envName: 'CODEX_HOME',
+        billing: AuthBilling.CodexPlan,
+        planUsage: {
+            spendsLogin(this: void) {
+                return true;
+            },
+        },
+        keepsThreads: false,
+    },
+    [AuthMethodKind.AntigravityApiKey]: {
+        provider: AiProvider.Antigravity,
+        label: 'API key',
+        secretHint: 'An API key from Google AI Studio, billed per token.',
+        signIn: undefined,
+        envName: 'GEMINI_API_KEY',
+        billing: AuthBilling.AntigravityApiKey,
+        planUsage: undefined,
+        keepsThreads: false,
+    },
+    [AuthMethodKind.AntigravityPlan]: {
+        provider: AiProvider.Antigravity,
+        label: 'Plan login',
+        secretHint: undefined,
+        signIn: {
+            buttonText: 'Sign in to Google',
+            hint: 'Open the sign-in page and sign in to the Google account with the plan. Paste the code the last page shows here.',
+            codeLabel: 'Code from the last page',
+        },
+        /** The secret is the path of the method's own Gemini home, which keeps its login in a file. */
+        envName: 'GEMINI_HOME',
+        billing: AuthBilling.AntigravityPlan,
+        planUsage: {
+            /**
+             * Antigravity meters its Claude and GPT models apart from Gemini's, so their quota
+             * running out leaves the login usable.
+             */
+            spendsLogin(this: void, {windowId}: Readonly<{windowId: string}>) {
+                return windowId.startsWith('gemini-');
+            },
+        },
+        keepsThreads: false,
+    },
+    [AuthMethodKind.CustomApiKey]: {
+        provider: AiProvider.Custom,
+        label: 'API key',
+        secretHint: "An API key from the custom provider, such as Together AI's, billed per token.",
+        signIn: undefined,
+        /**
+         * Codex sends it to the relay, which forwards it to the custom provider. Codex reads the
+         * variable as the custom model provider's `env_key`.
+         */
+        envName: 'AGENT_STORM_CUSTOM_PROVIDER_KEY',
+        billing: AuthBilling.CustomApiKey,
+        planUsage: undefined,
+        keepsThreads: false,
+    },
+} as const satisfies Readonly<
     Record<
         AuthMethodKind,
         {
@@ -188,8 +300,16 @@ export const authMethodKinds: Readonly<
             /** The provider's environment variable the secret goes in. */
             envName: string;
             billing: AuthBilling;
-            /** Whether the provider reports plan usage limits for this kind. */
-            hasPlanUsage: boolean;
+            /** Set for a kind the provider reports plan usage limits for. */
+            planUsage:
+                | {
+                      /**
+                       * Whether a usage window, once full, marks the whole login spent. Unset when only a turn
+                       * that hits the limit marks it.
+                       */
+                      spendsLogin: ((window: Readonly<{windowId: string}>) => boolean) | undefined;
+                  }
+                | undefined;
             /**
              * Whether a thread that ran on this kind stays on that method. Anthropic refuses a conversation
              * from an API key's organization in any other organization.
@@ -197,105 +317,7 @@ export const authMethodKinds: Readonly<
             keepsThreads: boolean;
         }
     >
-> = {
-    [AuthMethodKind.ClaudeApiKey]: {
-        provider: AiProvider.Claude,
-        label: 'API key',
-        secretHint: 'An API key from the Claude Console, billed per token.',
-        signIn: undefined,
-        envName: 'ANTHROPIC_API_KEY',
-        billing: AuthBilling.ClaudeApiKey,
-        hasPlanUsage: false,
-        keepsThreads: true,
-    },
-    [AuthMethodKind.ClaudePlan]: {
-        provider: AiProvider.Claude,
-        label: 'Plan login',
-        secretHint: undefined,
-        signIn: {
-            buttonText: 'Sign in to Claude',
-            hint: "Approve the sign-in on the page that just opened in your browser, and this finishes on its own. No page opened, or you're on another device? Open the link below, approve, and paste the code Claude shows.",
-            codeLabel: 'Code from Claude',
-        },
-        /**
-         * The secret is the path of the method's own Claude config folder, which names the keychain
-         * entry Claude keeps its login in. Agent Storm copies the user's MCP logins into that
-         * entry.
-         */
-        envName: 'CLAUDE_SECURESTORAGE_CONFIG_DIR',
-        billing: AuthBilling.ClaudePlan,
-        hasPlanUsage: true,
-        keepsThreads: false,
-    },
-    [AuthMethodKind.CodexApiKey]: {
-        provider: AiProvider.Codex,
-        label: 'API key',
-        secretHint: 'An API key from the OpenAI platform, billed per token.',
-        signIn: undefined,
-        /**
-         * Codex reads `CODEX_API_KEY` first, so a thread's owner plugin that sets either variable
-         * still outranks this.
-         */
-        envName: 'OPENAI_API_KEY',
-        billing: AuthBilling.CodexApiKey,
-        hasPlanUsage: false,
-        keepsThreads: false,
-    },
-    [AuthMethodKind.CodexPlan]: {
-        provider: AiProvider.Codex,
-        label: 'Plan login',
-        secretHint: undefined,
-        signIn: {
-            buttonText: 'Sign in to ChatGPT',
-            hint: "Open the sign-in page and sign in to the plan's workspace. On this computer, sign-in finishes on its own. On another device, the last page won't load: paste its address here.",
-            codeLabel: 'Address of the last page',
-        },
-        /** The secret is the path of the method's own Codex folder. */
-        envName: 'CODEX_HOME',
-        billing: AuthBilling.CodexPlan,
-        hasPlanUsage: true,
-        keepsThreads: false,
-    },
-    [AuthMethodKind.AntigravityApiKey]: {
-        provider: AiProvider.Antigravity,
-        label: 'API key',
-        secretHint: 'An API key from Google AI Studio, billed per token.',
-        signIn: undefined,
-        envName: 'GEMINI_API_KEY',
-        billing: AuthBilling.AntigravityApiKey,
-        hasPlanUsage: false,
-        keepsThreads: false,
-    },
-    [AuthMethodKind.AntigravityPlan]: {
-        provider: AiProvider.Antigravity,
-        label: 'Plan login',
-        secretHint: undefined,
-        signIn: {
-            buttonText: 'Sign in to Google',
-            hint: 'Open the sign-in page and sign in to the Google account with the plan. Paste the code the last page shows here.',
-            codeLabel: 'Code from the last page',
-        },
-        /** The secret is the path of the method's own Gemini home, which keeps its login in a file. */
-        envName: 'GEMINI_HOME',
-        billing: AuthBilling.AntigravityPlan,
-        hasPlanUsage: false,
-        keepsThreads: false,
-    },
-    [AuthMethodKind.CustomApiKey]: {
-        provider: AiProvider.Custom,
-        label: 'API key',
-        secretHint: "An API key from the custom provider, such as Together AI's, billed per token.",
-        signIn: undefined,
-        /**
-         * Codex sends it to the relay, which forwards it to the custom provider. Codex reads the
-         * variable as the custom model provider's `env_key`.
-         */
-        envName: 'AGENT_STORM_CUSTOM_PROVIDER_KEY',
-        billing: AuthBilling.CustomApiKey,
-        hasPlanUsage: false,
-        keepsThreads: false,
-    },
-};
+>;
 
 /** The setup steps the plugin adds, named as its server and browser parts both key them. */
 export enum BuildOnboardingStep {
