@@ -2,7 +2,7 @@
     "activities": [],
     "browserEntry": "browser.js",
     "coreVersionRange": "*",
-    "description": "Files tabs to browse and edit a folder's files.",
+    "description": "Files tabs to browse and edit a folder's files, and Notes tabs for text kept only in the tab.",
     "id": "files",
     "name": "Files",
     "panes": [
@@ -10,6 +10,11 @@
             "icon": "LucideFolderTreeIcon",
             "id": "files",
             "label": "Files"
+        },
+        {
+            "icon": "LucideNotebookPenIcon",
+            "id": "notes",
+            "label": "Notes"
         }
     ],
     "serverEntry": "server.js"
