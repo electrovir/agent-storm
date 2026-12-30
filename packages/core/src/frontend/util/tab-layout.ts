@@ -172,6 +172,9 @@ function readGroupOrder(layout: Readonly<SharedTabLayout>) {
 /** Every tab in the layout, group by group. This is the order mobile's single tab strip shows. */
 export function listTabIds(layout: Readonly<SharedTabLayout>) {
     const groupOrder = readGroupOrder(layout);
+    if (check.isLengthExactly(groupOrder, 1)) {
+        return layout.groups[groupOrder[0]]?.tabIds || [];
+    }
     const cached = tabOrderByGroupOrder.get(groupOrder);
     if (cached) {
         return cached;
@@ -524,7 +527,9 @@ export function selectTab(layout: Readonly<TabLayout>, tabId: string): TabLayout
 
 /**
  * Adds `tab` to `groupId` (the active group by default) at `index` (the end by default) and shows
- * it. A tab already in the layout is shown where it is instead.
+ * it. A tab already in the layout is shown where it is instead. With `splitEdge`, the tab goes in a
+ * new group split off that side of `groupId` instead, like {@link splitTab}, and `groupId` keeps
+ * showing what it showed.
  */
 export function addTab(
     layout: Readonly<TabLayout>,
@@ -532,17 +537,25 @@ export function addTab(
         tab,
         groupId,
         index,
+        splitEdge,
     }: Readonly<
         {
             tab: Readonly<PaneTab>;
         } & PartialWithUndefined<{
             groupId: string;
             index: number;
+            splitEdge: SplitEdge;
         }>
     >,
 ): TabLayout {
     if (layout.tabs[tab.id]) {
-        return selectTab(layout, tab.id);
+        return splitEdge
+            ? splitTab(layout, {
+                  tabId: tab.id,
+                  groupId,
+                  edge: splitEdge,
+              })
+            : selectTab(layout, tab.id);
     }
     const targetGroupId =
         [
@@ -554,7 +567,7 @@ export function addTab(
     if (!targetGroupId || !group) {
         return layout;
     }
-    return {
+    const withTab: TabLayout = {
         ...layout,
         tabs: {
             ...layout.tabs,
@@ -562,15 +575,24 @@ export function addTab(
                 ...tab,
             },
         },
-        groups: {
-            ...layout.groups,
-            [targetGroupId]: {
-                tabIds: group.tabIds.toSpliced(index ?? group.tabIds.length, 0, tab.id),
-                activeTabId: tab.id,
-            },
-        },
-        activeGroupId: targetGroupId,
     };
+    return splitEdge
+        ? insertGroupBeside(withTab, {
+              tabId: tab.id,
+              targetId: targetGroupId,
+              edge: splitEdge,
+          })
+        : {
+              ...withTab,
+              groups: {
+                  ...layout.groups,
+                  [targetGroupId]: {
+                      tabIds: group.tabIds.toSpliced(index ?? group.tabIds.length, 0, tab.id),
+                      activeTabId: tab.id,
+                  },
+              },
+              activeGroupId: targetGroupId,
+          };
 }
 
 /** An empty `name` removes the tab's name. Does nothing for a tab that isn't in the layout. */
@@ -615,6 +637,15 @@ export function updateTabState(
     if (!tab) {
         return layout;
     }
+    const previousState = tab.state;
+    if (
+        previousState &&
+        getObjectTypedKeys(state).every(
+            (key) => Object.hasOwn(previousState, key) && Object.is(previousState[key], state[key]),
+        )
+    ) {
+        return layout;
+    }
     return {
         ...layout,
         tabs: {
@@ -622,7 +653,7 @@ export function updateTabState(
             [tabId]: {
                 ...tab,
                 state: {
-                    ...tab.state,
+                    ...previousState,
                     ...state,
                 },
             },
@@ -724,16 +755,41 @@ export function splitTab(
     if (!sourceGroupId || !target || (sourceGroupId === targetId && target.tabIds.length === 1)) {
         return layout;
     }
-    const detached = detachTab(layout, {
+    return insertGroupBeside(
+        detachTab(layout, {
+            tabId,
+            groupId: sourceGroupId,
+        }),
+        {
+            tabId,
+            targetId,
+            edge,
+        },
+    );
+}
+
+/**
+ * Puts a tab that's in `layout.tabs` but in no group into a new active group on `edge` of
+ * `targetId`.
+ */
+function insertGroupBeside(
+    layout: Readonly<TabLayout>,
+    {
         tabId,
-        groupId: sourceGroupId,
-    });
-    const newGroupId = `n${detached.nextNodeId}`;
+        targetId,
+        edge,
+    }: Readonly<{
+        tabId: string;
+        targetId: string;
+        edge: SplitEdge;
+    }>,
+): TabLayout {
+    const newGroupId = `n${layout.nextNodeId}`;
     return insertBeside(
         {
-            ...detached,
+            ...layout,
             groups: {
-                ...detached.groups,
+                ...layout.groups,
                 [newGroupId]: {
                     tabIds: [
                         tabId,
@@ -742,7 +798,7 @@ export function splitTab(
                 },
             },
             activeGroupId: newGroupId,
-            nextNodeId: detached.nextNodeId + 1,
+            nextNodeId: layout.nextNodeId + 1,
         },
         {
             targetId,
@@ -902,22 +958,13 @@ export function syncSessionTabs(
                           tab,
                           groupId: groupIds.at(-1),
                       })
-                    : splitTab(
-                          addTab(current, {
-                              tab,
-                          }),
-                          {
-                              tabId,
-                              groupId: current.activeGroupId,
-                              edge: SplitEdge.Right,
-                          },
-                      );
+                    : addTab(current, {
+                          tab,
+                          splitEdge: SplitEdge.Right,
+                      });
         return {
             ...placed,
-            /**
-             * `addTab` shows the new tab, and splitting it off again shows whichever tab slid into
-             * its place, not the one the group showed before.
-             */
+            /** `addTab` shows the new tab, not the one its group showed before. */
             groups: mapObjectValues(placed.groups, (groupId, group) => {
                 const shownTabId = layout.groups[groupId]?.activeTabId;
                 return shownTabId &&

@@ -66,8 +66,11 @@ const shownTabsByOrder = new WeakMap<
     }>
 >();
 
-function readShownTabs(order: AppContext['activities'], context: Readonly<AppContext>) {
-    const enabledActivities = context.uiLayout.value.layout?.enabledActivities;
+function readShownTabs(
+    order: AppContext['activities'],
+    context: Readonly<AppContext>,
+    enabledActivities: Readonly<UiLayout['enabledActivities']> | undefined,
+) {
     const cached = shownTabsByOrder.get(order);
     if (cached && cached.enabledActivities === enabledActivities) {
         return cached;
@@ -302,7 +305,8 @@ export const VirMainTabs = defineAppElement<{
         }
         const layout = context.uiLayout.value.layout;
         const order = orderMainTabs(layout?.mainTabOrder, context.activities);
-        const {tabs: shownTabs, attentionTabIds, enabledActivities} = readShownTabs(order, context);
+        const enabledActivities = layout?.enabledActivities;
+        const {tabs: shownTabs, attentionTabIds} = readShownTabs(order, context, enabledActivities);
         const pendingActivityIds = getPendingActivityIdSet(
             context.plugins.value.pendingActivityIds,
         );
@@ -361,16 +365,14 @@ export const VirMainTabs = defineAppElement<{
             if (!draggedTab) {
                 return;
             }
-            const dropLine = host.shadowRoot.querySelector<HTMLDivElement>('.drop-line');
-            const dropPreview: {
-                position: number;
-                frameId: number | undefined;
-                lastBounds: Readonly<{offset: number; size: number}> | undefined;
-            } = {
-                position: 0,
-                frameId: undefined,
-                lastBounds: undefined,
-            };
+            let dropPreview:
+                | {
+                      line: HTMLDivElement;
+                      position: number;
+                      frameId: number | undefined;
+                      lastBounds: Readonly<{offset: number; size: number}> | undefined;
+                  }
+                | undefined;
 
             let dropTargets: ReadonlyArray<Element> | undefined;
             function readDropTargets() {
@@ -378,11 +380,15 @@ export const VirMainTabs = defineAppElement<{
                 return dropTargets;
             }
 
-            function drawDropPreview(line: HTMLDivElement) {
+            function drawDropPreview({
+                line,
+                position,
+                lastBounds,
+            }: Readonly<NonNullable<typeof dropPreview>>) {
                 const targets = readDropTargets();
                 const insertIndex = countElementsBefore({
                     elements: targets,
-                    position: dropPreview.position,
+                    position,
                     isVertical,
                 });
                 const hostRect = host.getBoundingClientRect();
@@ -395,12 +401,8 @@ export const VirMainTabs = defineAppElement<{
                 const offset =
                     edge - (isVertical ? hostRect.top : hostRect.left) - dropLineThicknessPx / 2;
                 const size = isVertical ? hostRect.width : hostRect.height;
-                if (
-                    dropPreview.lastBounds?.offset === offset &&
-                    dropPreview.lastBounds.size === size &&
-                    !line.hidden
-                ) {
-                    return;
+                if (lastBounds?.offset === offset && lastBounds.size === size && !line.hidden) {
+                    return lastBounds;
                 }
                 Object.assign(
                     line.style,
@@ -419,7 +421,7 @@ export const VirMainTabs = defineAppElement<{
                           },
                 );
                 line.hidden = false;
-                dropPreview.lastBounds = {
+                return {
                     offset,
                     size,
                 };
@@ -428,22 +430,33 @@ export const VirMainTabs = defineAppElement<{
             trackPointerDrag({
                 event,
                 captureElement: host,
-                onStart() {},
+                onStart() {
+                    const line = host.shadowRoot.querySelector<HTMLDivElement>('.drop-line');
+                    if (line) {
+                        dropPreview = {
+                            line,
+                            position: 0,
+                            frameId: undefined,
+                            lastBounds: undefined,
+                        };
+                    }
+                },
                 onMove({clientX, clientY}) {
-                    if (dropLine) {
-                        dropPreview.position = isVertical ? clientY : clientX;
-                        dropPreview.frameId ??= requestAnimationFrame(() => {
-                            dropPreview.frameId = undefined;
-                            drawDropPreview(dropLine);
+                    const preview = dropPreview;
+                    if (preview) {
+                        preview.position = isVertical ? clientY : clientX;
+                        preview.frameId ??= requestAnimationFrame(() => {
+                            preview.frameId = undefined;
+                            preview.lastBounds = drawDropPreview(preview);
                         });
                     }
                 },
                 onEnd(endEvent) {
-                    if (dropPreview.frameId != undefined) {
-                        cancelAnimationFrame(dropPreview.frameId);
-                    }
-                    if (dropLine) {
-                        dropLine.hidden = true;
+                    if (dropPreview) {
+                        if (dropPreview.frameId != undefined) {
+                            cancelAnimationFrame(dropPreview.frameId);
+                        }
+                        dropPreview.line.hidden = true;
                     }
                     if (!endEvent) {
                         return;
@@ -532,8 +545,8 @@ export const VirMainTabs = defineAppElement<{
             const destinationPaths = tabId
                 ? readRestoredSubPaths(context, tabId)
                 : toTargetRoute(tabId).paths;
-            /** Lit compares a flat list, so include the length to keep each tab's paths distinct. */
-            tabStripDependencies.push(display, destinationPaths?.length ?? 0);
+            /** Display objects delimit the string paths in Lit's flat dependency list. */
+            tabStripDependencies.push(display);
             if (destinationPaths) {
                 for (const path of destinationPaths) {
                     tabStripDependencies.push(path);
@@ -557,8 +570,8 @@ export const VirMainTabs = defineAppElement<{
                 ${listen('pointerdown', onPointerDown)}
                 ${listen('dragstart', (event) => {
                     /**
-                     * Each tab is a link, and the browser's own link drag would cancel the pointer
-                     * events the tab drag runs on.
+                     * Each tab is a link, and the browser's own link drag would cancel the pointer events
+                     * the tab drag runs on.
                      */
                     event.preventDefault();
                 })}

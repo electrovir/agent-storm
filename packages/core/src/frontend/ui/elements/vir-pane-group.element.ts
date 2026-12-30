@@ -1,10 +1,10 @@
 import {
-    PaneStatus,
     restartPaneEndpoint,
     toPaneGroupKey,
     type FolderSessions,
     type PaneKind,
     type PaneSessionStatus,
+    type PaneStatus,
     type PaneTab,
     type PluginPaneContribution,
     type SharedTabLayout,
@@ -60,13 +60,12 @@ import {
     renameTab,
     sessionPaneKinds,
     showTabKind,
-    splitTab,
     syncSessionTabs,
     toSessionTabId,
     type TabLayout,
 } from '../../util/tab-layout.js';
 import {defineAppElement} from '../define-app-element.js';
-import {VirPaneTabLabel} from './vir-pane-tab-label.element.js';
+import {toPaneTabLabelStatus, VirPaneTabLabel} from './vir-pane-tab-label.element.js';
 import {VirTabHost, type TabHostNewTabOption, type TabHostTab} from './vir-tab-host.element.js';
 
 const missingPaneIcon = createSizedIcon(LucideCircleQuestionMarkIcon, 14);
@@ -169,6 +168,25 @@ function readNewTabOption(
 
 /** The last selection logged per pane group, so each render doesn't log an unchanged one. */
 const loggedSelections = new Map<string, string>();
+const debugSelectionByGroups = new WeakMap<
+    Readonly<TabLayout['groups']>,
+    Readonly<{selection: ReturnType<typeof extractTabSelection>; serialized: string}>
+>();
+
+function readDebugSelection(layout: Readonly<TabLayout>) {
+    const cached = debugSelectionByGroups.get(layout.groups);
+    if (cached?.selection.activeGroupId === layout.activeGroupId) {
+        return cached;
+    }
+    const selection = extractTabSelection(layout);
+    const entry = {
+        selection,
+        serialized: JSON.stringify(selection),
+    };
+    debugSelectionByGroups.set(layout.groups, entry);
+    return entry;
+}
+
 const sharedLayoutConsistency = new WeakMap<Readonly<SharedTabLayout>, boolean>();
 const unloadedIdSetsByList = new WeakMap<ReadonlyArray<string>, ReadonlySet<string>>();
 const syncedTabTablesBySessions = new WeakMap<
@@ -482,7 +500,7 @@ export const VirPaneGroup = defineAppElement<{
         }
     `,
     render({inputs, state, updateState, host}) {
-        const {folderSessions} = state;
+        const folderSessions = state.folderSessions;
         if (!folderSessions) {
             return '';
         }
@@ -492,8 +510,7 @@ export const VirPaneGroup = defineAppElement<{
         const sessionStatuses = info?.sessionStatuses.length
             ? info.sessionStatuses
             : emptySessionStatuses;
-        const sessions = folderSessions.value.sessions;
-        const sessionError = folderSessions.value.error;
+        const {sessions, error: sessionError} = folderSessions.value;
 
         folderSessions.sync({
             sessionStatuses,
@@ -562,7 +579,6 @@ export const VirPaneGroup = defineAppElement<{
         const baseLayout = isSharedLayoutConsistent ? uiLayout.getTabLayout(layoutKey) : undefined;
         const keptLayout = sharedLayout ? undefined : state.createdLayout;
         const isCreatingLayout = !baseLayout && !keptLayout;
-        /** A pane's `defaultPlacement` is in its plugin's code, so a first layout waits on it. */
         if (isCreatingLayout) {
             const unloadedIds = inputs.context.plugins.value.unloadedIds;
             if (unloadedIds.length) {
@@ -576,9 +592,12 @@ export const VirPaneGroup = defineAppElement<{
                 );
                 if (unloadedPaneIds.length) {
                     inputs.context.plugins.requestContributions(unloadedPaneIds);
-                    return html`
-                        ${errorLine}
-                    `;
+                    /** The folder's default layout needs the panes' `defaultPlacement` callbacks. */
+                    if (!inputs.defaultTabs) {
+                        return html`
+                            ${errorLine}
+                        `;
+                    }
                 }
             }
         }
@@ -625,10 +644,9 @@ export const VirPaneGroup = defineAppElement<{
         const layout = syncAllSessionTabs(initialLayout);
         /** Traces tab selections that revert, while debug logging is on. */
         if (isDebugLogEnabled()) {
-            const selection = extractTabSelection(layout);
-            const renderedSelection = JSON.stringify(selection);
-            if (loggedSelections.get(layoutKey) !== renderedSelection) {
-                loggedSelections.set(layoutKey, renderedSelection);
+            const {selection, serialized} = readDebugSelection(layout);
+            if (loggedSelections.get(layoutKey) !== serialized) {
+                loggedSelections.set(layoutKey, serialized);
                 logDebug('paneGroup.render selection', {
                     folder: inputs.folder,
                     isActive: inputs.active,
@@ -800,7 +818,7 @@ export const VirPaneGroup = defineAppElement<{
                 shownTabIds,
             });
         }
-        inputs.context.paneGroupExtensions.forEach((extension) => {
+        extensions.forEach((extension) => {
             extension.sync({
                 run: assertWrap.isDefined(extensionRuns[extension.id]),
                 inputs: extensionInputs[extension.id],
@@ -811,7 +829,7 @@ export const VirPaneGroup = defineAppElement<{
                 branchName: info?.branch || undefined,
             });
         });
-        if (inputs.context.paneGroupExtensions.length) {
+        if (extensions.length) {
             availabilityByPane.clear();
         }
 
@@ -845,23 +863,17 @@ export const VirPaneGroup = defineAppElement<{
                  * A new session's tab is usually placed already: the session list updates before
                  * `create` resolves, and `syncSessionTabs` puts it beside that kind's other tabs.
                  */
-                const added =
-                    current.tabs[tab.id] && groupId && targetGroup
-                        ? moveTab(current, {
-                              tabId: tab.id,
-                              groupId,
-                              index: targetGroup.tabIds.length,
-                          })
-                        : addTab(current, {
-                              tab,
-                              groupId,
-                          });
-                return splitEdge
-                    ? splitTab(added, {
+                return current.tabs[tab.id] && !splitEdge && groupId && targetGroup
+                    ? moveTab(current, {
                           tabId: tab.id,
-                          edge: splitEdge,
+                          groupId,
+                          index: targetGroup.tabIds.length,
                       })
-                    : added;
+                    : addTab(current, {
+                          tab,
+                          groupId,
+                          splitEdge,
+                      });
             }
             const paneKind = findSessionPaneKind(kind);
             if (!paneKind) {
@@ -1075,7 +1087,7 @@ export const VirPaneGroup = defineAppElement<{
             });
             const label = name || kindLabel;
             if (sessionTab) {
-                const status = statusByTabId?.get(tab.id) || PaneStatus.None;
+                const status = toPaneTabLabelStatus(statusByTabId?.get(tab.id));
                 const icon = definition.icon;
                 const tooltipLabel = name ? kindLabel : undefined;
                 const cached = sessionTabDisplays.get(sessionTab);

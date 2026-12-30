@@ -17,26 +17,23 @@ export function resolveTabState<const TabStateShape extends Shape>({
     tabState: Readonly<TabState> | undefined;
 }>) {
     const defaults: Readonly<TabState> = tabStateShape.default;
-    const defaultKeys = getObjectTypedKeys(defaults);
-    /** `checkValidShape` keeps the compiled checker on the partial shape. */
-    const ownValueShape =
-        tabState && defaultKeys.length
-            ? getOrSetFromMap(partialTabStateShapes, tabStateShape, () => {
-                  return partialShape(tabStateShape);
-              })
-            : undefined;
     const resolved: TabState = {};
-    defaultKeys.forEach((key) => {
+    getObjectTypedKeys(defaults).forEach((key) => {
         const value = tabState?.[key];
-        const isValid =
-            value !== undefined &&
-            ownValueShape &&
-            checkValidShape(
-                {
-                    [key]: value,
-                },
-                ownValueShape,
-            );
+        if (value === undefined) {
+            setOwnValue(resolved, key, defaults[key]);
+            return;
+        }
+        /** `checkValidShape` keeps the compiled checker on the partial shape. */
+        const ownValueShape = getOrSetFromMap(partialTabStateShapes, tabStateShape, () => {
+            return partialShape(tabStateShape);
+        });
+        const isValid = checkValidShape(
+            {
+                [key]: value,
+            },
+            ownValueShape,
+        );
         setOwnValue(resolved, key, isValid ? value : defaults[key]);
     });
     return resolved satisfies TabState as TabStateShape['runtimeType'];

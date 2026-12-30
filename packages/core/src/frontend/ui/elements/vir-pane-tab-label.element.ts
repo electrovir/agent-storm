@@ -14,6 +14,13 @@ import {
 import {defineAppElement} from '../define-app-element.js';
 import {spinAnimationCss, spinKeyframesCss} from './spin-styles.js';
 
+/** The status shown by a label that reserves space for an activity indicator. */
+export function toPaneTabLabelStatus(status: PaneStatus | undefined) {
+    return !status || status === PaneStatus.Idle || status === PaneStatus.Exited
+        ? PaneStatus.None
+        : status;
+}
+
 const activityIndicators = mapObjectValues(
     {
         [PaneStatus.None]: undefined,
@@ -25,9 +32,10 @@ const activityIndicators = mapObjectValues(
             icon: createSizedIcon(LucideHourglassIcon, 12),
             title: 'Unfinished work, but no sign of activity for a while. It may be stuck.',
         },
-        [PaneStatus.Idle]: undefined,
-        [PaneStatus.Exited]: undefined,
-    } satisfies Record<PaneStatus, Readonly<{icon: ViraIconSvg; title: string}> | undefined>,
+    } satisfies Record<
+        ReturnType<typeof toPaneTabLabelStatus>,
+        Readonly<{icon: ViraIconSvg; title: string}> | undefined
+    >,
     (status, indicator) => {
         const isBusy = status === PaneStatus.Busy;
         const isStalled = status === PaneStatus.Stalled;
@@ -47,11 +55,7 @@ const activityIndicators = mapObjectValues(
                     : nothing}
             </span>
         `;
-        /**
-         * The template varies only by indicator, busy and stalled, so statuses without any share
-         * one key.
-         */
-        return guard([isBusy || isStalled || indicator ? status : undefined], () => template);
+        return guard([status], () => template);
     },
 );
 
@@ -118,13 +122,16 @@ export const VirPaneTabLabel = defineAppElement<{
         ${spinKeyframesCss}
     `,
     render({inputs}) {
+        const iconContent = inputs.iconContent;
+        const icon = iconContent == undefined ? inputs.icon : undefined;
+        const status = inputs.status;
         return html`
-            ${inputs.iconContent ??
-            (check.isDefined(inputs.icon)
-                ? (defaultIconBindings.get(inputs.icon) ?? createDefaultIconBinding(inputs.icon))
+            ${iconContent ??
+            (check.isDefined(icon)
+                ? (defaultIconBindings.get(icon) ?? createDefaultIconBinding(icon))
                 : missingIconBinding)}
             <span>${inputs.labelContent ?? inputs.label}</span>
-            ${inputs.status ? activityIndicators[inputs.status] : nothing}
+            ${status ? activityIndicators[toPaneTabLabelStatus(status)] : nothing}
         `;
     },
 });

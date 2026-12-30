@@ -21,7 +21,6 @@ import {
     noPaneAttentions,
     paneAttentionPriority,
     selectTab,
-    splitTab,
     updateTabState,
     VirPaneGroup,
     type TabLayout,
@@ -215,20 +214,14 @@ function showReviewTabs(layout: Readonly<TabLayout>) {
               groupId: rightGroupId,
               index: withDiff.groups[rightGroupId]?.tabIds.length ?? 0,
           })
-        : splitTab(
-              addTab(withDiff, {
-                  tab: {
-                      id: reviewTabId,
-                      kind: reviewPaneId,
-                  },
-                  groupId: leftGroupId,
-              }),
-              {
-                  tabId: reviewTabId,
-                  groupId: leftGroupId,
-                  edge: SplitEdge.Right,
+        : addTab(withDiff, {
+              tab: {
+                  id: reviewTabId,
+                  kind: reviewPaneId,
               },
-          );
+              groupId: leftGroupId,
+              splitEdge: SplitEdge.Right,
+          });
     const diffTabId = findShownTabIdOfKind(withReview, diffPaneId);
     return diffTabId ? selectTab(withReview, diffTabId) : withReview;
 }
@@ -540,9 +533,9 @@ export const buildActivity = defineActivity({
                         }
                         const draftLayout = context.uiLayout.getTabLayout(layoutKey);
                         /**
-                         * A pane group only lists the terminals in its own scope, so the thread's
-                         * copy of the draft's terminal tabs would close unless their sessions move
-                         * to the thread before it opens.
+                         * A pane group only lists the terminals in its own scope, so the thread's copy of
+                         * the draft's terminal tabs would close unless their sessions move to the thread
+                         * before it opens.
                          */
                         if (
                             draftLayout &&
@@ -563,8 +556,8 @@ export const buildActivity = defineActivity({
                             }
                         }
                         /**
-                         * The thread keeps the draft's tabs and splits. Its AI Chat tab already
-                         * points at the new thread, so this copy happens before that's cleared.
+                         * The thread keeps the draft's tabs and splits. Its AI Chat tab already points at
+                         * the new thread, so this copy happens before that's cleared.
                          */
                         context.uiLayout.updateTabLayout({
                             folder: toPaneGroupKey({
@@ -576,8 +569,8 @@ export const buildActivity = defineActivity({
                             },
                         });
                         /**
-                         * The draft starts over, so the next new thread neither opens on this one
-                         * (its AI Chat tab already stores the new thread) nor inherits its tabs.
+                         * The draft starts over, so the next new thread neither opens on this one (its AI
+                         * Chat tab already stores the new thread) nor inherits its tabs.
                          */
                         context.uiLayout.updateTabLayout({
                             folder: layoutKey,
@@ -597,8 +590,8 @@ export const buildActivity = defineActivity({
                         state.draftRepoPath.setValue(undefined);
                         buildMemory.selectedThread.write(newThreadId);
                         /**
-                         * Replaced, so Back skips the draft, whose route only redirects back to
-                         * this thread once the draft is cleared.
+                         * Replaced, so Back skips the draft, whose route only redirects back to this thread
+                         * once the draft is cleared.
                          */
                         route.navigate(
                             [
@@ -611,10 +604,7 @@ export const buildActivity = defineActivity({
                         try {
                             await event.detail.creation;
                         } catch {
-                            /**
-                             * Back to the composer, which has the failed message, unless the user
-                             * moved on.
-                             */
+                            /** Back to the composer, which has the failed message, unless the user moved on. */
                             if (buildMemory.selectedThread.read() === newThreadId) {
                                 state.draftRepoPath.setValue(folder);
                                 route.navigate(

@@ -256,6 +256,40 @@ describe(addTab.name, () => {
             },
         );
     });
+    it('splits a new tab off without changing what its group shows', () => {
+        const start = createTwoGroups();
+        const groupId = assertWrap.isDefined(listGroupIds(start)[0]);
+        const layout = addTab(start, {
+            tab: createTab('d'),
+            groupId,
+            splitEdge: SplitEdge.Right,
+        });
+        assert.deepEquals(
+            {
+                groupTabs: listGroupTabs(layout),
+                shownTabId: layout.groups[groupId]?.activeTabId,
+                activeTabId: findActiveTabId(layout),
+                isConsistent: isTabLayoutConsistent(layout),
+            },
+            {
+                groupTabs: [
+                    [
+                        'a',
+                        'b',
+                    ],
+                    [
+                        'd',
+                    ],
+                    [
+                        'c',
+                    ],
+                ],
+                shownTabId: 'a',
+                activeTabId: 'd',
+                isConsistent: true,
+            },
+        );
+    });
 });
 
 describe(closeTab.name, () => {
@@ -1204,6 +1238,12 @@ describe(joinTabLayout.name, () => {
             'a',
             'c',
         ]);
+
+        const collapsed = closeTab(joined, 'c');
+        assert.strictEquals(
+            listTabIds(collapsed),
+            assertWrap.isDefined(collapsed.groups[collapsed.rootId]).tabIds,
+        );
     });
 
     it('restores the selection that was split off', () => {
@@ -1287,6 +1327,48 @@ describe(updateTabState.name, () => {
                     diffView: DiffView.ManualReview,
                 },
                 missing: start,
+            },
+        );
+    });
+
+    it('keeps the layout when a patch repeats saved state', () => {
+        const layout = updateTabState(createTwoGroups(), {
+            tabId: 'a',
+            state: {
+                selectedFolder: '/repos/copy',
+                diffView: DiffView.ManualReview,
+            },
+        });
+
+        assert.strictEquals(
+            updateTabState(layout, {
+                tabId: 'a',
+                state: {
+                    diffView: DiffView.ManualReview,
+                },
+            }),
+            layout,
+        );
+    });
+
+    it('adds an explicit undefined field that was missing', () => {
+        const layout = updateTabState(createTwoGroups(), {
+            tabId: 'a',
+            state: {
+                selectedFolder: '/repos/copy',
+            },
+        });
+
+        assert.deepEquals(
+            updateTabState(layout, {
+                tabId: 'a',
+                state: {
+                    diffView: undefined,
+                },
+            }).tabs.a?.state,
+            {
+                selectedFolder: '/repos/copy',
+                diffView: undefined,
             },
         );
     });

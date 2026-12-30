@@ -10,7 +10,6 @@ import {
     findTabGroupId,
     listGroupIds,
     selectTab,
-    splitTab,
     type TabLayout,
 } from '@agent-storm/core/frontend';
 import {
@@ -110,16 +109,10 @@ export function showViewerTab(
     }
     const besideGroupId = chatGroupId || rightGroupId || listGroupIds(layout).at(-1);
     return besideGroupId
-        ? splitTab(
-              addTab(layout, {
-                  tab,
-                  groupId: besideGroupId,
-              }),
-              {
-                  tabId: tab.id,
-                  groupId: besideGroupId,
-                  edge: SplitEdge.Right,
-              },
-          )
+        ? addTab(layout, {
+              tab,
+              groupId: besideGroupId,
+              splitEdge: SplitEdge.Right,
+          })
         : layout;
 }
