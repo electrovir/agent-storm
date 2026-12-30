@@ -1,7 +1,7 @@
 import {check} from '@augment-vir/assert';
 import {mapObjectValues, PromiseQueue} from '@augment-vir/common';
 import {doesPathContain} from '@augment-vir/node';
-import {join, relative, resolve, sep} from 'node:path';
+import {dirname, isAbsolute, join, relative, resolve, sep} from 'node:path';
 import {defineShape, optionalShape, parseJsonWithShape} from 'object-shape-tester';
 import {
     findManualReviewEntry,
@@ -52,6 +52,28 @@ const trustedFoldersCache: {
     snapshot: undefined,
 };
 const trustWrites = new PromiseQueue();
+const indexedTrustPaths = new WeakMap<
+    ReadonlyArray<string>,
+    Readonly<{paths: ReadonlySet<string>; shortestPathLength: number}>
+>();
+
+function createTrustPathList(paths: ReadonlyArray<string>) {
+    const list = Object.freeze(paths);
+    /** `doesPathContain` folds case on Windows, so exact ancestor matches only work on POSIX. */
+    if (
+        sep === '/' &&
+        list.length > 1 &&
+        list.every((path) => isAbsolute(path) && path === resolve(path))
+    ) {
+        indexedTrustPaths.set(list, {
+            paths: new Set(list),
+            shortestPathLength: list.reduce((shortest, path) => {
+                return Math.min(shortest, path.length);
+            }, Infinity),
+        });
+    }
+    return list;
+}
 
 /**
  * Reads trusted and refused folders from the same version of the trust file. The lists are
@@ -70,9 +92,9 @@ export async function readFolderTrustLists() {
         trustedFoldersCache.snapshot = {
             contents,
             lists: Object.freeze({
-                folders: Object.freeze(parsed.folders),
+                folders: createTrustPathList(parsed.folders),
                 refusedFolders: parsed.refusedFolders
-                    ? Object.freeze(parsed.refusedFolders)
+                    ? createTrustPathList(parsed.refusedFolders)
                     : emptyFolderTrustLists.refusedFolders,
             }),
         };
@@ -117,6 +139,21 @@ export function findTrustingFolder({
         return undefined;
     }
     const normalizedFolder = normalizePath(folder);
+    const index = indexedTrustPaths.get(trustedFolders);
+    if (index) {
+        let candidate = normalizedFolder;
+        while (candidate.length >= index.shortestPathLength) {
+            if (index.paths.has(candidate)) {
+                return candidate;
+            }
+            const parent = dirname(candidate);
+            if (parent === candidate) {
+                break;
+            }
+            candidate = parent;
+        }
+        return undefined;
+    }
     return trustedFolders.reduce<string | undefined>((nearest, trustedFolder) => {
         if (nearest != undefined && trustedFolder.length <= nearest.length) {
             return nearest;
@@ -247,7 +284,7 @@ export async function findFolderTrust({
 export async function isFolderTrusted(folder: string) {
     return !!(await findFolderTrust({
         folder,
-        trustedFolders: await readTrustedFolders(),
+        trustedFolders: (await readFolderTrustLists()).folders,
     }));
 }
 
@@ -490,7 +527,7 @@ export async function readReviewTrust({
                 !isReviewFolder(originFolder) &&
                 !!findTrustingFolder({
                     folder: originFolder,
-                    trustedFolders: trustedFolders || (await readTrustedFolders()),
+                    trustedFolders: trustedFolders || (await readFolderTrustLists()).folders,
                 })),
     };
 }

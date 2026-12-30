@@ -1,5 +1,6 @@
+import {check} from '@augment-vir/assert';
 import {ensureError} from '@augment-vir/common';
-import {convertDuration, type AnyDuration} from 'date-vir';
+import {convertDuration, formatDuration, type AnyDuration} from 'date-vir';
 import {execFile, type ExecFileOptions} from 'node:child_process';
 import {basename} from 'node:path';
 import {finished} from 'node:stream/promises';
@@ -33,10 +34,7 @@ export async function runCommand(
 ) {
     return await tracePerfSpan(
         () => {
-            /**
-             * Only plain words like `worktree add`, so paths, refs, and long queries stay out of
-             * names.
-             */
+            /** Only plain words like `worktree add`, so paths, refs, and long queries stay out of names. */
             const subcommand = args
                 .filter((arg) => /^[a-z][a-z-]*$/.test(arg))
                 .slice(0, 2)
@@ -121,6 +119,16 @@ async function runCommandUntraced({
             completion,
             deadline.promise,
         ]);
+    } catch (error) {
+        /**
+         * Node's own timeout error never mentions the timeout. It repeats every argument, which for
+         * `gh api graphql` is the whole query. Node sets `killed` only when the timeout ran out.
+         */
+        throw check.hasKey(error, 'killed') && error.killed
+            ? new Error(`'${command}' timed out after ${formatDuration(timeout)}.`, {
+                  cause: error,
+              })
+            : error;
     } finally {
         clearTimeout(deadlineTimer);
     }

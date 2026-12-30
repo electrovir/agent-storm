@@ -10,7 +10,6 @@ import {
     type Transaction,
     type TransactionOptions,
 } from '@prisma/driver-adapter-utils';
-import {randomUUID} from 'node:crypto';
 import {Worker} from 'node:worker_threads';
 import {defineShape, optionalShape} from 'object-shape-tester';
 import {tracePerfSpan} from './perf-trace.js';
@@ -116,20 +115,18 @@ export type SqliteWorkerResponse =
           errorMessage: string;
       };
 
+const sqlStatementPattern = /^\s*(\w+)/;
+const sqlTablePattern = /\b(?:from|into|update)\s+(?:[`"]?\w+[`"]?\.)?[`"]?(\w+)/i;
+
 /**
  * Names a query's span by its statement and table, like `sqlite SELECT Thread`, since full
  * statements are long and carry values.
  */
 function describeSql(sql: string) {
-    const statement = /^\s*(\w+)/.exec(sql)?.[1]?.toUpperCase() || '';
-    const table = /\b(?:from|into|update)\s+(?:[`"]?\w+[`"]?\.)?[`"]?(\w+)/i.exec(sql)?.[1] || '';
-    return [
-        'sqlite',
-        statement,
-        table,
-    ]
-        .filter(Boolean)
-        .join(' ');
+    const statement = sqlStatementPattern.exec(sql)?.[1]?.toUpperCase();
+    const table = sqlTablePattern.exec(sql)?.[1];
+    const prefix = statement ? `sqlite ${statement}` : 'sqlite';
+    return table ? `${prefix} ${table}` : prefix;
 }
 
 /**
@@ -170,13 +167,15 @@ export function createSqliteWorkerAdapter({
                 }
             >();
 
-            /**
-             * Set once the worker stops. Posting to a stopped worker is silently dropped, so a call
-             * made after that would otherwise never settle.
-             */
             const workerState: {
+                lastRequestId: bigint;
+                /**
+                 * Set once the worker stops. Posting to a stopped worker is silently dropped, so a
+                 * call made after that would otherwise never settle.
+                 */
                 exitError: Error | undefined;
             } = {
+                lastRequestId: 0n,
                 exitError: undefined,
             };
 
@@ -209,7 +208,7 @@ export function createSqliteWorkerAdapter({
                 if (workerState.exitError) {
                     return Promise.reject(workerState.exitError);
                 }
-                const id = randomUUID();
+                const id = `${++workerState.lastRequestId}`;
                 return tracePerfSpan(
                     () => {
                         const sql = params && 'query' in params ? params.query.sql : undefined;
@@ -218,17 +217,18 @@ export function createSqliteWorkerAdapter({
                     () => {
                         return new Promise<SqliteWorkerCalls[Method]['result']>(
                             (resolve, reject) => {
+                                /** Cloning can throw synchronously. Worker replies arrive asynchronously. */
+                                worker.postMessage({
+                                    id,
+                                    method,
+                                    params,
+                                } satisfies SqliteWorkerRequest<Method>);
                                 pendingCalls.set(id, {
                                     resolve: resolve satisfies (
                                         result: SqliteWorkerCalls[Method]['result'],
                                     ) => void as (result: unknown) => void,
                                     reject,
                                 });
-                                worker.postMessage({
-                                    id,
-                                    method,
-                                    params,
-                                } satisfies SqliteWorkerRequest<Method>);
                             },
                         );
                     },

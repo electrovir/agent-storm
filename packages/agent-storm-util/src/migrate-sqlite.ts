@@ -1,18 +1,22 @@
+// cspell:word freelist fullfsync
 import {assertWrap, check} from '@augment-vir/assert';
 import Database from 'better-sqlite3';
-import {getNowInIsoString} from 'date-vir';
+import {convertDuration, getNowInIsoString} from 'date-vir';
 import {mkdir, readdir, readFile, rm, stat} from 'node:fs/promises';
 import {basename, dirname, join} from 'node:path';
 import {Worker} from 'node:worker_threads';
 import {type sqliteWorkerDataShape} from './sqlite-worker-adapter.js';
 
-/** How many pre-migration backups of a database to keep. Older ones are deleted. */
-const keptBackupCount = 3;
+function toBackupLocation(databasePath: string) {
+    return {
+        backupsDir: join(dirname(databasePath), 'migration-backups'),
+        namePrefix: `${basename(databasePath)}.before-`,
+    };
+}
 
 /**
- * Copies the database into a `migration-backups` folder beside it, then deletes all but the newest
- * backups. Backup names start with the database's name and end with the first migration they
- * precede, whose timestamp prefix sorts them oldest first.
+ * Copies the database into a `migration-backups` folder beside it, named after the first migration
+ * the copy precedes.
  */
 async function backUpDatabase({
     database,
@@ -23,20 +27,57 @@ async function backUpDatabase({
     databasePath: string;
     nextMigrationName: string;
 }>) {
-    const backupsDir = join(dirname(databasePath), 'migration-backups');
-    const backupPrefix = `${basename(databasePath)}.before-`;
+    const {backupsDir, namePrefix} = toBackupLocation(databasePath);
     await mkdir(backupsDir, {
         recursive: true,
     });
-    await database.backup(join(backupsDir, `${backupPrefix}${nextMigrationName}.bak`));
-    const backupNames = (await readdir(backupsDir))
-        .filter((fileName) => fileName.startsWith(backupPrefix))
-        .toSorted();
+    await database.backup(join(backupsDir, `${namePrefix}${nextMigrationName}.bak`));
+}
+
+/**
+ * Deletes the database's backups in its `migration-backups` folder that are more than a few days
+ * old.
+ */
+async function deleteOldBackups(databasePath: string) {
+    const {backupsDir, namePrefix} = toBackupLocation(databasePath);
+    const oldestKeptTime =
+        Date.now() -
+        convertDuration(
+            {
+                days: 4,
+            },
+            {
+                milliseconds: true,
+            },
+        ).milliseconds;
     await Promise.all(
-        backupNames.slice(0, -keptBackupCount).map(async (fileName) => {
-            await rm(join(backupsDir, fileName));
-        }),
+        (await readdir(backupsDir).catch((): string[] => []))
+            .filter((fileName) => fileName.startsWith(namePrefix))
+            .map(async (fileName) => {
+                const path = join(backupsDir, fileName);
+                if ((await stat(path)).mtimeMs < oldestKeptTime) {
+                    await rm(path);
+                }
+            }),
     );
+}
+
+/**
+ * Whether every statement in a migration creates an index. Those can't lose data, so they skip the
+ * backup, which on a big database takes far longer than the index.
+ */
+function isIndexOnlyMigration(sql: string) {
+    return sql
+        .split('\n')
+        .filter((line) => !line.trimStart().startsWith('--'))
+        .join('\n')
+        .split(';')
+        .map((statement) => statement.trim())
+        .filter(Boolean)
+        .every((statement) => {
+            const words = statement.toUpperCase().split(/\s+/);
+            return words[0] === 'CREATE' && words[words[1] === 'UNIQUE' ? 2 : 1] === 'INDEX';
+        });
 }
 
 function countTableRows(database: Readonly<Database.Database>) {
@@ -64,11 +105,12 @@ function countTableRows(database: Readonly<Database.Database>) {
  * applied.
  *
  * Before applying any to an existing database, copies it into a `migration-backups` folder beside
- * it, keeping only the newest few copies. A migration that leaves fewer rows in a table that still
- * exists is rolled back and throws, because a schema change never means to delete data. A migration
- * that deletes rows on purpose can't run here. After applying any, runs `VACUUM`, since a migration
- * that redefines a table otherwise leaves the file as big as both copies. `onMigrating` runs before
- * that backup, so a caller can say why it's busy.
+ * it, unless they only create indexes. Every run deletes copies more than a few days old. A
+ * migration that leaves fewer rows in a table that still exists is rolled back and throws, because
+ * a schema change never means to delete data. A migration that deletes rows on purpose can't run
+ * here. After applying any that leave much of the file empty, runs `VACUUM`, since a migration that
+ * redefines a table otherwise leaves the file as big as both copies. `onMigrating` runs before that
+ * backup, so a caller can say why it's busy.
  *
  * Unlike `prisma migrate deploy`, this needs neither the Prisma CLI nor its schema engine, so it
  * works from a bundled app.
@@ -110,6 +152,8 @@ export async function applySqliteMigrations({
          * too.
          */
         database.pragma('journal_mode = WAL');
+        /** The query worker in `sqlite-worker.ts` explains why. */
+        database.pragma('fullfsync = ON');
         database.exec(
             'CREATE TABLE IF NOT EXISTS "_applied_migrations" ("name" TEXT NOT NULL PRIMARY KEY, "appliedAt" TEXT NOT NULL)',
         );
@@ -124,12 +168,15 @@ export async function applySqliteMigrations({
         const pending = migrations.filter((migration) => !appliedNames.includes(migration.name));
         if (isExistingDatabase && pending[0]) {
             onMigrating?.();
-            await backUpDatabase({
-                database,
-                databasePath,
-                nextMigrationName: pending[0].name,
-            });
+            if (!pending.every((migration) => isIndexOnlyMigration(migration.sql))) {
+                await backUpDatabase({
+                    database,
+                    databasePath,
+                    nextMigrationName: pending[0].name,
+                });
+            }
         }
+        await deleteOldBackups(databasePath);
         /**
          * SQLite ignores `PRAGMA foreign_keys` inside a transaction, so the `foreign_keys=OFF` that
          * Prisma writes around a redefined table does nothing there. With foreign keys on, that
@@ -162,7 +209,24 @@ export async function applySqliteMigrations({
                 recordMigration.run(migration.name, getNowInIsoString());
             })();
         });
-        if (pending.length) {
+        /**
+         * `VACUUM` rewrites the whole file, needing as much free disk again, so a migration that
+         * only adds an index to a big database shouldn't pay for it.
+         */
+        if (
+            pending.length &&
+            assertWrap.isNumber(
+                database.pragma('freelist_count', {
+                    simple: true,
+                }),
+            ) *
+                4 >
+                assertWrap.isNumber(
+                    database.pragma('page_count', {
+                        simple: true,
+                    }),
+                )
+        ) {
             database.exec('VACUUM');
         }
         return pending.map((migration) => migration.name);

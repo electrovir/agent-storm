@@ -1,6 +1,6 @@
 import {check, waitUntil} from '@augment-vir/assert';
 import {getObjectTypedEntries, getObjectTypedKeys, type ReadonlyDeep} from '@augment-vir/common';
-import {doesPathContain, readFileIfExists} from '@augment-vir/node';
+import {doesPathContain} from '@augment-vir/node';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {mkdir, rm, stat} from 'node:fs/promises';
 import {dirname, resolve} from 'node:path';
@@ -12,7 +12,7 @@ import {
     unknownShape,
     type Shape,
 } from 'object-shape-tester';
-import {hasErrorCode} from './paths.js';
+import {hasErrorCode, readFileOrUndefined} from './paths.js';
 import {userDataDir} from './user-data-paths.js';
 
 /**
@@ -96,7 +96,7 @@ const manualReviewSnapshot: {
  * @category Util
  */
 export async function readManualReviewFile(statePath: string) {
-    return parseManualReviewContents(await readFileIfExists(statePath));
+    return parseManualReviewContents(await readFileOrUndefined(statePath));
 }
 
 /**
@@ -105,7 +105,7 @@ export async function readManualReviewFile(statePath: string) {
  * @category Util
  */
 export async function readManualReviewFileSnapshot(statePath: string) {
-    const contents = await readFileIfExists(statePath);
+    const contents = await readFileOrUndefined(statePath);
     const previous = manualReviewSnapshot.last;
     if (previous?.statePath === statePath && previous.contents === contents) {
         return previous.file;

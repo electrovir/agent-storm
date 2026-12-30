@@ -1,3 +1,4 @@
+// cspell:word fullfsync
 /**
  * The worker side of `createSqliteWorkerAdapter`: runs each request against one better-sqlite3
  * connection and posts back its result. Given a `migrationsDir`, it applies those migrations for
@@ -32,10 +33,12 @@ async function serveQueries() {
         url: `file:${databasePath}`,
     }).connect();
     /**
-     * With WAL (set by `applySqliteMigrations`), this drops the disk sync on each commit. An OS
-     * crash can lose the newest commits but can't corrupt the database.
+     * With WAL (set by `applySqliteMigrations`), `synchronous = NORMAL` drops the disk sync on each
+     * commit, so an OS crash or power loss can lose the newest commits. Without `fullfsync` it can
+     * also corrupt the database on macOS: SQLite's plain `fsync()` there leaves writes in the
+     * drive's cache, which can reach the disk out of order.
      */
-    await adapter.executeScript('PRAGMA synchronous = NORMAL');
+    await adapter.executeScript('PRAGMA synchronous = NORMAL; PRAGMA fullfsync = ON');
     /** The native adapter runs standalone queries on the same connection as the open transaction. */
     const connectionQueue = new PromiseQueue();
     const transactions = new Map<
@@ -58,7 +61,7 @@ async function serveQueries() {
         run: (queryable: Readonly<SqlQueryable>) => Promise<Result>,
     ) {
         return transactionId == undefined
-            ? connectionQueue.add(async () => await run(adapter))
+            ? connectionQueue.add(() => run(adapter))
             : run(getTransaction(transactionId).transaction);
     }
 
@@ -80,16 +83,16 @@ async function serveQueries() {
             params: SqliteWorkerCalls[Method]['params'],
         ) => Promise<SqliteWorkerCalls[Method]['result']>;
     } = {
-        async [SqliteWorkerMethod.QueryRaw]({query, transactionId}) {
-            return await runQuery(transactionId, (queryable) => queryable.queryRaw(query));
+        [SqliteWorkerMethod.QueryRaw]({query, transactionId}) {
+            return runQuery(transactionId, (queryable) => queryable.queryRaw(query));
         },
-        async [SqliteWorkerMethod.ExecuteRaw]({query, transactionId}) {
-            return await runQuery(transactionId, (queryable) => queryable.executeRaw(query));
+        [SqliteWorkerMethod.ExecuteRaw]({query, transactionId}) {
+            return runQuery(transactionId, (queryable) => queryable.executeRaw(query));
         },
-        async [SqliteWorkerMethod.ExecuteScript]({script}) {
-            await connectionQueue.add(async () => await adapter.executeScript(script));
+        [SqliteWorkerMethod.ExecuteScript]({script}) {
+            return connectionQueue.add(async () => await adapter.executeScript(script));
         },
-        async [SqliteWorkerMethod.StartTransaction]({isolationLevel}) {
+        [SqliteWorkerMethod.StartTransaction]({isolationLevel}) {
             const started =
                 Promise.withResolvers<
                     SqliteWorkerCalls[SqliteWorkerMethod.StartTransaction]['result']
@@ -110,13 +113,13 @@ async function serveQueries() {
                     await finished.promise;
                 })
                 .catch(started.reject);
-            return await started.promise;
+            return started.promise;
         },
-        async [SqliteWorkerMethod.Commit]({transactionId}) {
-            await finishTransaction(transactionId, (transaction) => transaction.commit());
+        [SqliteWorkerMethod.Commit]({transactionId}) {
+            return finishTransaction(transactionId, (transaction) => transaction.commit());
         },
-        async [SqliteWorkerMethod.Rollback]({transactionId}) {
-            await finishTransaction(transactionId, async (transaction) => {
+        [SqliteWorkerMethod.Rollback]({transactionId}) {
+            return finishTransaction(transactionId, async (transaction) => {
                 /** Prisma calls `rollback()` directly after a failed `COMMIT`. */
                 try {
                     if (!transaction.options.usePhantomQuery) {
@@ -139,8 +142,8 @@ async function serveQueries() {
                 }
             });
         },
-        async [SqliteWorkerMethod.Dispose]() {
-            await adapter.dispose();
+        [SqliteWorkerMethod.Dispose]() {
+            return adapter.dispose();
         },
     };
 

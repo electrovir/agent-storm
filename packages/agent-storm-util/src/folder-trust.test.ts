@@ -3,7 +3,7 @@ import {describe, it} from '@augment-vir/test';
 import {mkdtempSync, rmSync} from 'node:fs';
 import {mkdir, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {join, parse, sep} from 'node:path';
 
 /** The data folder is read when the modules load, so it's set before they're imported. */
 const dataDir = mkdtempSync(join(tmpdir(), 'agent-storm-folder-trust-'));
@@ -66,6 +66,109 @@ describe(findTrustingFolder.name, () => {
                 folder: '/work/application',
                 trustedFolders,
             }),
+        );
+    });
+
+    it('uses the nearest saved parent and sees changes to the saved paths', async () => {
+        const workspace = join(dataDir, 'workspace');
+        const project = join(workspace, 'project');
+        const nestedFolder = join(project, 'src');
+        const cousin = join(dataDir, 'workspace-other');
+        await writeFile(
+            trustedFoldersPath,
+            JSON.stringify({
+                folders: [
+                    workspace,
+                    project,
+                ],
+            }),
+        );
+        const saved = await readFolderTrustLists();
+        const originalMatches = [
+            project,
+            nestedFolder,
+            cousin,
+        ].map((folder) => {
+            return findTrustingFolder({
+                folder,
+                trustedFolders: saved.folders,
+            });
+        });
+        await saveFolderTrust({
+            folder: project,
+            isTrusted: false,
+        });
+        const updated = await readFolderTrustLists();
+        assert.deepEquals(
+            {
+                originalMatches,
+                updatedMatch: findTrustingFolder({
+                    folder: nestedFolder,
+                    trustedFolders: updated.folders,
+                }),
+            },
+            {
+                originalMatches: [
+                    project,
+                    project,
+                    undefined,
+                ],
+                updatedMatch: workspace,
+            },
+        );
+    });
+
+    it('finds a saved filesystem root alongside more specific paths', async () => {
+        const {root} = parse(dataDir);
+        const project = join(dataDir, 'project');
+        await writeFile(
+            trustedFoldersPath,
+            JSON.stringify({
+                folders: [
+                    root,
+                    project,
+                ],
+            }),
+        );
+        const {folders} = await readFolderTrustLists();
+        assert.deepEquals(
+            [
+                root,
+                dataDir,
+                join(project, 'src'),
+            ].map((folder) => {
+                return findTrustingFolder({
+                    folder,
+                    trustedFolders: folders,
+                });
+            }),
+            [
+                root,
+                root,
+                project,
+            ],
+        );
+    });
+
+    it('keeps the saved spelling when an older path covers the folder', async () => {
+        const workspace = join(dataDir, 'workspace');
+        const olderPath = `${join(workspace, 'project')}${sep}..`;
+        await writeFile(
+            trustedFoldersPath,
+            JSON.stringify({
+                folders: [
+                    workspace,
+                    olderPath,
+                ],
+            }),
+        );
+        const {folders} = await readFolderTrustLists();
+        assert.strictEquals(
+            findTrustingFolder({
+                folder: join(workspace, 'project'),
+                trustedFolders: folders,
+            }),
+            olderPath,
         );
     });
 });

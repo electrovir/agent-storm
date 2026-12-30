@@ -1,4 +1,4 @@
-import {assert, assertWrap} from '@augment-vir/assert';
+import {assert, assertWrap, check} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {extractCommandStderr} from './git-command.js';
 import {runCommand} from './run-command.js';
@@ -53,19 +53,49 @@ describe(runCommand.name, () => {
         );
     });
 
-    it('kills a child that outlives its timeout', async () => {
-        await assert.throws(
+    it('says a killed child timed out instead of repeating its arguments and output', async () => {
+        const error = await assertWrap.throws(
             runCommand(
-                'sleep',
+                'sh',
                 [
-                    '5',
+                    '-c',
+                    'echo "partial output" >&2; exec sleep 5',
                 ],
                 {
                     timeout: {
-                        milliseconds: 100,
+                        milliseconds: 500,
                     },
                 },
             ),
+        );
+        assert.strictEquals(extractCommandStderr(error), "'sh' timed out after 500 milliseconds.");
+    });
+
+    it('keeps the captured output when it overflows the buffer', async () => {
+        const error = await assertWrap.throws(
+            runCommand(
+                'sh',
+                [
+                    '-c',
+                    'echo "too much output"; exec sleep 5',
+                ],
+                {
+                    maxBuffer: 3,
+                    timeout: {
+                        seconds: 5,
+                    },
+                },
+            ),
+        );
+        assert.deepEquals(
+            {
+                code: check.hasKey(error, 'code') && error.code,
+                stdout: check.hasKey(error, 'stdout') && error.stdout,
+            },
+            {
+                code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
+                stdout: 'too',
+            },
         );
     });
 

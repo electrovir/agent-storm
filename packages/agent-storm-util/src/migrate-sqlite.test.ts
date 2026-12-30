@@ -1,9 +1,10 @@
 // cspell:word freelist randomblob
 import {assert} from '@augment-vir/assert';
-import {awaitedForEach, getObjectTypedEntries} from '@augment-vir/common';
+import {getObjectTypedEntries} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import Database from 'better-sqlite3';
-import {mkdir, mkdtemp, readdir, rm, writeFile} from 'node:fs/promises';
+import {convertDuration} from 'date-vir';
+import {mkdir, mkdtemp, readdir, rm, utimes, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {applySqliteMigrations, applySqliteMigrationsInWorker} from './migrate-sqlite.js';
@@ -232,32 +233,62 @@ describe(applySqliteMigrations.name, () => {
         }
     });
 
-    it('keeps only the newest backups', async () => {
+    it('skips the backup when the migrations only create indexes', async () => {
+        const fixture = await createMigrationsFixture({
+            '1_init': 'CREATE TABLE "First" ("id" TEXT NOT NULL PRIMARY KEY, "label" TEXT);',
+        });
+        try {
+            await applySqliteMigrations(fixture);
+            await mkdir(join(fixture.migrationsDir, '2_index'));
+            await writeFile(
+                join(fixture.migrationsDir, '2_index', 'migration.sql'),
+                [
+                    '-- CreateIndex',
+                    'CREATE INDEX "First_label_idx" ON "First"("label") WHERE "label" = \'kept\';',
+                    'CREATE UNIQUE INDEX "First_id_label_key" ON "First"("id", "label");',
+                ].join('\n'),
+            );
+            assert.deepEquals(await applySqliteMigrations(fixture), [
+                '2_index',
+            ]);
+            assert.isFalse((await readdir(fixture.dir)).includes('migration-backups'));
+        } finally {
+            await rm(fixture.dir, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+
+    it('deletes backups more than a few days old', async () => {
         const fixture = await createMigrationsFixture({
             '1_init': 'CREATE TABLE "First" ("id" TEXT NOT NULL PRIMARY KEY);',
         });
         try {
             await applySqliteMigrations(fixture);
-            await awaitedForEach(
-                [
-                    '2_a',
-                    '3_b',
-                    '4_c',
-                    '5_d',
-                ],
-                async (name) => {
-                    await mkdir(join(fixture.migrationsDir, name));
-                    await writeFile(
-                        join(fixture.migrationsDir, name, 'migration.sql'),
-                        `CREATE TABLE "${name}" ("id" TEXT NOT NULL PRIMARY KEY);`,
-                    );
-                    await applySqliteMigrations(fixture);
-                },
-            );
-            assert.deepEquals(await readdir(join(fixture.dir, 'migration-backups')), [
-                'test.db.before-3_b.bak',
-                'test.db.before-4_c.bak',
-                'test.db.before-5_d.bak',
+            const backupsDir = join(fixture.dir, 'migration-backups');
+            await mkdir(backupsDir);
+            await writeFile(join(backupsDir, 'test.db.before-old.bak'), '');
+            await writeFile(join(backupsDir, 'test.db.before-recent.bak'), '');
+            await writeFile(join(backupsDir, 'other.db.before-old.bak'), '');
+            /** `utimes` takes a number as seconds. */
+            const oldTime =
+                (Date.now() -
+                    convertDuration(
+                        {
+                            days: 5,
+                        },
+                        {
+                            milliseconds: true,
+                        },
+                    ).milliseconds) /
+                1000;
+            await utimes(join(backupsDir, 'test.db.before-old.bak'), oldTime, oldTime);
+            await utimes(join(backupsDir, 'other.db.before-old.bak'), oldTime, oldTime);
+            await applySqliteMigrations(fixture);
+            assert.deepEquals((await readdir(backupsDir)).toSorted(), [
+                'other.db.before-old.bak',
+                'test.db.before-recent.bak',
             ]);
         } finally {
             await rm(fixture.dir, {
