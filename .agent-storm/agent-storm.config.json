@@ -1,5 +1,6 @@
 {
     "bots": {
+        "daily-usage-report": "../packages/scripts/src/daily-usage-report/daily-usage-report-bot.ts",
         "self-improvement": "../packages/scripts/src/self-improvement/self-improvement-bot.ts"
     }
 }

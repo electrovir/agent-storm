@@ -643,11 +643,13 @@ function sumDailyValues({
     });
 }
 
-const totalsByDaily = new WeakMap<DailyUsageEntries, Readonly<UsageTotals>>();
+type TotaledEntries = ReadonlyArray<Readonly<SelectFrom<DailyUsage, {totals: true}>>>;
 
-export function sumTotals(daily: DailyUsageEntries) {
-    const cachedTotals = getOrSetFromMap(totalsByDaily, daily, () => {
-        return daily.reduce<UsageTotals>(
+const totalsByEntries = new WeakMap<TotaledEntries, Readonly<UsageTotals>>();
+
+export function sumTotals(entries: TotaledEntries) {
+    const cachedTotals = getOrSetFromMap(totalsByEntries, entries, () => {
+        return entries.reduce<UsageTotals>(
             (sum, {totals}) => {
                 return {
                     inputTokens: sum.inputTokens + totals.inputTokens,

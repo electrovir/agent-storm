@@ -1,6 +1,7 @@
 // cspell:word ultrafast
 
 import {definePluginApi, ThreadOrigin} from '@agent-storm/common';
+import {createFullDateInUserTimezone, toSimpleDatePartString} from 'date-vir';
 import {defineShape, enumShape, nullableShape} from 'object-shape-tester';
 
 export const usagePluginId = 'usage';
@@ -47,6 +48,24 @@ export enum UsageAuthMethod {
     /** A subscription plan's login, such as claude.ai or ChatGPT. */
     Plan = 'plan',
     ApiKey = 'apiKey',
+}
+
+export const loginAuthMethodSuffixes: Readonly<Record<UsageAuthMethod, string>> = {
+    [UsageAuthMethod.Plan]: '(plan)',
+    [UsageAuthMethod.ApiKey]: '(API key)',
+};
+
+/** The label of an auth method the user hasn't named, such as `Claude login (plan)`. */
+export function formatLoginLabel({
+    providerName,
+    authMethod,
+}: Readonly<{providerName: string; authMethod: UsageAuthMethod}>) {
+    return `${providerName} login ${loginAuthMethodSuffixes[authMethod]}`;
+}
+
+/** The server's local day, as YYYY-MM-DD. */
+export function toLocalDay(epochMilliseconds: number) {
+    return toSimpleDatePartString(createFullDateInUserTimezone(epochMilliseconds));
 }
 
 /** A color an auth method or custom provider shows in, named as Vira's theme colors are. */

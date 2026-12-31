@@ -10,7 +10,7 @@ import {createUtcFullDate, toJsDate} from 'date-vir';
 import {mkdtemp, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
-import {UsageAuthMethod, UsageProvider, UsageSpeed} from '../usage-api.js';
+import {toLocalDay, UsageAuthMethod, UsageProvider, UsageSpeed} from '../usage-api.js';
 import {type UsageRecordInput} from '../usage-exports.js';
 import {type PrismaClient} from './generated/client.js';
 import {
@@ -20,7 +20,7 @@ import {
     speedPriceChangesAt,
 } from './model-prices.js';
 import {openUsageDatabase} from './usage-database.js';
-import {createUsageStore, toLocalDay, toLoginAuthMethodKey} from './usage-store.js';
+import {createUsageStore, toLoginAuthMethodKey} from './usage-store.js';
 
 const codexLoginPlanKey = toLoginAuthMethodKey({
     provider: UsageProvider.Codex,

@@ -12,12 +12,7 @@ import {
     omitObjectKeys,
     type SelectFrom,
 } from '@augment-vir/common';
-import {
-    createFullDateInUserTimezone,
-    getNowInUtcTimezone,
-    toSimpleDatePartString,
-    toUtcIsoString,
-} from 'date-vir';
+import {getNowInUtcTimezone, toUtcIsoString} from 'date-vir';
 import {
     assertValidShape,
     defineShape,
@@ -28,6 +23,7 @@ import {
 import {
     type AuthMethodInfo,
     type DailyUsage,
+    formatLoginLabel,
     isLoginAuthMethodKey,
     loginAuthMethodKeyPrefix,
     type ModelUsage,
@@ -35,6 +31,7 @@ import {
     planLimitPointShape,
     type PlanLimitWindow,
     planLimitWindowShape,
+    toLocalDay,
     UsageAuthMethod,
     type UsageGroup,
     UsageProvider,
@@ -128,21 +125,12 @@ export function toLoginAuthMethodKey({
     return `${loginAuthMethodKeyPrefix}${provider}:${authMethod}`;
 }
 
-const loginAuthMethodSuffixes: Readonly<Record<UsageAuthMethod, string>> = {
-    [UsageAuthMethod.Plan]: '(plan)',
-    [UsageAuthMethod.ApiKey]: '(API key)',
-};
-
 type KnownAuthMethodEntry = Readonly<
     SelectFrom<AuthMethodInfo, {key: true; provider: true; authMethod: true}> & {
         /** Unset for a provider's own login. */
         name: string | undefined;
     }
 >;
-
-export function toLocalDay(epochMilliseconds: number) {
-    return toSimpleDatePartString(createFullDateInUserTimezone(epochMilliseconds));
-}
 
 function toCustomProviderBaseUrls(
     rows: ReadonlyArray<
@@ -258,7 +246,10 @@ export function createUsageStore(prismaClient: PrismaClient) {
             key: row.key,
             label:
                 row.name ||
-                `${usageProviderLabels[provider]} login ${loginAuthMethodSuffixes[authMethod]}`,
+                formatLoginLabel({
+                    providerName: usageProviderLabels[provider],
+                    authMethod,
+                }),
             provider,
             authMethod,
             customProviderName: row.customProviderName || undefined,

@@ -29,6 +29,7 @@
         "@agent-storm/bot": "^0.15.0",
         "@agent-storm/common": "^0.15.0",
         "@agent-storm/core": "^0.15.0",
+        "@agent-storm/plugin-usage": "^0.15.0",
         "@agent-storm/server": "^0.15.0",
         "@augment-vir/assert": "^32.10.0",
         "@augment-vir/common": "^32.10.0",
