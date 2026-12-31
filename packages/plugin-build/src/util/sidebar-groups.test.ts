@@ -1,8 +1,17 @@
 import {folderInfoShape, PrStatus, SidebarSorting} from '@agent-storm/common';
 import {assert, assertWrap} from '@augment-vir/assert';
+import {type SelectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {convertDuration} from 'date-vir';
-import {AiProvider, RuntimeMode, ThreadOrigin, ThreadStatus, type Thread} from '../build-api.js';
+import {
+    AiProvider,
+    RuntimeMode,
+    ThreadOrigin,
+    ThreadStatus,
+    type SidebarThread,
+    type SidebarThreadId,
+    type Thread,
+} from '../build-api.js';
 import {arrangeRepoGroups, moveInManualOrder} from './sidebar-groups.js';
 import {groupThreadsByRepo, type ThreadRepoGroup} from './thread-timeline.js';
 
@@ -16,8 +25,8 @@ function createGroup({
     updatedAt: number;
 }>): ThreadRepoGroup {
     const path = `/repos/${name}`;
-    const thread: Thread = {
-        id: name,
+    const thread: Omit<Thread, 'id' | 'sidebarThreadId'> & SelectFrom<SidebarThread, {id: true}> = {
+        id: name satisfies string as SidebarThreadId,
         repoPath: path,
         cwd: path,
         worktreeBranch: null,
@@ -34,7 +43,7 @@ function createGroup({
         origin: ThreadOrigin.User,
         userMessageCount: 0,
         lastUserMessageAt: updatedAt,
-        createdAt: 0,
+        createdAt: updatedAt,
         updatedAt,
     };
     return {
@@ -368,7 +377,7 @@ describe(arrangeRepoGroups.name, () => {
                     ...newerMatch.threads,
                     {
                         ...assertWrap.isDefined(olderMatch.threads[0]),
-                        id: 'latest',
+                        id: 'latest' satisfies string as SidebarThreadId,
                         title: 'Update docs',
                         updatedAt: 3,
                     },
@@ -437,6 +446,77 @@ describe(arrangeRepoGroups.name, () => {
                 'gamma',
             ],
         ]);
+    });
+    it('searches threads by worktree folder name', () => {
+        const beta = assertWrap.isDefined(groups.find((group) => group.repo.name === 'beta'));
+        const baseThread = assertWrap.isDefined(beta.threads[0]);
+        const namedWorktreeThread = {
+            ...baseThread,
+            id: 'named-worktree' satisfies string as SidebarThreadId,
+            title: 'Refactor auth',
+            cwd: '/repos/beta-worktrees/clever-fox',
+            worktreeBranch: 'feat/auth-cleanup',
+        };
+        const otherWorktreeThread = {
+            ...baseThread,
+            id: 'other-worktree' satisfies string as SidebarThreadId,
+            title: 'Fix styles',
+            cwd: '/repos/beta-worktrees/quiet-owl',
+            worktreeBranch: 'fix/button-padding',
+        };
+        const searchGroups = [
+            {
+                ...beta,
+                threads: [
+                    baseThread,
+                    namedWorktreeThread,
+                    otherWorktreeThread,
+                ],
+            },
+        ];
+        const folderInfo = new Map([
+            [
+                namedWorktreeThread.cwd,
+                {
+                    ...folderInfoShape.default,
+                    path: namedWorktreeThread.cwd,
+                    name: 'clever-fox',
+                    parentRepoPath: beta.repo.path,
+                    branch: 'feat/auth-cleanup',
+                },
+            ],
+        ]);
+
+        function matchedThreadIds(searchQuery: string) {
+            return arrangeRepoGroups({
+                groups: searchGroups,
+                folderInfo,
+                repos: [],
+                sorting: SidebarSorting.Name,
+                onlyShowRecent: false,
+                showHidden: false,
+                searchQuery,
+            }).flatMap((group) => group.threads.map((thread) => thread.id));
+        }
+
+        assert.deepEquals(
+            [
+                matchedThreadIds('CLEVER-FOX'),
+                matchedThreadIds('quiet-owl'),
+                matchedThreadIds('auth-cleanup'),
+            ],
+            [
+                [
+                    'named-worktree' satisfies string as SidebarThreadId,
+                ],
+                [
+                    'other-worktree' satisfies string as SidebarThreadId,
+                ],
+                [
+                    'named-worktree' satisfies string as SidebarThreadId,
+                ],
+            ],
+        );
     });
     it('reruns a cached search when folder data changes', () => {
         function folderInfoWithPr(prNumber: number) {
@@ -558,7 +638,7 @@ describe(arrangeRepoGroups.name, () => {
         const threads = threadStatuses.map((prStatus) => {
             return {
                 ...assertWrap.isDefined(alpha.threads[0]),
-                id: `thread-${prStatus}`,
+                id: `thread-${prStatus}` satisfies string as SidebarThreadId,
                 cwd: `/worktrees/${prStatus}`,
             };
         });
@@ -612,15 +692,15 @@ describe(arrangeRepoGroups.name, () => {
                     {
                         name: 'alpha',
                         threadIds: [
-                            'alpha',
+                            'alpha' satisfies string as SidebarThreadId,
                         ],
                     },
                     {
                         name: 'beta',
                         threadIds: [
-                            `thread-${PrStatus.Merged}`,
-                            `thread-${PrStatus.ChecksFailed}`,
-                            `thread-${PrStatus.Approved}`,
+                            `thread-${PrStatus.Merged}` satisfies string as SidebarThreadId,
+                            `thread-${PrStatus.ChecksFailed}` satisfies string as SidebarThreadId,
+                            `thread-${PrStatus.Approved}` satisfies string as SidebarThreadId,
                         ],
                     },
                     {
@@ -630,7 +710,7 @@ describe(arrangeRepoGroups.name, () => {
                     {
                         name: 'gamma',
                         threadIds: [
-                            'gamma',
+                            'gamma' satisfies string as SidebarThreadId,
                         ],
                     },
                     {
@@ -660,8 +740,8 @@ describe(arrangeRepoGroups.name, () => {
                             betaThread,
                             {
                                 ...betaThread,
-                                id: 'newer',
-                                lastUserMessageAt: 2,
+                                id: 'newer' satisfies string as SidebarThreadId,
+                                createdAt: 2,
                             },
                         ],
                     },
@@ -675,13 +755,13 @@ describe(arrangeRepoGroups.name, () => {
             }).map((group) => group.threads.map((thread) => thread.id)),
             [
                 [
-                    'newer',
-                    'beta',
+                    'newer' satisfies string as SidebarThreadId,
+                    'beta' satisfies string as SidebarThreadId,
                 ],
             ],
         );
     });
-    it('counts side chat messages as activity in the thread holding them', () => {
+    it("counts messages in any of a thread's chats as activity in that thread", () => {
         const beta = assertWrap.isDefined(groups.find((group) => group.repo.name === 'beta'));
         const betaThread = assertWrap.isDefined(beta.threads[0]);
         const params = {
@@ -692,7 +772,7 @@ describe(arrangeRepoGroups.name, () => {
                     threads: [
                         {
                             ...betaThread,
-                            id: 'newer',
+                            id: 'newer' satisfies string as SidebarThreadId,
                             lastUserMessageAt: 2,
                         },
                         betaThread,
@@ -703,7 +783,7 @@ describe(arrangeRepoGroups.name, () => {
             repos: [],
             sorting: SidebarSorting.Activity,
             sortFolders: true,
-            sideChatMessageAt: new Map([
+            chatMessageAt: new Map([
                 [
                     betaThread.id,
                     4,
@@ -725,19 +805,19 @@ describe(arrangeRepoGroups.name, () => {
                     name: 'beta',
                     threadIds: [
                         betaThread.id,
-                        'newer',
+                        'newer' satisfies string as SidebarThreadId,
                     ],
                 },
                 {
                     name: 'gamma',
                     threadIds: [
-                        'gamma',
+                        'gamma' satisfies string as SidebarThreadId,
                     ],
                 },
                 {
                     name: 'alpha',
                     threadIds: [
-                        'alpha',
+                        'alpha' satisfies string as SidebarThreadId,
                     ],
                 },
             ],
@@ -756,7 +836,7 @@ describe(arrangeRepoGroups.name, () => {
         ].map((id) => {
             return {
                 ...assertWrap.isDefined(alpha.threads[0]),
-                id,
+                id: id satisfies string as SidebarThreadId,
             };
         });
         const alphaWithThreads = {
@@ -810,9 +890,9 @@ describe(arrangeRepoGroups.name, () => {
                     'hotel',
                 ],
                 alphaThreadIds: [
-                    'unlisted',
-                    'first',
-                    'second',
+                    'unlisted' satisfies string as SidebarThreadId,
+                    'first' satisfies string as SidebarThreadId,
+                    'second' satisfies string as SidebarThreadId,
                 ],
             },
         );

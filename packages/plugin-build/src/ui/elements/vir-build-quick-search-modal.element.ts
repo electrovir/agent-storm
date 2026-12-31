@@ -18,9 +18,10 @@ import {
     onDomCreated,
 } from 'element-vir';
 import {ViraInput, ViraModal, viraThemeByKeys} from 'vira';
-import {type Thread} from '../../build-api.js';
+import {type SidebarThread} from '../../build-api.js';
 import {renderHighlighted, splitSearchTerms} from '../../util/search-highlight.js';
 import {
+    findPathName,
     findWorktreeBranch,
     type ThreadRepo,
     type ThreadRepoGroup,
@@ -51,7 +52,7 @@ export const quickSearchShortcutAction = defineShortcutAction({
 /** A folder when `thread` is undefined. */
 type QuickSearchHit = Readonly<{
     repo: ThreadRepo;
-    thread: Readonly<Thread> | undefined;
+    thread: Readonly<SidebarThread> | undefined;
 }>;
 
 const hitsByGroupList = new WeakMap<
@@ -72,7 +73,7 @@ export const VirBuildQuickSearchModal = defineAppElement<{
     tagName: 'vir-build-quick-search-modal',
     events: {
         close: defineElementEvent<void>(),
-        threadSelect: defineElementEvent<Readonly<Thread>>(),
+        threadSelect: defineElementEvent<Readonly<SidebarThread>>(),
         /** The folder's path. */
         folderSelect: defineElementEvent<string>(),
     },
@@ -216,15 +217,21 @@ export const VirBuildQuickSearchModal = defineAppElement<{
             });
         }
 
-        function describeThread(thread: Readonly<Thread>, repo: ThreadRepo) {
-            const worktree =
-                thread.cwd === repo.path
-                    ? undefined
-                    : findWorktreeBranch({
-                          thread,
-                          folderInfo: folderInfo.get(thread.cwd),
-                      }) || folderInfo.get(thread.cwd)?.name;
-            return worktree ? `${repo.name} › ${worktree}` : repo.name;
+        function describeThread(thread: Readonly<SidebarThread>, repo: ThreadRepo) {
+            if (thread.cwd === repo.path) {
+                return repo.name;
+            }
+            const cwdFolderInfo = folderInfo.get(thread.cwd);
+            const worktreeBranch = findWorktreeBranch({
+                thread,
+                folderInfo: cwdFolderInfo,
+            });
+            const worktreeFolderName = cwdFolderInfo?.name || findPathName(thread.cwd);
+            const worktreeDetails =
+                worktreeBranch && worktreeFolderName && worktreeBranch !== worktreeFolderName
+                    ? `${worktreeFolderName} · ${worktreeBranch}`
+                    : worktreeBranch || worktreeFolderName;
+            return worktreeDetails ? `${repo.name} › ${worktreeDetails}` : repo.name;
         }
 
         return html`

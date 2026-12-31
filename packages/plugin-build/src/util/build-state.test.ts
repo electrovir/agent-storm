@@ -10,7 +10,14 @@ import {createFolderData, type AppContext} from '@agent-storm/core/frontend';
 import {assert} from '@augment-vir/assert';
 import {getObjectTypedEntries, removeNullishValues, type SelectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
-import {RuntimeMode, ThreadOrigin, threadShape, type buildApi} from '../build-api.js';
+import {
+    RuntimeMode,
+    ThreadOrigin,
+    threadShape,
+    type buildApi,
+    type ChatThreadId,
+    type SidebarThreadId,
+} from '../build-api.js';
 import {buildClient} from './build-client.js';
 import {buildMemory, toComposerDraftKey} from './build-memory.js';
 import {
@@ -20,13 +27,15 @@ import {
     findActiveThread,
     findBuildRedirect,
     findListedThread,
-    findStateThread,
+    findSidebarThread,
     findThreadRepos,
     loadThreads,
     openThreadDraft,
-    removeThread,
+    removeChat,
+    removeSidebarThread,
     startThreadSync,
-    storeThread,
+    storeChat,
+    storeSidebarThread,
 } from './build-state.js';
 
 const baseParams = {
@@ -145,9 +154,14 @@ describe(findActiveThread.name, () => {
         const state = createBuildState();
         const thread = {
             ...baseThread,
-            id: 'shared',
+            id: 'shared' satisfies string as ChatThreadId,
             title: 'Sidebar thread',
             origin: ThreadOrigin.User,
+        };
+        /** A sidebar thread whose id one of its chats shares. */
+        const sidebarEntry = {
+            ...thread,
+            id: 'shared' satisfies string as SidebarThreadId,
         };
         const sideChat = {
             ...thread,
@@ -163,19 +177,19 @@ describe(findActiveThread.name, () => {
             paneThread,
         ]);
         const fromPane = findActiveThread(state, thread.id);
-        state.sideChats.setValue([
+        state.chats.setValue([
             sideChat,
         ]);
         const fromSideChat = findActiveThread(state, thread.id);
-        const unloadedSidebar = findStateThread(state, thread.id);
+        const unloadedSidebar = findSidebarThread(state, sidebarEntry.id);
         state.threads.setValue([
             {
                 ...thread,
-                id: 'other',
+                id: 'other' satisfies string as SidebarThreadId,
             },
-            thread,
+            sidebarEntry,
             {
-                ...thread,
+                ...sidebarEntry,
                 title: 'Duplicate',
             },
         ]);
@@ -185,53 +199,55 @@ describe(findActiveThread.name, () => {
                 fromSideChat,
                 unloadedSidebar,
                 fromSidebar: findActiveThread(state, thread.id),
-                fromBuild: findStateThread(state, thread.id),
+                fromBuild: findSidebarThread(state, sidebarEntry.id),
             },
             {
                 fromPane: paneThread,
                 fromSideChat: sideChat,
                 unloadedSidebar: undefined,
-                fromSidebar: thread,
-                fromBuild: thread,
+                fromSidebar: sideChat,
+                fromBuild: sidebarEntry,
             },
         );
 
         const updated = {
-            ...thread,
-            title: 'Updated sidebar thread',
+            ...sideChat,
+            sidebarThreadId: sidebarEntry.id,
+            title: 'Updated side chat',
         };
-        storeThread(state, updated);
+        storeChat(state, updated);
         const afterUpdate = findActiveThread(state, thread.id);
-        removeThread(state, thread.id);
+        removeChat(state, thread.id);
         assert.deepEquals(
             {
                 afterUpdate,
                 afterRemove: findActiveThread(state, thread.id),
-                fromBuild: findStateThread(state, thread.id),
+                fromBuild: findSidebarThread(state, sidebarEntry.id),
             },
             {
                 afterUpdate: updated,
                 afterRemove: undefined,
-                fromBuild: undefined,
+                fromBuild: sidebarEntry,
             },
         );
     });
 });
 
-describe(storeThread.name, () => {
+describe(storeChat.name, () => {
     it('drops a thread that changed after it was archived', () => {
         const state = createBuildState();
+        const sidebarId = 'archiving' satisfies string as SidebarThreadId;
         const thread = {
             ...baseThread,
-            id: 'archiving',
+            id: 'archiving' satisfies string as ChatThreadId,
             origin: ThreadOrigin.User,
         };
-        storeThread(state, thread);
-        storeThread(state, {
+        storeChat(state, thread);
+        storeChat(state, {
             ...thread,
             archivedAt: 1,
         });
-        assert.isUndefined(findStateThread(state, thread.id));
+        assert.isUndefined(findSidebarThread(state, sidebarId));
     });
 });
 
@@ -239,7 +255,7 @@ describe(loadThreads.name, () => {
     it('shares concurrent list requests and keeps live updates and archives', async () => {
         const thread = {
             ...baseThread,
-            id: 'updated-thread',
+            id: 'updated-thread' satisfies string as SidebarThreadId,
             title: 'Old title',
             updatedAt: 1,
         };
@@ -250,11 +266,11 @@ describe(loadThreads.name, () => {
         };
         const archived = {
             ...thread,
-            id: 'archived-thread',
+            id: 'archived-thread' satisfies string as SidebarThreadId,
         };
         const unchanged = {
             ...thread,
-            id: 'unchanged-thread',
+            id: 'unchanged-thread' satisfies string as SidebarThreadId,
         };
         const state = createBuildState();
         await withThreadListResponse({
@@ -265,12 +281,12 @@ describe(loadThreads.name, () => {
                     archived,
                 ],
                 paneThreads: [],
-                sideChats: [],
+                chats: [],
             },
             async verify(readRequestCount) {
                 const loading = loadThreads(state);
-                storeThread(state, updated);
-                removeThread(state, archived.id);
+                storeSidebarThread(state, updated);
+                removeSidebarThread(state, archived.id);
                 const overlapping = loadThreads(state);
                 const redirectWhileLoading = findBuildRedirect({
                     state,
@@ -576,7 +592,7 @@ describe(startThreadSync.name, () => {
                 response: {
                     threads: [],
                     paneThreads: [],
-                    sideChats: [],
+                    chats: [],
                 },
                 async verify(readRequestCount) {
                     const stop = startThreadSync(state);

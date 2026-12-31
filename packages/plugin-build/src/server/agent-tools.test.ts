@@ -14,9 +14,12 @@ import {
     AiProvider,
     ApprovalDecision,
     type buildApi,
+    type ChatThreadId,
     type ProviderModel,
     ReasoningEffort,
     RuntimeMode,
+    type SidebarThread,
+    type SidebarThreadId,
     type Thread,
     ThreadItemKind,
     ThreadItemStatus,
@@ -31,7 +34,7 @@ import {
 } from './agent-tools.js';
 
 const baseThread: Thread = {
-    id: 'caller',
+    id: 'caller' satisfies string as ChatThreadId,
     repoPath: '/repos/example',
     cwd: '/repos/example',
     worktreeBranch: null,
@@ -66,7 +69,7 @@ const baseSession = {
 
 const otherThread: Thread = {
     ...baseThread,
-    id: 'other',
+    id: 'other' satisfies string as ChatThreadId,
     runtimeMode: RuntimeMode.FullAccess,
 };
 
@@ -87,6 +90,71 @@ function createModel({
     };
 }
 
+/** For a chat outside the sidebar, whose own id stands in for a sidebar thread's. */
+function toSidebarThreadId(id: string) {
+    return id satisfies string as SidebarThreadId;
+}
+
+const sidebarThread: SidebarThread = {
+    id: 'sidebar-1' satisfies string as SidebarThreadId,
+    repoPath: baseThread.repoPath,
+    cwd: '/repos/example-worktree',
+    worktreeBranch: 'example-worktree',
+    title: 'Fix login',
+    isPriority: false,
+    ownerUserId: null,
+    createdAt: 0,
+    updatedAt: 0,
+    archivedAt: undefined,
+};
+
+const firstTab: Thread = {
+    ...baseThread,
+    id: 'first-tab' satisfies string as ChatThreadId,
+    sidebarThreadId: sidebarThread.id,
+    title: 'AI Chat',
+    cwd: sidebarThread.cwd,
+    worktreeBranch: sidebarThread.worktreeBranch,
+};
+
+/** A later tab, which has no `worktreeBranch` of its own. */
+const laterTab: Thread = {
+    ...firstTab,
+    id: 'later-tab' satisfies string as ChatThreadId,
+    title: 'Helper Tab',
+    worktreeBranch: undefined,
+};
+
+/** A context holding `sidebarThread`, whose id none of its chats share. */
+function createSidebarContext(chats: ReadonlyArray<Thread>) {
+    const testContext = createTestContext(chats);
+    return {
+        ...testContext,
+        context: {
+            ...testContext.context,
+            calls: {
+                ...testContext.context.calls,
+                listThreads() {
+                    return {
+                        threads: [
+                            sidebarThread,
+                        ],
+                        chats: [
+                            ...chats,
+                        ],
+                        paneThreads: [],
+                    };
+                },
+            },
+            findSidebarThreadIfExists(sidebarThreadId: string) {
+                return Promise.resolve(
+                    sidebarThreadId === sidebarThread.id ? sidebarThread : undefined,
+                );
+            },
+        } satisfies AgentToolContext,
+    };
+}
+
 /** A context whose calls record their requests, with every after-turn action held for the test. */
 function createTestContext(
     threads: ReadonlyArray<Thread> = [
@@ -98,15 +166,40 @@ function createTestContext(
     const afterTurnActions: (() => Promise<void>)[] = [];
     const calls: Partial<PluginCallHandlers<typeof buildApi>> = {
         listThreads() {
+            const sidebarThreads = threads
+                .filter((thread) => !thread.sidebarThreadId)
+                .map((thread) => {
+                    return {
+                        id: toSidebarThreadId(thread.id),
+                        repoPath: thread.repoPath,
+                        cwd: thread.cwd,
+                        worktreeBranch: thread.worktreeBranch,
+                        title: thread.title,
+                        isPriority: thread.isPriority,
+                        ownerUserId: thread.ownerUserId,
+                        createdAt: thread.createdAt,
+                        updatedAt: thread.updatedAt,
+                        archivedAt: thread.archivedAt,
+                    };
+                });
             return {
-                threads: threads.filter((thread) => !thread.parentThreadId),
-                sideChats: threads.filter((thread) => !!thread.parentThreadId),
+                threads: sidebarThreads,
+                chats: threads.map((thread) => {
+                    return {
+                        ...thread,
+                        sidebarThreadId: thread.sidebarThreadId || toSidebarThreadId(thread.id),
+                    };
+                }),
                 paneThreads: [],
             };
         },
         readThread({threadId}) {
+            const found = assertWrap.isDefined(threads.find(({id}) => id === threadId));
             return {
-                thread: assertWrap.isDefined(threads.find(({id}) => id === threadId)),
+                thread: {
+                    ...found,
+                    sidebarThreadId: found.sidebarThreadId || toSidebarThreadId(found.id),
+                },
                 items: [],
                 requests: [],
                 hasEarlierItems: false,
@@ -131,6 +224,15 @@ function createTestContext(
                 ok: true,
             };
         },
+        archiveSidebarThread(request) {
+            requests.push({
+                call: 'archiveSidebarThread',
+                request,
+            });
+            return {
+                ok: true,
+            };
+        },
         createThread(request) {
             requests.push({
                 call: 'createThread',
@@ -139,7 +241,7 @@ function createTestContext(
             return {
                 thread: {
                     ...baseThread,
-                    id: 'created',
+                    id: 'created' satisfies string as ChatThreadId,
                     cwd: '/repos/created-worktree',
                     worktreeBranch: request.branchName || 'created-worktree',
                 },
@@ -192,6 +294,27 @@ function createTestContext(
                 },
             };
         },
+        renameThread(request) {
+            requests.push({
+                call: 'renameThread',
+                request,
+            });
+            return {
+                thread: baseThread,
+            };
+        },
+        renameSidebarThread(request) {
+            requests.push({
+                call: 'renameSidebarThread',
+                request,
+            });
+            return {
+                sidebarThread: {
+                    ...sidebarThread,
+                    title: request.title,
+                },
+            };
+        },
         sendMessage(request) {
             requests.push({
                 call: 'sendMessage',
@@ -206,8 +329,14 @@ function createTestContext(
         calls: calls satisfies Partial<PluginCallHandlers<typeof buildApi>> as PluginCallHandlers<
             typeof buildApi
         >,
-        findThread(threadId) {
-            return Promise.resolve(assertWrap.isDefined(threads.find(({id}) => id === threadId)));
+        async findThread(threadId) {
+            return await Promise.resolve(
+                assertWrap.isDefined(threads.find(({id}) => id === threadId)),
+            );
+        },
+        async findSidebarThreadIfExists(sidebarThreadId) {
+            const {threads: sidebarThreads} = await assertWrap.isDefined(calls.listThreads)({});
+            return sidebarThreads.find(({id}) => id === sidebarThreadId);
         },
         isThreadActive(threadId) {
             return Promise.resolve(threads.some(({id}) => id === threadId));
@@ -267,9 +396,9 @@ function createTestContext(
             });
             return Promise.resolve(request.path);
         },
-        showSideChat(request) {
+        showChatTab(request) {
             requests.push({
-                call: 'showSideChat',
+                call: 'showChatTab',
                 request,
             });
         },
@@ -516,7 +645,7 @@ describe('create_thread', () => {
                     isOpenWorktreeSkillUsed: false,
                     branchName: undefined,
                     isStartAwaited: true,
-                    parentThreadId: undefined,
+                    sidebarThreadId: undefined,
                     isSidebarThread: true,
                 },
             },
@@ -554,7 +683,7 @@ describe('create_thread', () => {
                     isOpenWorktreeSkillUsed: false,
                     branchName: undefined,
                     isStartAwaited: true,
-                    parentThreadId: undefined,
+                    sidebarThreadId: undefined,
                     isSidebarThread: true,
                 },
             },
@@ -594,15 +723,15 @@ describe('create_thread', () => {
                     isOpenWorktreeSkillUsed: false,
                     branchName: undefined,
                     isStartAwaited: true,
-                    parentThreadId: otherThread.id,
+                    sidebarThreadId: toSidebarThreadId(otherThread.id),
                     isSidebarThread: false,
                 },
             },
             {
-                call: 'showSideChat',
+                call: 'showChatTab',
                 request: {
                     threadId: 'created',
-                    parentThreadId: otherThread.id,
+                    sidebarThreadId: toSidebarThreadId(otherThread.id),
                 },
             },
         ]);
@@ -653,15 +782,15 @@ describe('create_thread', () => {
                     isOpenWorktreeSkillUsed: false,
                     branchName: undefined,
                     isStartAwaited: true,
-                    parentThreadId: worktreeCaller.id,
+                    sidebarThreadId: worktreeCaller.id,
                     isSidebarThread: false,
                 },
             },
             {
-                call: 'showSideChat',
+                call: 'showChatTab',
                 request: {
                     threadId: 'created',
-                    parentThreadId: worktreeCaller.id,
+                    sidebarThreadId: worktreeCaller.id,
                 },
             },
         ]);
@@ -713,7 +842,7 @@ describe('create_thread', () => {
                     isOpenWorktreeSkillUsed: false,
                     branchName: undefined,
                     isStartAwaited: true,
-                    parentThreadId: undefined,
+                    sidebarThreadId: undefined,
                     isSidebarThread: true,
                 },
             },
@@ -803,7 +932,7 @@ describe('configure_thread', () => {
         const {context, requests} = createTestContext([
             {
                 ...baseThread,
-                parentThreadId: otherThread.id,
+                sidebarThreadId: toSidebarThreadId(otherThread.id),
             },
             otherThread,
         ]);
@@ -818,7 +947,7 @@ describe('configure_thread', () => {
             {
                 call: 'moveToExistingWorktree',
                 request: {
-                    threadId: otherThread.id,
+                    threadId: baseThread.id,
                     folder: '/repos/example/feature',
                 },
             },
@@ -909,7 +1038,8 @@ describe('list_threads', () => {
         });
         assert.deepEquals(
             assertWrap.isArray(assertWrap.hasKey(result, 'threads').threads).map((thread) => {
-                return assertWrap.hasKey(thread, 'authMethodName').authMethodName;
+                const tabs = assertWrap.isArray(assertWrap.hasKey(thread, 'aiChatTabs').aiChatTabs);
+                return assertWrap.hasKey(tabs[0], 'authMethodName').authMethodName;
             }),
             [
                 '',
@@ -921,8 +1051,8 @@ describe('list_threads', () => {
     it('nests active AI Chat tabs under their parent threads', async () => {
         const childTab: Thread = {
             ...baseThread,
-            id: 'side-chat-1',
-            parentThreadId: otherThread.id,
+            id: 'side-chat-1' satisfies string as ChatThreadId,
+            sidebarThreadId: toSidebarThreadId(otherThread.id),
             origin: ThreadOrigin.SideChat,
             title: 'Review Tab',
             provider: AiProvider.Codex,
@@ -932,8 +1062,8 @@ describe('list_threads', () => {
         };
         const orphanedTab: Thread = {
             ...childTab,
-            id: 'orphaned-tab',
-            parentThreadId: 'archived-parent',
+            id: 'orphaned-tab' satisfies string as ChatThreadId,
+            sidebarThreadId: 'archived-parent' satisfies string as SidebarThreadId,
         };
         const {context} = createTestContext([
             baseThread,
@@ -959,7 +1089,7 @@ describe('list_threads', () => {
                         return selectFrom(
                             assertWrap.hasKeys(tab, [
                                 'id',
-                                'parentThreadId',
+                                'sidebarThreadId',
                                 'title',
                                 'status',
                                 'provider',
@@ -968,7 +1098,7 @@ describe('list_threads', () => {
                             ]),
                             {
                                 id: true,
-                                parentThreadId: true,
+                                sidebarThreadId: true,
                                 title: true,
                                 status: true,
                                 provider: true,
@@ -982,14 +1112,33 @@ describe('list_threads', () => {
             [
                 {
                     id: baseThread.id,
-                    aiChatTabs: [],
+                    aiChatTabs: [
+                        {
+                            id: baseThread.id,
+                            sidebarThreadId: toSidebarThreadId(baseThread.id),
+                            title: baseThread.title,
+                            status: baseThread.status,
+                            provider: baseThread.provider,
+                            model: baseThread.model,
+                            authMethodName: '',
+                        },
+                    ],
                 },
                 {
                     id: otherThread.id,
                     aiChatTabs: [
                         {
+                            id: otherThread.id,
+                            sidebarThreadId: toSidebarThreadId(otherThread.id),
+                            title: otherThread.title,
+                            status: otherThread.status,
+                            provider: otherThread.provider,
+                            model: otherThread.model,
+                            authMethodName: '',
+                        },
+                        {
                             id: childTab.id,
-                            parentThreadId: otherThread.id,
+                            sidebarThreadId: toSidebarThreadId(otherThread.id),
                             title: 'Review Tab',
                             status: ThreadStatus.Idle,
                             provider: AiProvider.Codex,
@@ -1006,8 +1155,8 @@ describe('list_threads', () => {
 describe('read_thread', () => {
     const childTab: Thread = {
         ...baseThread,
-        id: 'side-chat-1',
-        parentThreadId: otherThread.id,
+        id: 'side-chat-1' satisfies string as ChatThreadId,
+        sidebarThreadId: toSidebarThreadId(otherThread.id),
         origin: ThreadOrigin.SideChat,
         title: 'Helper Tab',
         status: ThreadStatus.Idle,
@@ -1020,8 +1169,8 @@ describe('read_thread', () => {
             childTab,
             {
                 ...childTab,
-                id: 'caller-tab',
-                parentThreadId: baseThread.id,
+                id: 'caller-tab' satisfies string as ChatThreadId,
+                sidebarThreadId: toSidebarThreadId(baseThread.id),
             },
         ]);
         const result = await runTool({
@@ -1036,12 +1185,12 @@ describe('read_thread', () => {
                 return selectFrom(
                     assertWrap.hasKeys(tab, [
                         'id',
-                        'parentThreadId',
+                        'sidebarThreadId',
                         'title',
                     ]),
                     {
                         id: true,
-                        parentThreadId: true,
+                        sidebarThreadId: true,
                         title: true,
                     },
                 );
@@ -1049,7 +1198,7 @@ describe('read_thread', () => {
             [
                 {
                     id: childTab.id,
-                    parentThreadId: otherThread.id,
+                    sidebarThreadId: toSidebarThreadId(otherThread.id),
                     title: 'Helper Tab',
                 },
             ],
@@ -1099,22 +1248,24 @@ describe('read_thread', () => {
         });
         const thread = assertWrap.hasKeys(assertWrap.hasKey(result, 'thread').thread, [
             'id',
-            'parentThreadId',
+            'sidebarThreadId',
             'title',
         ]);
         assert.deepEquals(
             {
                 id: thread.id,
-                parentThreadId: thread.parentThreadId,
+                sidebarThreadId: thread.sidebarThreadId,
                 title: thread.title,
-                aiChatTabs: assertWrap.hasKey(result, 'aiChatTabs').aiChatTabs,
+                siblingTabIds: assertWrap
+                    .isArray(assertWrap.hasKey(result, 'aiChatTabs').aiChatTabs)
+                    .map((tab) => assertWrap.hasKey(tab, 'id').id),
                 items: assertWrap.hasKey(result, 'items').items,
             },
             {
                 id: childTab.id,
-                parentThreadId: otherThread.id,
+                sidebarThreadId: toSidebarThreadId(otherThread.id),
                 title: 'Helper Tab',
-                aiChatTabs: [],
+                siblingTabIds: [otherThread.id],
                 items: [
                     {
                         kind: ThreadItemKind.AssistantMessage,
@@ -1185,6 +1336,40 @@ describe('send_to_thread', () => {
         ]);
     });
 
+    it("sends a sidebar thread's message to its tab that waits on the user", async () => {
+        const {context, requests} = createSidebarContext([
+            baseThread,
+            {
+                ...firstTab,
+                runtimeMode: baseThread.runtimeMode,
+                updatedAt: 2,
+            },
+            {
+                ...laterTab,
+                runtimeMode: baseThread.runtimeMode,
+                status: ThreadStatus.NeedsApproval,
+                updatedAt: 1,
+            },
+        ]);
+        await runTool({
+            name: 'send_to_thread',
+            input: {
+                threadId: sidebarThread.id,
+                text: 'Hello.',
+            },
+            context,
+        });
+        assert.deepEquals(requests, [
+            {
+                call: 'sendMessage',
+                request: {
+                    threadId: laterTab.id,
+                    text: 'From thread caller, "Caller", which send_to_thread reaches.\n\nHello.',
+                },
+            },
+        ]);
+    });
+
     it('refuses the calling thread', async () => {
         const {context} = createTestContext();
         await assert.throws(
@@ -1205,8 +1390,8 @@ describe('send_to_thread', () => {
     it('sends a message to a nested AI Chat tab by its id', async () => {
         const childTab: Thread = {
             ...baseThread,
-            id: 'side-chat-1',
-            parentThreadId: otherThread.id,
+            id: 'side-chat-1' satisfies string as ChatThreadId,
+            sidebarThreadId: toSidebarThreadId(otherThread.id),
             origin: ThreadOrigin.SideChat,
             title: 'Helper Tab',
         };
@@ -1341,8 +1526,8 @@ describe('interrupt_thread', () => {
     it('interrupts a nested AI Chat tab by its id', async () => {
         const childTab: Thread = {
             ...baseThread,
-            id: 'side-chat-1',
-            parentThreadId: otherThread.id,
+            id: 'side-chat-1' satisfies string as ChatThreadId,
+            sidebarThreadId: toSidebarThreadId(otherThread.id),
             origin: ThreadOrigin.SideChat,
             title: 'Helper Tab',
         };
@@ -1858,6 +2043,7 @@ describe('move_to_worktree', () => {
                             call: 'renamePlaceholderBranch',
                             request: {
                                 threadId: skillThread.id,
+                                sidebarThreadId: undefined,
                                 branch: 'eng-12-fix-login',
                             },
                         },
@@ -2088,7 +2274,150 @@ const worktreeThread: Thread = {
     worktreeBranch: 'example-worktree',
 };
 
+describe('rename_thread', () => {
+    it("renames this thread's sidebar thread, and another tab's id only that tab", async () => {
+        const {context, requests} = createSidebarContext([
+            {
+                ...baseThread,
+                sidebarThreadId: sidebarThread.id,
+            },
+            laterTab,
+        ]);
+        await runTool({
+            name: 'rename_thread',
+            input: {
+                title: 'Fix sign in',
+            },
+            context,
+        });
+        await runTool({
+            name: 'rename_thread',
+            input: {
+                threadId: sidebarThread.id,
+                title: 'Fix sign out',
+            },
+            context,
+        });
+        await runTool({
+            name: 'rename_thread',
+            input: {
+                threadId: laterTab.id,
+                title: 'Reviewer',
+            },
+            context: {
+                ...context,
+                findThread() {
+                    return Promise.resolve(laterTab);
+                },
+            },
+        });
+        assert.deepEquals(requests, [
+            {
+                call: 'renameSidebarThread',
+                request: {
+                    sidebarThreadId: sidebarThread.id,
+                    title: 'Fix sign in',
+                },
+            },
+            {
+                call: 'renameSidebarThread',
+                request: {
+                    sidebarThreadId: sidebarThread.id,
+                    title: 'Fix sign out',
+                },
+            },
+            {
+                call: 'renameThread',
+                request: {
+                    threadId: laterTab.id,
+                    title: 'Reviewer',
+                },
+            },
+        ]);
+    });
+});
+
 describe('archive_thread', () => {
+    it("checks the mode of every chat in a sidebar thread it's asked to archive", async () => {
+        const {context, requests} = createSidebarContext([
+            baseThread,
+            {
+                ...firstTab,
+                runtimeMode: baseThread.runtimeMode,
+            },
+            {
+                ...laterTab,
+                runtimeMode: RuntimeMode.FullAccess,
+            },
+        ]);
+        await assert.throws(
+            runTool({
+                name: 'archive_thread',
+                input: {
+                    threadId: sidebarThread.id,
+                },
+                context,
+            }),
+            {
+                matchMessage: 'asks the user less',
+            },
+        );
+        assert.isEmpty(requests);
+    });
+
+    it("waits for the turn to end when given the caller's own sidebar thread id", async () => {
+        const {context, requests, afterTurnActions} = createSidebarContext([
+            {
+                ...baseThread,
+                sidebarThreadId: sidebarThread.id,
+            },
+        ]);
+        await runTool({
+            name: 'archive_thread',
+            input: {
+                threadId: sidebarThread.id,
+            },
+            context,
+        });
+        assert.deepEquals(
+            {
+                requests,
+                afterTurnActionCount: afterTurnActions.length,
+            },
+            {
+                requests: [],
+                afterTurnActionCount: 1,
+            },
+        );
+    });
+
+    it("deletes the sidebar thread's worktree when asked from a later tab", async () => {
+        const {context, requests} = createSidebarContext([
+            baseThread,
+            {
+                ...laterTab,
+                runtimeMode: baseThread.runtimeMode,
+            },
+        ]);
+        await runTool({
+            name: 'archive_thread',
+            input: {
+                threadId: laterTab.id,
+                deleteWorktree: true,
+            },
+            context,
+        });
+        assert.deepEquals(requests, [
+            {
+                call: 'archiveSidebarThread',
+                request: {
+                    sidebarThreadId: sidebarThread.id,
+                    deleteWorktree: true,
+                },
+            },
+        ]);
+    });
+
     it('archives this thread with its worktree only once the turn ends', async () => {
         const {context, requests, afterTurnActions} = createTestContext([
             worktreeThread,
@@ -2112,9 +2441,9 @@ describe('archive_thread', () => {
                 callsDuringTurn: [],
                 requestsAfterTurn: [
                     {
-                        call: 'archiveThread',
+                        call: 'archiveSidebarThread',
                         request: {
-                            threadId: worktreeThread.id,
+                            sidebarThreadId: worktreeThread.id,
                             deleteWorktree: true,
                         },
                     },

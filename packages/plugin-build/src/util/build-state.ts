@@ -1,5 +1,5 @@
 // cspell:words unpushed
-import {PrStatus, sidebarThreadOrigins, type PluginCallResponse} from '@agent-storm/common';
+import {PrStatus, type PluginCallResponse} from '@agent-storm/common';
 import {type AppContext} from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {extractErrorMessage, filterMap, type SelectFrom} from '@augment-vir/common';
@@ -7,8 +7,9 @@ import {Observable} from 'element-vir';
 import {
     buildPluginId,
     RuntimeMode,
-    ThreadOrigin,
     type buildApi,
+    type SidebarThread,
+    type SidebarThreadId,
     type Thread,
 } from '../build-api.js';
 import {buildClient} from './build-client.js';
@@ -35,7 +36,7 @@ export function createBuildState() {
     return {
         collapsedRepoPaths,
         /** Active sidebar threads. Live updates can fill this before the first full list loads. */
-        threads: new Observable<ReadonlyArray<Readonly<Thread>> | undefined>({
+        threads: new Observable<ReadonlyArray<Readonly<SidebarThread>> | undefined>({
             defaultValue: undefined,
             /** The default comparison walks unchanged thread objects even when they are shared. */
             equalityCheck: check.deepEquals,
@@ -43,15 +44,12 @@ export function createBuildState() {
         hasLoadedInitialThreads: new Observable<boolean>({
             defaultValue: false,
         }),
-        /** Every `ThreadOrigin.SideChat` thread that isn't archived. */
-        sideChats: new Observable<ReadonlyArray<Readonly<Thread>>>({
+        /** Every active AI chat belonging to a sidebar thread. */
+        chats: new Observable<ReadonlyArray<Readonly<Thread>>>({
             defaultValue: [],
             equalityCheck: check.deepEquals,
         }),
-        /**
-         * Every thread that isn't archived and isn't a `User` or side chat thread. Other plugins
-         * show these, so only their AI Chat tab icons read them.
-         */
+        /** Every active standalone chat not belonging to a sidebar thread. */
         paneThreads: new Observable<ReadonlyArray<Readonly<Thread>>>({
             defaultValue: [],
             equalityCheck: check.deepEquals,
@@ -69,7 +67,7 @@ export function createBuildState() {
          * The open thread the user marked unread. Its chat leaves it unread until the chat goes out
          * of view or another thread is opened.
          */
-        markedUnreadThreadId: new Observable<string | undefined>({
+        markedUnreadThreadId: new Observable<SidebarThread['id'] | undefined>({
             defaultValue: undefined,
         }),
     };
@@ -77,10 +75,7 @@ export function createBuildState() {
 
 export type BuildState = ReturnType<typeof createBuildState>;
 
-export type ActiveThreadLists = SelectFrom<
-    BuildState,
-    {threads: true; sideChats: true; paneThreads: true}
->;
+export type ActiveThreadLists = SelectFrom<BuildState, {chats: true; paneThreads: true}>;
 
 /** The Build activity's state. Undefined while the plugin is off. */
 export function findBuildState({
@@ -185,13 +180,13 @@ export async function confirmThreadArchive({
     thread,
 }: Readonly<{
     context: SelectFrom<AppContext, {activityStates: true; folderData: true}>;
-    thread: Readonly<Thread>;
+    thread: Readonly<SidebarThread>;
 }>) {
     if (!context.folderData.value.live) {
         await context.folderData.refresh();
     }
     const folderInfo = context.folderData.value.folderInfo.get(thread.cwd);
-    /** Mirrors the server's `archiveThread`, which keeps a worktree another thread works in. */
+    /** Mirrors the server's `archiveSidebarThread`, which keeps a worktree another thread works in. */
     const isWorktreeShared = !!findBuildState(context)?.threads.value?.some((other) => {
         return other.id !== thread.id && other.cwd === thread.cwd;
     });
@@ -233,20 +228,20 @@ const pendingThreadLoads = new WeakMap<
     }>
 >();
 
-function mergeThreadChanges({
+function mergeThreadChanges<Entry extends Readonly<{id: string}>>({
     snapshot,
     current,
     changedThreadIds,
 }: Readonly<{
-    snapshot: ReadonlyArray<Readonly<Thread>>;
-    current: ReadonlyArray<Readonly<Thread>>;
+    snapshot: ReadonlyArray<Entry>;
+    current: ReadonlyArray<Entry>;
     changedThreadIds: ReadonlySet<string>;
 }>) {
     if (!changedThreadIds.size) {
         return snapshot;
     }
-    const changedThreads: Readonly<Thread>[] = [];
-    const changedById = new Map<Thread['id'], Readonly<Thread>>();
+    const changedThreads: Entry[] = [];
+    const changedById = new Map<string, Entry>();
     current.forEach((thread) => {
         if (changedThreadIds.has(thread.id)) {
             changedThreads.push(thread);
@@ -289,7 +284,7 @@ export function loadThreads(state: Readonly<BuildState>) {
 
     async function readSnapshot() {
         try {
-            const {threads, sideChats, paneThreads} = await buildClient.call('listThreads', {});
+            const {threads, chats, paneThreads} = await buildClient.call('listThreads', {});
             if (pendingThreadLoads.get(state)?.changedThreadIds !== changedThreadIds) {
                 return;
             }
@@ -300,10 +295,10 @@ export function loadThreads(state: Readonly<BuildState>) {
                     changedThreadIds,
                 }),
             );
-            state.sideChats.setValue(
+            state.chats.setValue(
                 mergeThreadChanges({
-                    snapshot: sideChats,
-                    current: state.sideChats.value,
+                    snapshot: chats,
+                    current: state.chats.value,
                     changedThreadIds,
                 }),
             );
@@ -328,39 +323,46 @@ export function loadThreads(state: Readonly<BuildState>) {
     }
 }
 
+/** Adds or replaces one sidebar thread in the state's list. */
+export function storeSidebarThread(
+    state: Readonly<BuildState>,
+    sidebarThread: Readonly<SidebarThread>,
+) {
+    if (sidebarThread.archivedAt != undefined) {
+        removeSidebarThread(state, sidebarThread.id);
+        return;
+    }
+    pendingThreadLoads.get(state)?.changedThreadIds.add(sidebarThread.id);
+    state.threads.setValue(upsertThread(state.threads.value || [], sidebarThread));
+}
+
 /**
- * Adds or replaces one thread in the state's list, such as one a call just returned. An archived
- * thread is dropped instead, since the server keeps changing a thread while it stops it after
- * archiving.
+ * Adds or replaces one chat in the state's list, such as one a call just returned. An archived chat
+ * is dropped instead, since the server keeps changing a chat while it stops it after archiving.
  */
-export function storeThread(state: Readonly<BuildState>, thread: Readonly<Thread>) {
+export function storeChat(state: Readonly<BuildState>, thread: Readonly<Thread>) {
     if (thread.archivedAt != undefined) {
-        removeThread(state, thread.id);
+        removeChat(state, thread.id);
         return;
     }
     pendingThreadLoads.get(state)?.changedThreadIds.add(thread.id);
-    const threadGroup =
-        thread.origin === ThreadOrigin.SideChat
-            ? state.sideChats
-            : sidebarThreadOrigins.includes(thread.origin)
-              ? state.threads
-              : state.paneThreads;
-    threadGroup.setValue(upsertThread(threadGroup.value || [], thread));
+    const threadGroup = thread.sidebarThreadId ? state.chats : state.paneThreads;
+    threadGroup.setValue(upsertThread(threadGroup.value, thread));
 }
 
 /** Skips re-indexing a thread list by id on every lookup while the same list is current. */
 const threadIndexesByList = new WeakMap<
-    ReadonlyArray<Readonly<Thread>>,
+    ReadonlyArray<Readonly<{id: string}>>,
     {
-        byId: Map<Thread['id'], Readonly<Thread>>;
+        byId: Map<string, Readonly<{id: string}>>;
         nextIndex: number;
     }
 >();
 
-export function findListedThread(
-    threads: ReadonlyArray<Readonly<Thread>> | undefined,
-    threadId: Thread['id'] | undefined,
-) {
+export function findListedThread<Entry extends Readonly<{id: string}>>(
+    threads: ReadonlyArray<Entry> | undefined,
+    threadId: Entry['id'] | undefined,
+): Entry | undefined {
     if (threadId == undefined || !threads?.length) {
         return undefined;
     }
@@ -370,7 +372,7 @@ export function findListedThread(
         return firstThread;
     }
     const index = previous || {
-        byId: new Map<Thread['id'], Readonly<Thread>>(),
+        byId: new Map<string, Readonly<{id: string}>>(),
         nextIndex: 0,
     };
     if (!previous) {
@@ -378,7 +380,7 @@ export function findListedThread(
     }
     const cached = index.byId.get(threadId);
     if (cached) {
-        return cached;
+        return cached as Entry;
     }
     while (index.nextIndex < threads.length) {
         const thread = threads[index.nextIndex++];
@@ -396,7 +398,7 @@ export function findListedThread(
     return undefined;
 }
 
-export function findStateThread(state: Readonly<BuildState>, threadId: Thread['id']) {
+export function findSidebarThread(state: Readonly<BuildState>, threadId: SidebarThread['id']) {
     return findListedThread(state.threads.value, threadId);
 }
 
@@ -409,7 +411,7 @@ export function findBuildRedirect({
         !!firstSubPath &&
         firstSubPath !== newThreadSubPath &&
         state.hasLoadedInitialThreads.value &&
-        !findStateThread(state, firstSubPath);
+        !findSidebarThread(state, firstSubPath satisfies string as SidebarThreadId);
     return subPaths.length > 2 ||
         (firstSubPath === newThreadSubPath && !state.draftRepoPath.value) ||
         isUnknownThread
@@ -418,26 +420,33 @@ export function findBuildRedirect({
 }
 
 export function findActiveThread(
-    {threads, sideChats, paneThreads}: Readonly<ActiveThreadLists>,
+    {chats, paneThreads}: Readonly<ActiveThreadLists>,
     threadId: Thread['id'],
 ) {
-    return (
-        findListedThread(threads.value, threadId) ||
-        findListedThread(sideChats.value, threadId) ||
-        findListedThread(paneThreads.value, threadId)
-    );
+    return findListedThread(chats.value, threadId) || findListedThread(paneThreads.value, threadId);
 }
 
-/** Drops one thread from the state's list, such as one archived or one that failed to create. */
-export function removeThread(state: Readonly<BuildState>, threadId: string) {
+/** Drops one sidebar thread from the state's list. */
+export function removeSidebarThread(
+    state: Readonly<BuildState>,
+    sidebarThreadId: SidebarThread['id'],
+) {
+    pendingThreadLoads.get(state)?.changedThreadIds.add(sidebarThreadId);
+    const threads = state.threads.value;
+    if (threads?.some((thread) => thread.id === sidebarThreadId)) {
+        state.threads.setValue(threads.filter((thread) => thread.id !== sidebarThreadId));
+    }
+}
+
+/** Drops one chat from the state's list, such as one archived or one that failed to create. */
+export function removeChat(state: Readonly<BuildState>, threadId: Thread['id']) {
     pendingThreadLoads.get(state)?.changedThreadIds.add(threadId);
     [
-        state.threads,
-        state.sideChats,
+        state.chats,
         state.paneThreads,
     ].forEach((threadList) => {
         const threads = threadList.value;
-        if (threads?.some((thread) => thread.id === threadId)) {
+        if (threads.some((thread) => thread.id === threadId)) {
             threadList.setValue(threads.filter((thread) => thread.id !== threadId));
         }
     });
@@ -447,11 +456,17 @@ export function removeThread(state: Readonly<BuildState>, threadId: string) {
 export function startThreadSync(state: Readonly<BuildState>) {
     void loadThreads(state);
     const removers = [
+        buildClient.listen('sidebarThreadChanged', (sidebarThread) => {
+            storeSidebarThread(state, sidebarThread);
+        }),
+        buildClient.listen('sidebarThreadArchived', ({sidebarThreadId}) => {
+            removeSidebarThread(state, sidebarThreadId);
+        }),
         buildClient.listen('threadChanged', (thread) => {
-            storeThread(state, thread);
+            storeChat(state, thread);
         }),
         buildClient.listen('threadArchived', ({threadId}) => {
-            removeThread(state, threadId);
+            removeChat(state, threadId);
         }),
     ];
     const removeReconnectListener = buildClient.listenToReconnect(() => {

@@ -12,7 +12,7 @@ import {
     VirAiChatAuthPicker,
     VirAiChatModelPicker,
 } from '@agent-storm/plugin-build';
-import {AuthScope} from '@agent-storm/plugin-build/src/build-api.js';
+import {AuthScope, type ChatThreadId} from '@agent-storm/plugin-build/src/build-api.js';
 import {
     extractErrorMessage,
     mapEnumToObject,
@@ -349,7 +349,9 @@ export const VirBotsBotView = defineAppElement<{
                     authCandidateIds,
                     authScope: AuthScope.Bots,
                     checksSpeedTier: true,
-                    threadId: inputs.bot.aiThreadIds[0],
+                    threadId: inputs.bot.aiThreadIds[0] satisfies string | undefined as
+                        | ChatThreadId
+                        | undefined,
                     isDisabled: state.isBusy,
                 })}
                     ${listen(VirAiChatModelPicker.events.modelChange, async (event) => {

@@ -54,6 +54,7 @@ import {
     type ViraIconSvg,
 } from 'vira';
 import {
+    aiChatTabLabel,
     AiProvider,
     ApprovalDecision,
     ApprovalKind,
@@ -62,8 +63,11 @@ import {
     RuntimeMode,
     ThreadStatus,
     type ApprovalRequest,
+    type ChatThreadId,
     type ComposerCommand,
     type ComposerPathEntry,
+    type SidebarThread,
+    type SidebarThreadId,
     type Thread,
     type ThreadItem,
 } from '../../build-api.js';
@@ -79,6 +83,8 @@ import {
     confirmThreadArchive,
     findBuildState,
     findListedThread,
+    findSidebarThread,
+    removeSidebarThread,
     type BuildState,
 } from '../../util/build-state.js';
 import {parseShellCommand} from '../../util/composer-commands.js';
@@ -384,26 +390,40 @@ const interactiveSelector =
  * the new-thread composer, which creates the thread on the first send and emits `threadCreated`.
  * The thread is read once, so give each thread its own element (`keyed`).
  */
+/** The sidebar thread that `chat` is the only active chat of, so archiving one archives both. */
+function findSoleChatSidebarThread(
+    buildState: Readonly<BuildState>,
+    chat: Readonly<Thread> | undefined,
+) {
+    const sidebarThreadId = chat?.sidebarThreadId;
+    const hasOtherChats = buildState.chats.value.some((other) => {
+        return other.sidebarThreadId === sidebarThreadId && other.id !== chat?.id;
+    });
+    return sidebarThreadId && !hasOtherChats
+        ? findSidebarThread(buildState, sidebarThreadId)
+        : undefined;
+}
+
 export const VirAiChat = defineAppElement<{
     context: AppContext;
     /** Undefined for a thread that doesn't exist yet. */
-    threadId: string | undefined;
+    threadId: ChatThreadId | undefined;
     /** The checkout a new thread starts in. */
     repoPath: string;
     draftTabId?: string | undefined;
     /** Focuses the composer each time this turns on. */
     isShown: boolean;
-    /** Makes a new thread a `ThreadOrigin.SideChat` one in this thread's tabs. */
-    parentThreadId?: string | undefined;
-    /** Makes a new thread a `ThreadOrigin.User` one, shown in the sidebar. */
+    /** Adds a new peer chat to this sidebar thread's tabs. */
+    sidebarThreadId?: SidebarThreadId | undefined;
+    /** Creates a new sidebar thread and starts its first chat. */
     isSidebarThread?: boolean | undefined;
     /** Set in a pull request's review folder, which offers no way into a new worktree. */
     isReviewFolder?: boolean | undefined;
     /**
      * The sidebar thread whose tabs hold this chat. The header shows its title, since a tab's own
-     * thread, such as a side chat or a watch mode thread, isn't what the user opened.
+     * thread, such as one of its chats or a watch mode thread, isn't what the user opened.
      */
-    headerThreadId?: string | undefined;
+    headerThreadId?: SidebarThreadId | undefined;
     /**
      * Where the header finds `headerThreadId`'s title. Its own input, since element-vir only
      * re-renders for an Observable assigned directly to an input.
@@ -419,6 +439,7 @@ export const VirAiChat = defineAppElement<{
          */
         threadCreated: defineElementEvent<{
             thread: Thread;
+            sidebarThread?: SidebarThread | undefined;
             creation: Promise<unknown>;
         }>(),
         threadArchived: defineElementEvent<void>(),
@@ -609,11 +630,13 @@ export const VirAiChat = defineAppElement<{
             deferredReload: Readonly<{lastItemOrder: ThreadItem['order'] | undefined}> | undefined;
             earlierItemsFrame: number | undefined;
             isDisposed: boolean;
+            hasBeenVisible: boolean;
         } = {
             removedItemIds: undefined,
             deferredReload: undefined,
             earlierItemsFrame: undefined,
             isDisposed: false,
+            hasBeenVisible: false,
         };
         updateState({
             isLoading: true,
@@ -795,19 +818,20 @@ export const VirAiChat = defineAppElement<{
         function isChatVisible() {
             return document.visibilityState === 'visible' && host.checkVisibility();
         }
-        function markReadIfSeen(threadId: string) {
+        function markReadIfSeen(threadId: ChatThreadId) {
             const thread = host.instanceState.thread;
+            const markedId = findBuildState(inputs.context)?.markedUnreadThreadId.value;
             if (
                 thread?.hasUnreadReply &&
                 !pendingReadMarks.has(thread) &&
-                findBuildState(inputs.context)?.markedUnreadThreadId.value !== threadId &&
+                (!markedId || markedId !== thread.sidebarThreadId) &&
                 isChatVisible()
             ) {
                 return markUnreadSnapshotRead(thread, threadId);
             }
             return undefined;
         }
-        async function markUnreadSnapshotRead(thread: Readonly<Thread>, threadId: string) {
+        async function markUnreadSnapshotRead(thread: Readonly<Thread>, threadId: ChatThreadId) {
             pendingReadMarks.add(thread);
             try {
                 await buildClient.call('markThreadRead', {
@@ -821,9 +845,18 @@ export const VirAiChat = defineAppElement<{
                 pendingReadMarks.delete(thread);
             }
         }
-        function releaseMarkedUnread(threadId: string) {
+        /**
+         * A sibling chat tab that was never on screen must not release its thread's mark when it
+         * mounts or unmounts.
+         */
+        function releaseMarkedUnread() {
             const buildState = findBuildState(inputs.context);
-            if (buildState?.markedUnreadThreadId.value === threadId) {
+            const sidebarThreadId = host.instanceState.thread?.sidebarThreadId;
+            if (
+                loadState.hasBeenVisible &&
+                sidebarThreadId &&
+                buildState?.markedUnreadThreadId.value === sidebarThreadId
+            ) {
                 buildState.markedUnreadThreadId.setValue(undefined);
             }
         }
@@ -893,8 +926,10 @@ export const VirAiChat = defineAppElement<{
             }
         }
         const visibilityObserver = new IntersectionObserver(async (entries) => {
-            if (!entries.at(-1)?.isIntersecting) {
-                releaseMarkedUnread(threadId);
+            if (entries.at(-1)?.isIntersecting) {
+                loadState.hasBeenVisible = true;
+            } else {
+                releaseMarkedUnread();
             }
             await handleVisibilityChange();
         });
@@ -921,7 +956,7 @@ export const VirAiChat = defineAppElement<{
                 loadState.deferredReload = undefined;
                 visibilityObserver.disconnect();
                 document.removeEventListener('visibilitychange', handleVisibilityChange);
-                releaseMarkedUnread(threadId);
+                releaseMarkedUnread();
             },
         });
     },
@@ -1687,13 +1722,19 @@ export const VirAiChat = defineAppElement<{
                             text: message,
                         });
                     } else {
-                        const id = createCuid2();
+                        const id = createCuid2() satisfies string as ChatThreadId;
                         const now = Date.now();
                         lastSentMessages.set(id, {
                             message,
                             text,
                             attachments: sentAttachments,
                         });
+                        const newSidebarThreadId =
+                            inputs.isSidebarThread && !inputs.sidebarThreadId
+                                ? (createCuid2() satisfies string as SidebarThreadId)
+                                : undefined;
+                        const resolvedSidebarThreadId =
+                            newSidebarThreadId || inputs.sidebarThreadId;
                         const creation = buildClient.call('createThread', {
                             id,
                             folder: inputs.repoPath,
@@ -1709,7 +1750,7 @@ export const VirAiChat = defineAppElement<{
                             title: threadTitle || undefined,
                             isInWorktree,
                             isOpenWorktreeSkillUsed: isInWorktree,
-                            parentThreadId: inputs.parentThreadId,
+                            sidebarThreadId: resolvedSidebarThreadId,
                             isSidebarThread: inputs.isSidebarThread,
                             isPriority,
                             authMethodId: sentAuthMethodId,
@@ -1730,7 +1771,9 @@ export const VirAiChat = defineAppElement<{
                                         speedTier: draftSelection.speedTier,
                                         isUltracodeEnabled: draftSelection.isUltracodeEnabled,
                                         runtimeMode: state.runtimeMode,
-                                        title: createThreadTitle(message),
+                                        title: resolvedSidebarThreadId
+                                            ? aiChatTabLabel
+                                            : createThreadTitle(message),
                                         status: shellCommand
                                             ? ThreadStatus.Idle
                                             : ThreadStatus.Running,
@@ -1740,13 +1783,26 @@ export const VirAiChat = defineAppElement<{
                                         backgroundTaskCount: 0,
                                         origin: findNewThreadOrigin(inputs),
                                         prUrl: undefined,
-                                        parentThreadId: inputs.parentThreadId,
+                                        sidebarThreadId: resolvedSidebarThreadId,
                                         authMethodId: sentAuthMethodId,
                                         userMessageCount: shellCommand ? 0 : 1,
                                         lastUserMessageAt: now,
                                         createdAt: now,
                                         updatedAt: now,
                                     },
+                                    ...(newSidebarThreadId
+                                        ? {
+                                              sidebarThread: {
+                                                  id: newSidebarThreadId,
+                                                  repoPath: inputs.repoPath,
+                                                  cwd: inputs.repoPath,
+                                                  title: threadTitle || createThreadTitle(message),
+                                                  isPriority,
+                                                  createdAt: now,
+                                                  updatedAt: now,
+                                              },
+                                          }
+                                        : {}),
                                     creation,
                                 },
                             }),
@@ -2076,7 +2132,7 @@ export const VirAiChat = defineAppElement<{
                 isRunning,
                 isBusy: isSendBusy(),
                 hasReply: !!inputs.threadId && composerSummary.hasReply,
-                canSendInWorktree: isDraft && canCreateWorktree,
+                canSendInWorktree: isDraft && canCreateWorktree && !inputs.sidebarThreadId,
                 attachments: activeAnswer ? activeAnswer.attachments : state.attachments,
                 provider: composerProvider,
                 customProviderId: state.thread
@@ -2094,7 +2150,8 @@ export const VirAiChat = defineAppElement<{
                 authCandidateIds,
                 authScope: authScopesByOrigin[state.thread?.origin || findNewThreadOrigin(inputs)],
                 threadId: state.thread?.id,
-                isPriority: isDraft ? state.isPriority : undefined,
+                /** A new tab in an existing thread has no priority of its own. */
+                isPriority: isDraft && !inputs.sidebarThreadId ? state.isPriority : undefined,
                 mcpFolder: isDraft ? cwd : undefined,
                 commands,
                 pathListing:
@@ -2404,20 +2461,30 @@ export const VirAiChat = defineAppElement<{
                         isSending: true,
                     });
                     try {
+                        const buildState = findBuildState(inputs.context);
+                        const sidebarThread =
+                            buildState && findSoleChatSidebarThread(buildState, state.thread);
                         if (
-                            state.thread &&
+                            sidebarThread &&
                             !(await confirmThreadArchive({
                                 context: inputs.context,
-                                thread: state.thread,
+                                thread: sidebarThread,
                             }))
                         ) {
                             return;
                         }
                         await runAction(async () => {
-                            await buildClient.call('archiveThread', {
-                                threadId,
-                                deleteWorktree: true,
-                            });
+                            if (sidebarThread) {
+                                await buildClient.call('archiveSidebarThread', {
+                                    sidebarThreadId: sidebarThread.id,
+                                    deleteWorktree: true,
+                                });
+                                removeSidebarThread(buildState, sidebarThread.id);
+                            } else {
+                                await buildClient.call('archiveThread', {
+                                    threadId,
+                                });
+                            }
                             dispatch(
                                 new events.threadArchived({
                                     detail: undefined,
@@ -2679,7 +2746,7 @@ export const VirAiChat = defineAppElement<{
                         <div class="lane-content hero-anchor">
                             <div class="hero">
                                 <h1>${findPathName(inputs.repoPath)}</h1>
-                                ${inputs.parentThreadId
+                                ${inputs.sidebarThreadId
                                     ? nothing
                                     : html`
                                           <${ViraInput.assign({

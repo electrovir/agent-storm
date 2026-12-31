@@ -39,7 +39,7 @@ import {
     viraThemeByKeys,
     ViraThemeColorName,
 } from 'vira';
-import {type Thread, ThreadStatus} from '../../build-api.js';
+import {type SidebarThread, ThreadStatus} from '../../build-api.js';
 import {findWorktreeBranch} from '../../util/thread-timeline.js';
 import {
     backgroundTaskSidebarStatusDisplay,
@@ -47,7 +47,6 @@ import {
     type paneThreadSidebarStatus,
     questionSidebarStatusDisplay,
     sidebarStatusDisplays,
-    type sideChatSidebarStatus,
 } from './thread-display.js';
 import {unapprovedSettingsIcons} from './vir-folder-settings-modal.element.js';
 
@@ -175,9 +174,19 @@ const settingsApprovalIcon = ViraIcon.assign({
     icon: unapprovedSettingsIcons.file,
 });
 
+/** Aggregated activity across a sidebar thread's active peer chats. */
+export type SidebarThreadActivity = Readonly<{
+    status: ThreadStatus;
+    isAskingQuestion: boolean;
+    backgroundTaskCount: number;
+    hasUnreadReply: boolean;
+    hasActiveChat: boolean;
+}>;
+
 /** One thread in the Build sidebar: its title, status, and latest activity. */
 export const VirBuildThreadRow = defineAppElement<{
-    thread: Readonly<Thread>;
+    thread: Readonly<SidebarThread>;
+    activity: Readonly<SidebarThreadActivity>;
     /** The folder the thread runs in, which carries its PR status. */
     folderInfo: Readonly<FolderInfo> | undefined;
     priorityTooltip: string | undefined;
@@ -185,17 +194,9 @@ export const VirBuildThreadRow = defineAppElement<{
     /** Shows the new-reply dot even while the row is active. */
     isMarkedUnread: boolean;
     isArchiving: boolean;
-    /** Whether the thread or any of its side chats has an unread reply. */
-    hasUnreadReply: boolean;
-    /**
-     * The status to spin when the thread has no spinner of its own: its working side chat, else the
-     * folder's working AI Review or AI Watch thread.
-     */
-    companionSpinner: typeof sideChatSidebarStatus | typeof paneThreadSidebarStatus | undefined;
-    /**
-     * Whether one of the thread's side chats, or its folder's AI Review or AI Watch thread, asks a
-     * question.
-     */
+    /** The folder's working AI Review or AI Watch thread spinner, when no chat is spinning. */
+    companionSpinner: typeof paneThreadSidebarStatus | undefined;
+    /** Whether the folder's AI Review or AI Watch thread asks a question. */
     isCompanionAsking: boolean;
     /** Sizes the row for fingers, inside the mobile drawer. */
     mobileModal: boolean;
@@ -437,13 +438,13 @@ export const VirBuildThreadRow = defineAppElement<{
         `;
     },
     render({inputs, state, updateState, dispatch, events}) {
-        const display = inputs.thread.isAskingQuestion
+        const display = inputs.activity.isAskingQuestion
             ? questionSidebarStatusDisplay
             : inputs.isCompanionAsking
               ? companionQuestionSidebarStatusDisplay
-              : inputs.thread.status === ThreadStatus.Idle && inputs.thread.backgroundTaskCount
+              : inputs.activity.status === ThreadStatus.Idle && inputs.activity.backgroundTaskCount
                 ? backgroundTaskSidebarStatusDisplay
-                : sidebarStatusDisplays[inputs.thread.status];
+                : sidebarStatusDisplays[inputs.activity.status];
         /** Spinning statuses sit in the row's left padding so they never shift the title. */
         const ownSpinnerStatus = display.status?.isSpinning ? display.status : undefined;
         const spinnerStatus = ownSpinnerStatus || inputs.companionSpinner;
@@ -583,7 +584,7 @@ export const VirBuildThreadRow = defineAppElement<{
                     class=${`row${inputs.isActive ? ' active' : ''}${
                         state.isMenuOpen ? ' menu-open' : ''
                     }${
-                        shouldRecede && inputs.thread.status === ThreadStatus.Running
+                        shouldRecede && inputs.activity.status === ThreadStatus.Running
                             ? ' dim-while-running'
                             : ''
                     }`}
@@ -604,7 +605,8 @@ export const VirBuildThreadRow = defineAppElement<{
                 >
                     ${spinnerStatus
                         ? renderSidebarStatus(spinnerStatus)
-                        : inputs.hasUnreadReply && (!inputs.isActive || inputs.isMarkedUnread)
+                        : inputs.activity.hasUnreadReply &&
+                            (!inputs.isActive || inputs.isMarkedUnread)
                           ? unreadReplyStatus
                           : nothing}
                     <div class="top">
@@ -674,7 +676,8 @@ export const VirBuildThreadRow = defineAppElement<{
                               },
                           },
                           {
-                              disabled: inputs.thread.hasUnreadReply,
+                              disabled:
+                                  inputs.activity.hasUnreadReply || !inputs.activity.hasActiveChat,
                               content: 'Mark unread',
                               onClick() {
                                   dispatch(

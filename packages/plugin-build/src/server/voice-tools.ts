@@ -8,11 +8,16 @@ import {
     AiProvider,
     ApprovalDecision,
     type buildApi,
+    type ChatThreadId,
     RuntimeMode,
+    type SidebarThread,
     type Thread,
     ThreadItemKind,
+    ThreadStatus,
 } from '../build-api.js';
 import {readModelDefaults} from '../util/model-default-settings.js';
+import {statusPriority} from '../util/thread-activity.js';
+import {findThreadTarget, findThreadTargetIfExists} from './thread-targets.js';
 
 /** What a voice call's tools reach the plugin through. */
 export type VoiceToolContext = Readonly<{
@@ -83,16 +88,11 @@ function truncate(text: string) {
     return text.length > maxSpokenTextLength ? `${text.slice(0, maxSpokenTextLength)}…` : text;
 }
 
-/** A thread as the realtime model sees it: names it can say aloud, no paths. */
-export function describeThread(thread: Readonly<Thread>) {
+/** Where a thread works and how long ago it changed, as the realtime model sees them. */
+function describeLocation(
+    thread: Readonly<SelectFrom<Thread, {repoPath: true; worktreeBranch: true; updatedAt: true}>>,
+) {
     return {
-        ...selectFrom(thread, {
-            id: true,
-            title: true,
-            status: true,
-            isAskingQuestion: true,
-            hasUnreadReply: true,
-        }),
         repo: basename(thread.repoPath),
         branch: thread.worktreeBranch || '',
         minutesSinceUpdate: Math.round(
@@ -108,6 +108,49 @@ export function describeThread(thread: Readonly<Thread>) {
     };
 }
 
+/** A sidebar thread as the realtime model sees it: names it can say aloud, no paths. */
+function describeSidebarThread(
+    thread: Readonly<SidebarThread>,
+    chats: ReadonlyArray<Readonly<Thread>> = [],
+) {
+    return {
+        id: thread.id,
+        title: thread.title,
+        status: chats.reduce((highest, chat) => {
+            return statusPriority[chat.status] > statusPriority[highest] ? chat.status : highest;
+        }, ThreadStatus.Idle),
+        isAskingQuestion: chats.some((chat) => chat.isAskingQuestion),
+        hasUnreadReply: chats.some((chat) => chat.hasUnreadReply),
+        ...describeLocation(thread),
+    };
+}
+
+/** `describeSidebarThread` for each of `threads`, with its own chats out of `chats`. */
+export function describeSidebarThreads({
+    threads,
+    chats,
+}: Readonly<{
+    threads: ReadonlyArray<Readonly<SidebarThread>>;
+    chats: ReadonlyArray<Readonly<Thread>>;
+}>) {
+    const chatsBySidebarId = Object.groupBy(chats, (chat) => chat.sidebarThreadId || '');
+    return threads.map((thread) => describeSidebarThread(thread, chatsBySidebarId[thread.id]));
+}
+
+/** A thread as the realtime model sees it: names it can say aloud, no paths. */
+function describeThread(thread: Readonly<Thread>) {
+    return {
+        ...selectFrom(thread, {
+            id: true,
+            title: true,
+            status: true,
+            isAskingQuestion: true,
+            hasUnreadReply: true,
+        }),
+        ...describeLocation(thread),
+    };
+}
+
 /** The item kinds `read_thread` returns: the conversation, without the agent's activity. */
 const conversationItemKinds = [
     ThreadItemKind.UserMessage,
@@ -120,20 +163,6 @@ const threadIdSchema = {
     type: 'string',
     description: "The thread's id, from list_threads.",
 } as const;
-
-async function findThreadTitle({
-    context,
-    threadId,
-}: Readonly<{
-    context: VoiceToolContext;
-    threadId: string;
-}>) {
-    return (
-        await context.calls.readThread({
-            threadId,
-        })
-    ).thread.title;
-}
 
 /** What the realtime model is told about its job, before the briefing on the current threads. */
 export const voiceInstructions = [
@@ -158,10 +187,13 @@ export const voiceTools: ReadonlyArray<VoiceTool> = [
             properties: {},
         },
         async run({context}) {
-            const {threads} = await context.calls.listThreads({});
+            const {threads, chats} = await context.calls.listThreads({});
             return {
                 output: {
-                    threads: threads.map(describeThread),
+                    threads: describeSidebarThreads({
+                        threads,
+                        chats,
+                    }),
                 },
                 summary: 'Checked the thread list',
                 threadId: '',
@@ -217,12 +249,22 @@ export const voiceTools: ReadonlyArray<VoiceTool> = [
             ],
         },
         async run({input, context}) {
-            const {thread, items, requests} = await context.calls.readThread({
+            const target = await findThreadTargetIfExists({
+                calls: context.calls,
                 threadId: input.threadId,
             });
+            const {thread, items, requests} = await context.calls.readThread({
+                /** An archived thread has no active chat, and `readThread` still opens it. */
+                /** `readThread` rejects an id that names no thread. */
+                threadId: target?.chat.id || (input.threadId satisfies string as ChatThreadId),
+            });
+            const title = target?.title || thread.title;
             return {
                 output: {
-                    thread: describeThread(thread),
+                    thread: {
+                        ...describeThread(thread),
+                        title,
+                    },
                     messages: items
                         .filter((item) => conversationItemKinds.includes(item.kind))
                         .slice(-(input.lastMessageCount || 4))
@@ -250,8 +292,8 @@ export const voiceTools: ReadonlyArray<VoiceTool> = [
                         };
                     }),
                 },
-                summary: `Read “${thread.title}”`,
-                threadId: thread.id,
+                summary: `Read “${title}”`,
+                threadId: thread.sidebarThreadId || thread.id,
             };
         },
     }),
@@ -274,17 +316,20 @@ export const voiceTools: ReadonlyArray<VoiceTool> = [
             ],
         },
         async run({input, context}) {
-            const title = await findThreadTitle({
-                context,
+            const {chat, title} = await findThreadTarget({
+                calls: context.calls,
                 threadId: input.threadId,
             });
-            await context.calls.sendMessage(input);
+            await context.calls.sendMessage({
+                threadId: chat.id,
+                text: input.text,
+            });
             return {
                 output: {
                     ok: true,
                 },
                 summary: `Sent to “${title}”: ${input.text}`,
-                threadId: input.threadId,
+                threadId: chat.sidebarThreadId || chat.id,
             };
         },
     }),
@@ -328,7 +373,7 @@ export const voiceTools: ReadonlyArray<VoiceTool> = [
                     model: '',
                     effort: undefined,
                 };
-            const {thread} = await context.calls.createThread({
+            const {thread, sidebarThread} = await context.calls.createThread({
                 id: undefined,
                 folder: folder.path,
                 provider: modelDefault.provider,
@@ -341,15 +386,19 @@ export const voiceTools: ReadonlyArray<VoiceTool> = [
                 title: undefined,
                 isInWorktree: !!input.isInWorktree,
                 isStartAwaited: true,
-                parentThreadId: undefined,
+                sidebarThreadId: undefined,
                 isSidebarThread: true,
             });
             return {
                 output: {
-                    thread: describeThread(thread),
+                    thread: sidebarThread
+                        ? describeSidebarThread(sidebarThread, [
+                              thread,
+                          ])
+                        : describeThread(thread),
                 },
                 summary: `Started a thread in ${folder.name}: ${input.text}`,
-                threadId: thread.id,
+                threadId: sidebarThread?.id || thread.id,
             };
         },
     }),
@@ -368,17 +417,19 @@ export const voiceTools: ReadonlyArray<VoiceTool> = [
             ],
         },
         async run({input, context}) {
-            const title = await findThreadTitle({
-                context,
+            const {chat, title} = await findThreadTarget({
+                calls: context.calls,
                 threadId: input.threadId,
             });
-            await context.calls.interrupt(input);
+            await context.calls.interrupt({
+                threadId: chat.id,
+            });
             return {
                 output: {
                     ok: true,
                 },
                 summary: `Stopped “${title}”`,
-                threadId: input.threadId,
+                threadId: chat.sidebarThreadId || chat.id,
             };
         },
     }),
@@ -422,8 +473,8 @@ export const voiceTools: ReadonlyArray<VoiceTool> = [
             ],
         },
         async run({input, context}) {
-            const title = await findThreadTitle({
-                context,
+            const {chat, title} = await findThreadTarget({
+                calls: context.calls,
                 threadId: input.threadId,
             });
             await context.calls.resolveRequest({
@@ -439,7 +490,7 @@ export const voiceTools: ReadonlyArray<VoiceTool> = [
                     input.decision,
                     ...(input.answers || []),
                 ].join(', ')}`,
-                threadId: input.threadId,
+                threadId: chat.sidebarThreadId || chat.id,
             };
         },
     }),
@@ -457,17 +508,19 @@ export const voiceTools: ReadonlyArray<VoiceTool> = [
             ],
         },
         async run({input, context}) {
-            const title = await findThreadTitle({
-                context,
+            const {chat, title} = await findThreadTarget({
+                calls: context.calls,
                 threadId: input.threadId,
             });
-            context.openThread(input.threadId);
+            /** Build's routes name sidebar threads, not the chats in their tabs. */
+            const threadId = chat.sidebarThreadId || chat.id;
+            context.openThread(threadId);
             return {
                 output: {
                     ok: true,
                 },
                 summary: `Opened “${title}”`,
-                threadId: input.threadId,
+                threadId,
             };
         },
     }),
@@ -486,20 +539,24 @@ export const voiceTools: ReadonlyArray<VoiceTool> = [
             ],
         },
         async run({input, context}) {
-            const title = await findThreadTitle({
-                context,
-                threadId: input.threadId,
-            });
-            await context.calls.archiveThread({
-                threadId: input.threadId,
+            const {threads, chats} = await context.calls.listThreads({});
+            const chatSidebarId = chats.find((each) => each.id === input.threadId)?.sidebarThreadId;
+            const sidebarThread =
+                threads.find((each) => each.id === input.threadId) ||
+                threads.find((each) => each.id === chatSidebarId);
+            if (!sidebarThread) {
+                throw new Error(`Thread ${input.threadId} isn't in the sidebar.`);
+            }
+            await context.calls.archiveSidebarThread({
+                sidebarThreadId: sidebarThread.id,
                 deleteWorktree: false,
             });
             return {
                 output: {
                     ok: true,
                 },
-                summary: `Archived “${title}”`,
-                threadId: input.threadId,
+                summary: `Archived “${sidebarThread.title}”`,
+                threadId: sidebarThread.id,
             };
         },
     }),

@@ -32,6 +32,7 @@ import {
 import {usageExportsKey} from '@agent-storm/plugin-usage/src/usage-exports.js';
 import {assertWrap, check, waitUntil} from '@augment-vir/assert';
 import {
+    awaitedBlockingMap,
     awaitedFilter,
     awaitedForEach,
     createCuid2,
@@ -89,6 +90,7 @@ import {
     buildApi,
     BuildOnboardingStep,
     busyThreadStatuses,
+    type ChatThreadId,
     type ComposerCommand,
     findMcpTargetKey,
     isTabName,
@@ -97,11 +99,14 @@ import {
     providerLabels,
     RuntimeMode,
     selectVisibleCustomProviders,
+    type SidebarThreadId,
+    sidebarThreadRequestShape,
+    sidebarThreadShape,
     type Thread,
     type ThreadItem,
     ThreadItemKind,
     ThreadItemStatus,
-    ThreadOrigin,
+    type ThreadOrigin,
     threadRequestShape,
     threadShape,
     ThreadStatus,
@@ -136,7 +141,6 @@ import {
     type StoredAuthMethod,
 } from './auth-method-store.js';
 import {openBuildDatabase} from './build-database.js';
-import {convertBuildV1Worktrees} from './build-v1-conversion.js';
 import {checkChatImage, readChatImage} from './chat-images.js';
 import {startClaudeMcpLoginSync} from './claude-mcp-logins.js';
 import {
@@ -197,6 +201,7 @@ import {
     createThreadStore,
     firstThreadItemOrder,
     interruptedTurnNotice,
+    toSidebarAudienceRow,
 } from './thread-store.js';
 import {trimArchivedThreads} from './trim-archived-threads.js';
 import {addShellCommandContext, runUserShellCommand} from './user-shell.js';
@@ -336,6 +341,9 @@ export default definePluginServer({
                 loadSettings: host.loadSettings,
                 findRequestUser: host.findRequestUser,
                 runAsOwner: host.runAsOwner,
+                async findSidebarThreadTitle(sidebarThreadId) {
+                    return (await store.findSidebarThreadTitleDetails(sidebarThreadId))?.title;
+                },
             },
         });
         const threadNotifier = createThreadNotifier({
@@ -355,7 +363,17 @@ export default definePluginServer({
          * events.
          */
         const threadAudiences = new Map<string, OwnerAudience>();
-        async function onThreadOpened({ownerUserId, repoPath, origin}: Readonly<Thread>) {
+        /** Separate, since a sidebar thread can share its id with a chat of another origin. */
+        const sidebarAudiences = new Map<string, OwnerAudience>();
+        async function onThreadOpened({
+            ownerUserId,
+            repoPath,
+            origin,
+        }: Readonly<{
+            ownerUserId?: string | null | undefined;
+            repoPath: string;
+            origin: ThreadOrigin;
+        }>) {
             await host.unhideThreadRepos([
                 toOwnerAudience({
                     ownerUserId,
@@ -383,16 +401,34 @@ export default definePluginServer({
                         }),
                     );
                 }
+                const sidebarThread =
+                    event === 'sidebarThreadChanged' && checkValidShape(data, sidebarThreadShape)
+                        ? data
+                        : undefined;
+                if (sidebarThread) {
+                    sidebarAudiences.set(
+                        sidebarThread.id,
+                        toOwnerAudience(toSidebarAudienceRow(sidebarThread)),
+                    );
+                }
+                const archivedSidebarThreadId =
+                    event === 'sidebarThreadArchived' &&
+                    checkValidShape(data, sidebarThreadRequestShape)
+                        ? data.sidebarThreadId
+                        : undefined;
+                const sidebarThreadId = sidebarThread?.id || archivedSidebarThreadId;
                 const threadId = thread?.id || ('threadId' in data ? data.threadId : undefined);
                 emit(
                     event,
                     data,
-                    (check.isString(threadId) && threadAudiences.get(threadId)) || {},
+                    (sidebarThreadId
+                        ? sidebarAudiences.get(sidebarThreadId)
+                        : check.isString(threadId) && threadAudiences.get(threadId)) || {},
                 );
                 if (thread) {
                     /** Stopping a thread after archiving it still changes it. */
                     if (thread.archivedAt == undefined) {
-                        voiceCalls.observeThread(thread);
+                        void voiceCalls.observeThread(thread);
                         threadNotifier.observeThread(thread);
                     }
                 } else if (
@@ -400,12 +436,21 @@ export default definePluginServer({
                     checkValidShape(data, threadRequestShape)
                 ) {
                     threadNotifier.forgetThread(data.threadId);
+                } else if (sidebarThread) {
+                    if (sidebarThread.archivedAt == undefined) {
+                        threadNotifier.observeSidebarThread(sidebarThread);
+                    }
+                } else if (archivedSidebarThreadId) {
+                    threadNotifier.forgetSidebarThread(archivedSidebarThreadId);
                 }
             },
         });
         async function refreshThreadAudiences() {
             (await store.listThreadOwners()).forEach(({id, ...row}) => {
                 threadAudiences.set(id, toOwnerAudience(row));
+            });
+            (await store.listSidebarThreadOwners()).forEach(({id, ...row}) => {
+                sidebarAudiences.set(id, toOwnerAudience(toSidebarAudienceRow(row)));
             });
         }
         function readHostedProcessIds() {
@@ -452,7 +497,7 @@ export default definePluginServer({
                     prefix: hostedProcessIdPrefix,
                 }),
                 ...legacyProcessThreadIds,
-            ];
+            ].map((threadId) => threadId satisfies string as ChatThreadId);
             return {
                 isDeferred: !hostedProcessIds,
                 liveThreadIds,
@@ -478,11 +523,18 @@ export default definePluginServer({
         void providerStartup.catch(() => undefined);
         const [
             threads,
+            sidebarThreads,
             folders,
         ] = await Promise.all([
             store.listNotificationThreads().catch((error: unknown) => {
                 log.warning(
                     `Reading threads for notifications failed: ${extractErrorMessage(error)}`,
+                );
+                return [];
+            }),
+            store.listNotificationSidebarThreads().catch((error: unknown) => {
+                log.warning(
+                    `Reading sidebar threads for notifications failed: ${extractErrorMessage(error)}`,
                 );
                 return [];
             }),
@@ -497,25 +549,9 @@ export default definePluginServer({
         ]);
         threadNotifier.seed({
             threads,
+            sidebarThreads,
             folders,
         });
-        /** Not awaited: reading the worktrees' transcripts can take a while. */
-        convertBuildV1Worktrees({
-            prismaClient,
-            host,
-            dataDir,
-            async onThreadCreated(threadId) {
-                /** A converted thread predates accounts, so it belongs to admins. */
-                const thread = await store.findThread(threadId);
-                await onThreadOpened(thread);
-                emit('threadChanged', thread, {
-                    ownerUserId: undefined,
-                });
-            },
-        }).catch((error: unknown) => {
-            log.warning(`Converting Build v1 worktrees failed: ${extractErrorMessage(error)}`);
-        });
-
         const [
             claudeSdk,
             listingCache,
@@ -1213,7 +1249,7 @@ export default definePluginServer({
             lastId: 0,
         };
         /** Each thread's running provider, by thread id. */
-        const sessions = new Map<string, Promise<ProviderSession>>();
+        const sessions = new Map<ChatThreadId, Promise<ProviderSession>>();
         /** Epoch milliseconds of each session's latest activity, by thread id. */
         const sessionActivity = new Map<string, number>();
         /** Each plugin's reader of the variables for the threads it started, by plugin id. */
@@ -1242,7 +1278,7 @@ export default definePluginServer({
         const pendingApprovals = new Map<
             string,
             {
-                threadId: string;
+                threadId: ChatThreadId;
                 /** Approving the request takes an answer to each. */
                 questions: ApprovalRequest['questions'];
                 /**
@@ -1281,7 +1317,7 @@ export default definePluginServer({
             isAskUser,
         }: Readonly<{
             requestId: string;
-            threadId: string;
+            threadId: ChatThreadId;
             questions: ApprovalRequest['questions'];
             isAskUser: boolean;
         }>) {
@@ -1304,7 +1340,7 @@ export default definePluginServer({
         const afterTurnActions = new Map<string, ReadonlyArray<() => Promise<void>>>();
 
         async function runAfterTurnActions(
-            threadId: string,
+            threadId: ChatThreadId,
             releaseFinish: (() => void) | undefined,
         ) {
             const actions = afterTurnActions.get(threadId) || [];
@@ -1326,7 +1362,7 @@ export default definePluginServer({
             }
         }
 
-        function readTurnId(threadId: string) {
+        function readTurnId(threadId: ChatThreadId) {
             return turnIds.get(threadId) || '';
         }
 
@@ -1334,7 +1370,7 @@ export default definePluginServer({
             threadId,
             text,
             isError,
-        }: Readonly<{threadId: string; text: string; isError?: boolean | undefined}>) {
+        }: Readonly<{threadId: ChatThreadId; text: string; isError?: boolean | undefined}>) {
             await store.putItem(
                 store.notice({
                     threadId,
@@ -1410,7 +1446,7 @@ export default definePluginServer({
             threadId,
             isAskUser,
         }: Readonly<{
-            threadId: string;
+            threadId: ChatThreadId;
             isAskUser: boolean;
         }>) {
             await Promise.all(
@@ -1433,7 +1469,7 @@ export default definePluginServer({
          * A reconnected Claude CLI repeats the requests it still waits on as its session starts, so
          * one it hasn't repeated by the end of the thread's turn will never be answered.
          */
-        async function declineRestoredRequests(threadId: string) {
+        async function declineRestoredRequests(threadId: ChatThreadId) {
             const requests = restoredRequestsByThread.get(threadId);
             if (!requests) {
                 return;
@@ -1454,7 +1490,7 @@ export default definePluginServer({
             request,
             signal,
         }: Readonly<{
-            threadId: string;
+            threadId: ChatThreadId;
             request: Readonly<
                 SelectFrom<
                     ApprovalRequest,
@@ -1527,7 +1563,7 @@ export default definePluginServer({
          * one still reports is dropped.
          */
         function createSink(
-            threadId: string,
+            threadId: ChatThreadId,
             session: {current?: Promise<ProviderSession>},
             provider: AiProvider,
         ) {
@@ -1696,7 +1732,7 @@ export default definePluginServer({
                             folder: thread.cwd,
                             threadId,
                             prUrl: thread.prUrl || undefined,
-                            label: thread.title,
+                            label: thread.sidebarThread?.title || thread.title,
                         });
                     } catch (error) {
                         log.warning(
@@ -1822,7 +1858,7 @@ export default definePluginServer({
             } satisfies ProviderSink;
         }
 
-        function toHostedProcessId(threadId: string) {
+        function toHostedProcessId(threadId: ChatThreadId) {
             return [
                 legacyProcessThreadIds.has(threadId)
                     ? legacyHostedProcessIdPrefix
@@ -1836,7 +1872,7 @@ export default definePluginServer({
             processAuthKey,
             keptAuthMethodId,
         }: Readonly<{
-            threadId: string;
+            threadId: ChatThreadId;
             /** From {@link toProcessAuthKey}, for the credentials the process is given. */
             processAuthKey: string;
             /** Becomes the thread's own auth method once a new process starts on it. */
@@ -1875,7 +1911,7 @@ export default definePluginServer({
         }
 
         /** Stops the thread's provider, process included. */
-        async function releaseSession(threadId: string) {
+        async function releaseSession(threadId: ChatThreadId) {
             const session = sessions.get(threadId);
             sessions.delete(threadId);
             sessionActivity.delete(threadId);
@@ -1910,7 +1946,7 @@ export default definePluginServer({
             threadId,
         }: Readonly<{
             launch: PluginLaunch | undefined;
-            threadId: string;
+            threadId: ChatThreadId;
         }>) {
             if (!launch) {
                 return {
@@ -2055,7 +2091,7 @@ export default definePluginServer({
          * Restarts the thread's provider when its process logs in differently than the thread's
          * auth method now resolves to, as after a default changed or a secret was replaced.
          */
-        async function releaseOutdatedAuth(threadId: string) {
+        async function releaseOutdatedAuth(threadId: ChatThreadId) {
             const details = await store.findAuthDetails(threadId);
             if (
                 details.processAuthKey ===
@@ -2073,7 +2109,7 @@ export default definePluginServer({
             }
         }
 
-        async function ensureSession(threadId: string) {
+        async function ensureSession(threadId: ChatThreadId) {
             sessionActivity.set(threadId, Date.now());
             const existing = sessions.get(threadId);
             if (existing) {
@@ -2372,7 +2408,7 @@ export default definePluginServer({
         }
 
         /** Stops the thread's provider mid-turn, leaving the turn itself open. */
-        async function haltTurn(threadId: string) {
+        async function haltTurn(threadId: ChatThreadId) {
             await declineThreadRequests({
                 threadId,
                 isAskUser: false,
@@ -2381,7 +2417,7 @@ export default definePluginServer({
             await store.failUnfinishedItems(threadId);
         }
 
-        async function stopSession(threadId: string) {
+        async function stopSession(threadId: ChatThreadId) {
             const updatedAt = await store.readThreadUpdatedAt(threadId);
             afterTurnActions.delete(threadId);
             await haltTurn(threadId);
@@ -2398,7 +2434,7 @@ export default definePluginServer({
         }
 
         /** A process keeps its old folder until it restarts, and stopping it mid-turn ends the turn. */
-        async function stopSessionAfterTurn(threadId: string) {
+        async function stopSessionAfterTurn(threadId: ChatThreadId) {
             if (busyThreadStatuses[await store.readThreadStatus(threadId)]) {
                 afterTurnActions.set(threadId, [
                     ...(afterTurnActions.get(threadId) || []),
@@ -2409,7 +2445,7 @@ export default definePluginServer({
             }
         }
 
-        async function recoverStalledThread(threadId: string) {
+        async function recoverStalledThread(threadId: ChatThreadId) {
             const releaseFinish = threadNotifier.holdFinish(threadId);
             try {
                 await stopSession(threadId);
@@ -2448,7 +2484,7 @@ export default definePluginServer({
             didFinishReply,
         }: Readonly<
             {
-                threadId: string;
+                threadId: ChatThreadId;
             } & Parameters<ProviderSink['reportPlanLimitReached']>[0]
         >) {
             const details = await store.findAuthDetails(threadId);
@@ -2529,7 +2565,7 @@ export default definePluginServer({
          * spent plan resets. Leaves the thread as it is when it can't log in that way, as when that
          * method was deleted or is a spent plan with a fallback.
          */
-        async function returnToConversationLogin(threadId: string) {
+        async function returnToConversationLogin(threadId: ChatThreadId) {
             await releaseSession(threadId);
             const details = await store.findAuthDetails(threadId);
             const refused = await findProcessAuthMethod(details);
@@ -2657,19 +2693,32 @@ export default definePluginServer({
 
         async function moveThreadToNewWorktree({
             threadId,
+            sidebarThreadId,
             folder,
             name,
-        }: Readonly<{threadId: string; folder: string; name: string}>) {
+        }: Readonly<{
+            threadId: ChatThreadId;
+            sidebarThreadId?: SidebarThreadId | null | undefined;
+            folder: string;
+            name: string;
+        }>) {
             threadWorktreeMoves.inProgress++;
             threadWorktreeMoves.startCount++;
             try {
                 const {worktreePath} = await host.createWorktree({
                     folder,
                     name,
-                    scope: toThreadScope(threadId),
+                    scope: toThreadScope(sidebarThreadId || threadId),
                 });
+                const normalizedPath = normalizePath(worktreePath);
+                if (sidebarThreadId) {
+                    await store.updateSidebarThread(sidebarThreadId, {
+                        cwd: normalizedPath,
+                        worktreeBranch: name,
+                    });
+                }
                 await store.updateThread(threadId, {
-                    cwd: normalizePath(worktreePath),
+                    cwd: normalizedPath,
                     worktreeBranch: name,
                 });
                 await addNotice({
@@ -2687,7 +2736,7 @@ export default definePluginServer({
 
         type ThreadTitleRequest = Readonly<
             {
-                threadId: string;
+                threadId: ChatThreadId;
             } & PartialWithUndefined<{
                 firstMessage: string;
                 titleDetails: Awaited<ReturnType<typeof store.findTitleDetails>>;
@@ -2695,11 +2744,12 @@ export default definePluginServer({
         >;
 
         /**
-         * Has a model title the thread, unless the user or an agent renamed it, and returns the
-         * title. With `firstMessage`, titles a new thread from that alone. Without it, reads the
-         * conversation so far, for a thread whose first message didn't show what the work is. A
-         * thread keeps its first generated title, since a later one tends to name the latest detour
-         * instead of the main work. A side chat's tab name follows its own rule instead.
+         * Has a model name the chat's sidebar thread while that is unnamed, and otherwise the chat
+         * itself (its tab, inside a sidebar thread), unless the user or an agent renamed it.
+         * Returns the title. With `firstMessage`, titles a new thread from that alone. Without it,
+         * reads the conversation so far, for a thread whose first message didn't show what the work
+         * is. A thread keeps its first generated title, since a later one tends to name the latest
+         * detour instead of the main work. A chat tab's name follows its own rule instead.
          */
         function generateThreadTitle(request: ThreadTitleRequest) {
             if (request.firstMessage != undefined) {
@@ -2727,10 +2777,14 @@ export default definePluginServer({
          * title and its worktree on a placeholder branch, which a push during the turn makes
          * permanent.
          */
-        async function titleUntitledThread(threadId: string) {
+        async function titleUntitledThread(threadId: ChatThreadId) {
             try {
                 const details = await store.findTitleDetails(threadId);
-                if (!details.hasCustomTitle && details.origin !== ThreadOrigin.SideChat) {
+                const needsSidebarTitle =
+                    !!details.sidebarThreadId &&
+                    !(await store.findSidebarThreadTitleDetails(details.sidebarThreadId))
+                        ?.hasCustomTitle;
+                if (needsSidebarTitle || (!details.sidebarThreadId && !details.hasCustomTitle)) {
                     await generateThreadTitle({
                         threadId,
                         titleDetails: details,
@@ -2750,26 +2804,37 @@ export default definePluginServer({
         }: ThreadTitleRequest) {
             try {
                 const details = titleDetails || (await store.findTitleDetails(threadId));
-                const isSideChat = details.origin === ThreadOrigin.SideChat;
+                const sidebarDetails = details.sidebarThreadId
+                    ? await store.findSidebarThreadTitleDetails(details.sidebarThreadId)
+                    : undefined;
+                const isNamingSidebarThread = !!sidebarDetails && !sidebarDetails.hasCustomTitle;
+                const isTabTitle = !!details.sidebarThreadId && !isNamingSidebarThread;
                 /**
-                 * A side chat keeps its name once it has a single word, so its tab doesn't change
+                 * A chat tab keeps its name once it has a single word, so its tab doesn't change
                  * after every reply.
                  */
                 if (
-                    isSideChat &&
+                    isTabTitle &&
                     details.title !== aiChatTabLabel &&
                     !/\s/.test(details.title.trim())
                 ) {
                     return;
                 }
-                /** A side chat's title only shows on its tab when it is short enough. */
-                if (isSideChat && details.hasCustomTitle && !isTabName(details.title)) {
+                /**
+                 * The initial chat tab keeps `aiChatTabLabel`; other tabs only keep short custom
+                 * names.
+                 */
+                if (isTabTitle && details.hasCustomTitle) {
+                    if (details.title === aiChatTabLabel || isTabName(details.title)) {
+                        return details.title;
+                    }
                     await store.updateThread(threadId, {
                         hasCustomTitle: false,
                     });
-                } else if (details.hasCustomTitle) {
+                } else if (!isNamingSidebarThread && details.hasCustomTitle) {
                     await renamePlaceholderBranch({
                         threadId,
+                        sidebarThreadId: details.sidebarThreadId,
                         branch: createWorktreeName(details.title),
                     });
                     return details.title;
@@ -2788,7 +2853,7 @@ export default definePluginServer({
                     prompt: createThreadTitlePrompt({
                         ...(firstMessage == undefined
                             ? {
-                                  thread: details,
+                                  thread: isNamingSidebarThread ? sidebarDetails : details,
                                   items: await store.readConversationMessages({
                                       threadId,
                                       kinds: titleMessageKinds,
@@ -2802,25 +2867,38 @@ export default definePluginServer({
                                       },
                                   ],
                               }),
-                        isSideChat,
+                        isTabTitle,
                     }),
                 });
-                const generatedTitle = isSideChat
+                const generatedTitle = isTabTitle
                     ? parseGeneratedTabName(reply)
                     : parseGeneratedTitle(reply);
                 if (!generatedTitle) {
                     return undefined;
+                } else if (isNamingSidebarThread) {
+                    const title = await store.setSidebarThreadGeneratedTitle({
+                        sidebarThreadId: sidebarDetails.id,
+                        title: generatedTitle,
+                    });
+                    await renamePlaceholderBranch({
+                        threadId,
+                        sidebarThreadId: sidebarDetails.id,
+                        branch: createWorktreeName(title),
+                    });
+                    return title;
+                } else {
+                    const title = await store.setGeneratedTitle({
+                        threadId,
+                        title: generatedTitle,
+                        isFinal: !isTabTitle,
+                    });
+                    await renamePlaceholderBranch({
+                        threadId,
+                        sidebarThreadId: details.sidebarThreadId,
+                        branch: createWorktreeName(title),
+                    });
+                    return title;
                 }
-                const title = await store.setGeneratedTitle({
-                    threadId,
-                    title: generatedTitle,
-                    isFinal: !isSideChat,
-                });
-                await renamePlaceholderBranch({
-                    threadId,
-                    branch: createWorktreeName(title),
-                });
-                return title;
             } catch (error) {
                 log.warning(`Generating a thread title failed: ${extractErrorMessage(error)}`);
                 return undefined;
@@ -2834,10 +2912,17 @@ export default definePluginServer({
          */
         async function renamePlaceholderBranch({
             threadId,
+            sidebarThreadId,
             branch,
-        }: Readonly<{threadId: string; branch: string}>) {
+        }: Readonly<{
+            /** Only needed for a chat outside the sidebar, which has no `sidebarThreadId`. */
+            threadId?: ChatThreadId | undefined;
+            sidebarThreadId: SidebarThreadId | null | undefined;
+            branch: string;
+        }>) {
+            const targetId = sidebarThreadId || assertWrap.isDefined(threadId);
             try {
-                const thread = await store.findWorktreeDetails(threadId);
+                const thread = await store.findWorktreeDetails(targetId);
                 if (
                     !thread.worktreeBranch ||
                     !isPlaceholderWorktreeName(thread.worktreeBranch) ||
@@ -2876,13 +2961,29 @@ export default definePluginServer({
                         timeout: gitTimeout,
                     },
                 );
-                await store.updateThread(threadId, {
-                    worktreeBranch: branch,
-                });
+                if (sidebarThreadId) {
+                    await store.updateSidebarThread(sidebarThreadId, {
+                        worktreeBranch: branch,
+                    });
+                    const chatIds = await store.listActiveChatIds({
+                        sidebarThreadId,
+                    });
+                    await Promise.all(
+                        chatIds.map((id) => {
+                            return store.updateThread(id, {
+                                worktreeBranch: branch,
+                            });
+                        }),
+                    );
+                } else {
+                    await store.updateThread(assertWrap.isDefined(threadId), {
+                        worktreeBranch: branch,
+                    });
+                }
                 return true;
             } catch (error) {
                 log.warning(
-                    `Renaming thread ${threadId}'s branch failed: ${extractErrorMessage(error)}`,
+                    `Renaming thread ${targetId}'s branch failed: ${extractErrorMessage(error)}`,
                 );
                 return false;
             }
@@ -2909,7 +3010,7 @@ export default definePluginServer({
          * delivery reads the thread's provider before its session exists to be stopped.
          */
         async function queueProviderChange<Result>(
-            threadId: string,
+            threadId: ChatThreadId,
             change: () => Promise<Result>,
         ) {
             return await getOrSetFromMap(providerChanges, threadId, () => new PromiseQueue()).add(
@@ -2917,7 +3018,7 @@ export default definePluginServer({
             );
         }
 
-        function trackStart(threadId: string, start: Promise<void>) {
+        function trackStart(threadId: ChatThreadId, start: Promise<void>) {
             const tracked = start.finally(() => {
                 if (pendingStarts.get(threadId) === tracked) {
                     pendingStarts.delete(threadId);
@@ -2928,7 +3029,10 @@ export default definePluginServer({
         }
 
         /** Shows the user's message in the thread right away and marks the thread running. */
-        async function recordMessage({threadId, text}: Readonly<{threadId: string; text: string}>) {
+        async function recordMessage({
+            threadId,
+            text,
+        }: Readonly<{threadId: ChatThreadId; text: string}>) {
             const status = await store.readThreadStatus(threadId);
             const isNewTurn =
                 status !== ThreadStatus.Running && status !== ThreadStatus.NeedsApproval;
@@ -2961,7 +3065,7 @@ export default definePluginServer({
             order,
             isNewTurn,
         }: Readonly<{
-            threadId: string;
+            threadId: ChatThreadId;
             text: string;
             itemId: string;
             order: number;
@@ -3048,7 +3152,10 @@ export default definePluginServer({
          * provider after the first message and in the thread's final folder, without holding up the
          * caller.
          */
-        async function sendMessage({threadId, text}: Readonly<{threadId: string; text: string}>) {
+        async function sendMessage({
+            threadId,
+            text,
+        }: Readonly<{threadId: ChatThreadId; text: string}>) {
             const recorded = await recordMessage({
                 threadId,
                 text,
@@ -3088,7 +3195,7 @@ export default definePluginServer({
             threadId,
             command,
         }: Readonly<{
-            threadId: string;
+            threadId: ChatThreadId;
             command: string;
         }>) {
             const {status, cwd} = await store.findShellDetails(threadId);
@@ -3157,7 +3264,8 @@ export default definePluginServer({
             isStartAwaited,
             origin,
             prUrl,
-            parentThreadId,
+            sidebarThreadId,
+            isSidebarThread,
             isPriority,
             authMethodId,
             customProviderId,
@@ -3187,32 +3295,52 @@ export default definePluginServer({
             ) {
                 throw new Error('You do not have access to start this thread.');
             }
+            const resolvedCwd = cwd ? normalizePath(cwd) : folder;
+            const ownerUserId = host.findRequestUser()?.id;
+            const createdSidebarThread =
+                isSidebarThread || (!sidebarThreadId && sidebarThreadOrigins.includes(origin))
+                    ? await store.createSidebarThread({
+                          id:
+                              sidebarThreadId ||
+                              (createCuid2() satisfies string as SidebarThreadId),
+                          repoPath: owningRepo,
+                          cwd: resolvedCwd,
+                          title: customTitle || createThreadTitle(text),
+                          hasCustomTitle: !!customTitle,
+                          isPriority: !!isPriority,
+                          ownerUserId,
+                      })
+                    : undefined;
+            const resolvedSidebarThreadId =
+                createdSidebarThread?.id || sidebarThreadId || undefined;
             const {id} = await store.createThread({
-                id: requestedId || createCuid2(),
+                id: requestedId || (createCuid2() satisfies string as ChatThreadId),
                 /**
                  * The sidebar groups threads by `repoPath`, so a thread started in a worktree (such
                  * as from an AI Chat tab on a worktree folder) belongs to its main checkout.
                  */
                 repoPath: owningRepo,
-                cwd: cwd ? normalizePath(cwd) : folder,
+                cwd: resolvedCwd,
                 provider,
                 model,
                 effort,
                 speedTier,
                 isUltracodeEnabled: !!isUltracodeEnabled,
                 runtimeMode,
-                title:
-                    customTitle ||
-                    (origin === ThreadOrigin.SideChat ? aiChatTabLabel : createThreadTitle(text)),
-                hasCustomTitle: !!customTitle,
+                title: createdSidebarThread
+                    ? aiChatTabLabel
+                    : customTitle ||
+                      (resolvedSidebarThreadId ? aiChatTabLabel : createThreadTitle(text)),
+                /** Counts as named so title generation never renames this first tab. */
+                hasCustomTitle: !!createdSidebarThread || !!customTitle,
                 origin,
                 prUrl,
-                parentThreadId,
-                isPriority: !!isPriority,
+                sidebarThreadId: resolvedSidebarThreadId,
+                isPriority: !resolvedSidebarThreadId && !!isPriority,
                 authMethodId,
                 customProviderId,
                 pluginLaunch,
-                ownerUserId: host.findRequestUser()?.id,
+                ownerUserId,
             });
             /** A plain checkout that can't have worktrees starts the thread in place instead. */
             const isWorktreeMade = isInWorktree && (await host.canCreateWorktree(folder));
@@ -3255,6 +3383,7 @@ export default definePluginServer({
                         await tracePerfSpan('move to new worktree', () => {
                             return moveThreadToNewWorktree({
                                 threadId: id,
+                                sidebarThreadId: resolvedSidebarThreadId,
                                 folder,
                                 name: worktreeName,
                             });
@@ -3315,6 +3444,9 @@ export default definePluginServer({
             }
             return {
                 thread: await store.findThread(id),
+                sidebarThread: createdSidebarThread
+                    ? await store.findSidebarThread(createdSidebarThread.id)
+                    : undefined,
             };
         }
 
@@ -3354,7 +3486,7 @@ export default definePluginServer({
             threadId,
             originDefault,
         }: Readonly<{
-            threadId: string;
+            threadId: ChatThreadId;
             originDefault: Readonly<ModelDefault>;
         }>) {
             const thread = await store.findModelDetails(threadId);
@@ -3391,6 +3523,12 @@ export default definePluginServer({
             });
         }
 
+        /**
+         * Each `(cwd, origin)` pair's queue so concurrent plugin sends don't create duplicate
+         * threads.
+         */
+        const pluginThreadSends = new Map<string, PromiseQueue>();
+
         const pluginExports: BuildServerExports = {
             findPluginThread,
             findPluginThreads,
@@ -3400,57 +3538,66 @@ export default definePluginServer({
                 });
             },
             async sendToPluginThread({cwd, origin, prUrl, text}) {
-                const [
-                    existing,
-                    settings,
-                ] = await Promise.all([
-                    findPluginThread({
-                        cwd,
-                        origin,
-                    }),
-                    host.loadSettings(),
-                ]);
-                const modelDefaults = readModelDefaults(settings);
-                if (existing) {
-                    const originDefault = modelDefaults.origins?.[origin];
-                    if (originDefault) {
-                        await switchToOriginModel({
-                            threadId: existing.id,
-                            originDefault,
-                        });
-                    }
-                    await sendMessage({
-                        threadId: existing.id,
-                        text,
-                    });
-                    return await store.findThread(existing.id);
-                }
                 const folder = normalizePath(cwd);
-                const modelDefault = resolveThreadModelDefault({
-                    defaults: modelDefaults,
-                    folder: host.findFolderRepoPath(folder) || folder,
-                    origin,
-                });
-                return (
-                    await createThread({
-                        id: undefined,
-                        folder,
-                        provider: modelDefault.provider,
-                        model: modelDefault.model,
-                        effort: modelDefault.effort,
-                        speedTier: modelDefault.speedTier || undefined,
-                        isUltracodeEnabled: modelDefault.isUltracodeEnabled,
-                        customProviderId: modelDefault.customProviderId,
-                        runtimeMode: RuntimeMode.FullAccess,
-                        text,
-                        isInWorktree: false,
-                        isStartAwaited: false,
+                const queueKey = `${folder}\0${origin}`;
+                return await getOrSetFromMap(
+                    pluginThreadSends,
+                    queueKey,
+                    () => new PromiseQueue(),
+                ).add(async () => {
+                    const [
+                        existing,
+                        settings,
+                    ] = await Promise.all([
+                        findPluginThread({
+                            cwd: folder,
+                            origin,
+                        }),
+                        host.loadSettings(),
+                    ]);
+                    const modelDefaults = readModelDefaults(settings);
+                    if (existing) {
+                        const existingId = existing.id satisfies string as ChatThreadId;
+                        const originDefault = modelDefaults.origins?.[origin];
+                        if (originDefault) {
+                            await switchToOriginModel({
+                                threadId: existingId,
+                                originDefault,
+                            });
+                        }
+                        await sendMessage({
+                            threadId: existingId,
+                            text,
+                        });
+                        return await store.findThread(existingId);
+                    }
+                    const modelDefault = resolveThreadModelDefault({
+                        defaults: modelDefaults,
+                        folder: host.findFolderRepoPath(folder) || folder,
                         origin,
-                        prUrl,
-                    })
-                ).thread;
+                    });
+                    return (
+                        await createThread({
+                            id: undefined,
+                            folder,
+                            provider: modelDefault.provider,
+                            model: modelDefault.model,
+                            effort: modelDefault.effort,
+                            speedTier: modelDefault.speedTier || undefined,
+                            isUltracodeEnabled: modelDefault.isUltracodeEnabled,
+                            customProviderId: modelDefault.customProviderId,
+                            runtimeMode: RuntimeMode.FullAccess,
+                            text,
+                            isInWorktree: false,
+                            isStartAwaited: false,
+                            origin,
+                            prUrl,
+                        })
+                    ).thread;
+                });
             },
-            async compactThread(threadId) {
+            async compactThread(pluginThreadId) {
+                const threadId = pluginThreadId satisfies string as ChatThreadId;
                 if ((await store.findProviderFolder(threadId)).provider === AiProvider.Claude) {
                     await sendMessage({
                         threadId,
@@ -3480,7 +3627,7 @@ export default definePluginServer({
             }) {
                 return (
                     await createThread({
-                        id: threadId,
+                        id: threadId satisfies string | undefined as ChatThreadId | undefined,
                         folder: cwd,
                         cwd: workingDirectory,
                         provider,
@@ -3506,7 +3653,7 @@ export default definePluginServer({
                 ).thread;
             },
             async continuePluginThread({
-                threadId,
+                threadId: pluginThreadId,
                 text,
                 model,
                 effort,
@@ -3516,6 +3663,7 @@ export default definePluginServer({
                 runtimeMode,
                 isUnattended,
             }) {
+                const threadId = pluginThreadId satisfies string as ChatThreadId;
                 const thread = await store.findPluginContinuationDetails(threadId);
                 if (!thread) {
                     return undefined;
@@ -3568,7 +3716,8 @@ export default definePluginServer({
                 });
                 return await store.findThread(threadId);
             },
-            async sendToOwnedPluginThread({threadId, text, pluginId, ownerId}) {
+            async sendToOwnedPluginThread({threadId: pluginThreadId, text, pluginId, ownerId}) {
+                const threadId = pluginThreadId satisfies string as ChatThreadId;
                 const {pluginLaunch} = await store.findSessionDetails(threadId);
                 assertPluginLaunchOwner({
                     threadId,
@@ -3585,19 +3734,37 @@ export default definePluginServer({
             renamePluginThreadOwner: store.renamePluginThreadOwner,
             async interruptPluginThread(threadId) {
                 await calls.interrupt({
-                    threadId,
+                    threadId: threadId satisfies string as ChatThreadId,
                 });
             },
             async archivePluginThread(threadId) {
                 await calls.archiveThread({
-                    threadId,
+                    threadId: threadId satisfies string as ChatThreadId,
                 });
             },
             readOwnedPluginThread: store.readOwnedPluginThread,
             async archiveOwnedPluginThread(params) {
-                if (await store.readOwnedPluginThread(params)) {
+                if (!(await store.readOwnedPluginThread(params))) {
+                    return;
+                }
+                const {sidebarThreadId} = await store.findThread(
+                    params.threadId satisfies string as ChatThreadId,
+                );
+                /** Archiving a sidebar thread's only chat would leave its row empty. */
+                if (
+                    sidebarThreadId &&
+                    (
+                        await store.listActiveChatIds({
+                            sidebarThreadId,
+                        })
+                    ).length <= 1
+                ) {
+                    await calls.archiveSidebarThread({
+                        sidebarThreadId,
+                    });
+                } else {
                     await calls.archiveThread({
-                        threadId: params.threadId,
+                        threadId: params.threadId satisfies string as ChatThreadId,
                     });
                 }
             },
@@ -3617,7 +3784,7 @@ export default definePluginServer({
             folder,
             path,
         }: Readonly<
-            {threadId: string; path: string} & PartialWithUndefined<{
+            {threadId: ChatThreadId; path: string} & PartialWithUndefined<{
                 /** Resolves a relative `path`. Defaults to the thread's own folder. */
                 folder: string;
             }>
@@ -3988,11 +4155,9 @@ export default definePluginServer({
                 const items = await store.readFinishedItems(threadId);
                 const sourceSessionId = details.providerSessionId;
                 const forkSession = providers[details.provider].forkSession;
-                const parentThreadId =
-                    details.parentThreadId ||
-                    (sidebarThreadOrigins.includes(details.origin) ? threadId : undefined);
+                const sidebarThreadId = details.sidebarThreadId || undefined;
                 const {id} = await store.createThread({
-                    id: createCuid2(),
+                    id: createCuid2() satisfies string as ChatThreadId,
                     repoPath: details.repoPath,
                     cwd: details.cwd,
                     provider: details.provider,
@@ -4004,9 +4169,9 @@ export default definePluginServer({
                     title: 'Fork',
                     hasCustomTitle: true,
                     origin: findNewThreadOrigin({
-                        parentThreadId,
+                        sidebarThreadId,
                     }),
-                    parentThreadId,
+                    sidebarThreadId,
                     authMethodId: details.authMethodId,
                     customProviderId: details.customProviderId,
                     pluginLaunch: details.pluginLaunch,
@@ -4043,38 +4208,53 @@ export default definePluginServer({
                 return ok;
             },
             async moveToWorktree({threadId, folder, branchName}) {
-                const thread = await store.findWorktreeDetails(threadId);
-                if (thread.worktreeBranch) {
+                const thread = await store.findThread(threadId);
+                const sidebarThreadId = thread.sidebarThreadId || undefined;
+                const worktreeDetails = await store.findWorktreeDetails(
+                    sidebarThreadId || threadId,
+                );
+                if (worktreeDetails.worktreeBranch) {
                     throw new Error('This thread is already in its own worktree.');
                 }
-                /** An AI Chat tab works in its thread's folder, so the thread's tabs move with it. */
-                const sideChatIds = await store.listSideChatIds({
-                    parentThreadId: threadId,
-                    cwd: thread.cwd,
-                });
+                /** All AI Chat tabs in a sidebar thread share its folder and move together. */
+                const peerChatIds = sidebarThreadId
+                    ? (
+                          await store.listActiveChatIds({
+                              sidebarThreadId,
+                              cwd: worktreeDetails.cwd,
+                          })
+                      ).filter((id) => id !== threadId)
+                    : [];
+                const sidebarDetails = sidebarThreadId
+                    ? await store.findSidebarThreadTitleDetails(sidebarThreadId)
+                    : undefined;
                 /**
-                 * The current title may still be the first message's raw text. Without a generated
-                 * title, the branch gets a placeholder name that a later title replaces.
+                 * An untitled thread's current title may still be the first message's raw text.
+                 * Without a generated title, the branch gets a placeholder name that a later title
+                 * replaces.
                  */
                 const name =
                     branchName ||
                     createWorktreeName(
-                        (await tracePerfSpan('generate thread title', () => {
-                            return generateThreadTitle({
-                                threadId,
-                            });
-                        })) || '',
+                        (sidebarDetails?.hasCustomTitle
+                            ? sidebarDetails.title
+                            : await tracePerfSpan('generate thread title', () => {
+                                  return generateThreadTitle({
+                                      threadId,
+                                  });
+                              })) || '',
                     );
                 await tracePerfSpan('move to new worktree', () => {
                     return moveThreadToNewWorktree({
                         threadId,
-                        folder: folder ? normalizePath(folder) : thread.cwd,
+                        sidebarThreadId,
+                        folder: folder ? normalizePath(folder) : worktreeDetails.cwd,
                         name,
                     });
                 });
                 const movedThread = await store.findThread(threadId);
                 await Promise.all(
-                    sideChatIds.map((id) => {
+                    peerChatIds.map((id) => {
                         return store.updateThread(id, {
                             cwd: movedThread.cwd,
                             worktreeBranch: name,
@@ -4085,7 +4265,7 @@ export default definePluginServer({
                     return Promise.all(
                         [
                             threadId,
-                            ...sideChatIds,
+                            ...peerChatIds,
                         ].map((id) => stopSessionAfterTurn(id)),
                     );
                 });
@@ -4095,6 +4275,7 @@ export default definePluginServer({
             },
             async moveToExistingWorktree({threadId, folder}) {
                 const thread = await store.findThread(threadId);
+                const sidebarThreadId = thread.sidebarThreadId || undefined;
                 const worktreePath = normalizePath(folder);
                 const [
                     currentCheckout,
@@ -4103,11 +4284,7 @@ export default definePluginServer({
                     readCheckoutState(thread.cwd).catch(() => undefined),
                     readCheckoutState(worktreePath).catch(() => undefined),
                 ]);
-                if (thread.parentThreadId) {
-                    throw new Error(
-                        "An AI Chat tab works in its thread's folder, so move that thread instead.",
-                    );
-                } else if (thread.worktreeBranch || currentCheckout?.isLinkedWorktree) {
+                if (thread.worktreeBranch || currentCheckout?.isLinkedWorktree) {
                     /** `createWorktreeThreads` could give the worktree it left a new, empty thread. */
                     throw new Error(`This thread is already in a worktree, at ${thread.cwd}.`);
                 } else if (
@@ -4119,14 +4296,24 @@ export default definePluginServer({
                         `${folder} isn't a git worktree on a branch directly inside ${thread.repoPath}.`,
                     );
                 }
-                const sideChatIds = await store.listSideChatIds({
-                    parentThreadId: threadId,
-                    cwd: thread.cwd,
-                });
+                if (sidebarThreadId) {
+                    await store.updateSidebarThread(sidebarThreadId, {
+                        cwd: worktreePath,
+                        worktreeBranch: worktree.branch,
+                    });
+                }
+                const peerChatIds = sidebarThreadId
+                    ? (
+                          await store.listActiveChatIds({
+                              sidebarThreadId,
+                              cwd: thread.cwd,
+                          })
+                      ).filter((id) => id !== threadId)
+                    : [];
                 await awaitedForEach(
                     [
                         threadId,
-                        ...sideChatIds,
+                        ...peerChatIds,
                     ],
                     async (id) => {
                         /**
@@ -4628,17 +4815,29 @@ export default definePluginServer({
                     title,
                     hasCustomTitle: true,
                 });
-                await renamePlaceholderBranch({
-                    threadId,
-                    branch: createWorktreeName(title),
-                });
                 return {
                     thread: await store.findThread(threadId),
                 };
             },
-            async setThreadPriority({threadId, isPriority}) {
+            async renameSidebarThread({sidebarThreadId, title}) {
+                await store.updateSidebarThread(sidebarThreadId, {
+                    title,
+                    hasCustomTitle: true,
+                });
+                await renamePlaceholderBranch({
+                    sidebarThreadId,
+                    branch: createWorktreeName(title),
+                });
                 return {
-                    thread: await store.setThreadPriority(threadId, isPriority),
+                    sidebarThread: await store.findSidebarThread(sidebarThreadId),
+                };
+            },
+            async setSidebarThreadPriority({sidebarThreadId, isPriority}) {
+                return {
+                    sidebarThread: await store.setSidebarThreadPriority(
+                        sidebarThreadId,
+                        isPriority,
+                    ),
                 };
             },
             async markThreadRead({threadId}) {
@@ -4697,22 +4896,31 @@ export default definePluginServer({
                     unpushedCommitCount: Number(unpushedCommitCount),
                 };
             },
-            async archiveThread({threadId, deleteWorktree}) {
-                const thread = await store.findWorktreeDetails(threadId);
+            async archiveThread({threadId}) {
+                await store.archiveThread(threadId);
+                await tracePerfSpan('stop session', () => stopSession(threadId));
+                return ok;
+            },
+            async archiveSidebarThread({sidebarThreadId, deleteWorktree}) {
+                const thread = await store.findWorktreeDetails(sidebarThreadId);
                 /**
                  * Archived before stopping, so the sidebar drops the thread right away instead of
                  * after the agent process exits, which can take seconds while the PTY daemon is
                  * busy.
                  */
-                await store.archiveThread(threadId);
-                await tracePerfSpan('stop session', () => stopSession(threadId));
+                const archivedChatIds = await store.archiveSidebarThread(sidebarThreadId);
+                await tracePerfSpan('stop sessions', () => {
+                    return Promise.all(archivedChatIds.map((chatId) => stopSession(chatId)));
+                });
                 await tracePerfSpan('kill shells', async () => {
                     try {
                         const sessions = await host.getFolderSessions(thread.cwd);
                         await Promise.all(
                             getEnumValues(PaneKind).flatMap((kind) => {
                                 return sessions[kind]
-                                    .filter((session) => session.scope === toThreadScope(threadId))
+                                    .filter((session) => {
+                                        return session.scope === toThreadScope(sidebarThreadId);
+                                    })
                                     .map((session) => {
                                         return host.killPaneSession({
                                             folder: thread.cwd,
@@ -4724,7 +4932,7 @@ export default definePluginServer({
                         );
                     } catch (error) {
                         log.warning(
-                            `Killing the shells of archived thread ${threadId} failed: ${extractErrorMessage(error)}`,
+                            `Killing the shells of archived thread ${sidebarThreadId} failed: ${extractErrorMessage(error)}`,
                         );
                     }
                 });
@@ -4739,7 +4947,7 @@ export default definePluginServer({
                             worktreePath: thread.cwd,
                         }).catch((error: unknown) => {
                             log.warning(
-                                `Deleting the worktree of archived thread ${threadId} failed: ${extractErrorMessage(error)}`,
+                                `Deleting the worktree of archived thread ${sidebarThreadId} failed: ${extractErrorMessage(error)}`,
                             );
                         });
                     }
@@ -4749,8 +4957,8 @@ export default definePluginServer({
             listArchivedThreads(request) {
                 return store.listArchivedThreads(request);
             },
-            async unarchiveThread({threadId}) {
-                const archived = await store.findArchivedThread(threadId);
+            async unarchiveSidebarThread({sidebarThreadId}) {
+                const archived = await store.findArchivedSidebarThread(sidebarThreadId);
                 /**
                  * Done before unarchiving, since the deleted-worktree sweep would archive the
                  * thread again while its folder is still missing.
@@ -4761,23 +4969,21 @@ export default definePluginServer({
                               await host.createWorktree({
                                   folder: archived.repoPath,
                                   name: archived.worktreeBranch,
-                                  scope: toThreadScope(threadId),
+                                  scope: toThreadScope(sidebarThreadId),
                               })
                           ).worktreePath
                         : undefined;
-                const thread = await store.unarchiveThread({
-                    threadId,
+                const result = await store.unarchiveSidebarThread({
+                    sidebarThreadId,
                     cwd: worktreePath ? normalizePath(worktreePath) : undefined,
                 });
-                if (worktreePath) {
+                if (worktreePath && result.chats[0]) {
                     await addNotice({
-                        threadId,
+                        threadId: result.chats[0].id,
                         text: `Unarchived into a new worktree of branch ${archived.worktreeBranch} at ${worktreePath}.`,
                     });
                 }
-                return {
-                    thread,
-                };
+                return result;
             },
             async startVoiceCall({sdpOffer}) {
                 if (
@@ -4826,8 +5032,8 @@ export default definePluginServer({
             return async (
                 request: Readonly<
                     PartialWithUndefined<{
-                        threadId: string | null;
-                        parentThreadId: string | null;
+                        threadId: ChatThreadId | null;
+                        sidebarThreadId: SidebarThreadId | null;
                         target: Readonly<McpTarget>;
                         requestId: string;
                     }>
@@ -4836,7 +5042,7 @@ export default definePluginServer({
                 await awaitedForEach(
                     [
                         checksThreadOnRead ? undefined : request.threadId,
-                        request.parentThreadId,
+                        request.sidebarThreadId,
                         request.target && 'threadId' in request.target
                             ? request.target.threadId
                             : undefined,
@@ -4863,6 +5069,7 @@ export default definePluginServer({
             context: {
                 calls,
                 findThread: store.findThread,
+                findSidebarThreadIfExists: store.findSidebarThreadIfExists.bind(store),
                 findSessionDetails: store.findSessionDetails.bind(store),
                 isThreadActive: store.isThreadActive,
                 assertThreadVisible: store.assertThreadVisible,
@@ -4929,12 +5136,12 @@ export default definePluginServer({
                     });
                 },
                 showFile: showThreadFile,
-                showSideChat({threadId, parentThreadId}) {
+                showChatTab({threadId, sidebarThreadId}) {
                     emit(
-                        'showSideChat',
+                        'showChatTab',
                         {
                             threadId,
-                            parentThreadId,
+                            sidebarThreadId,
                         },
                         {
                             ownerUserId: host.findRequestUser()?.id,
@@ -5026,22 +5233,41 @@ export default definePluginServer({
          */
         async function archiveThreadsWithDeletedFolders() {
             try {
-                const threadsToCheck = await store.listThreadsForDeletedFolderCheck();
-                const missingFolders = new Set(
-                    await awaitedFilter(
-                        removeDuplicates(threadsToCheck.map(({cwd}) => cwd)),
-                        isFolderMissing,
-                    ),
-                );
-                const orphanedThreadIds = threadsToCheck
+                const {sidebarThreads, standaloneThreads} =
+                    await store.listThreadsForDeletedFolderCheck();
+                const allFolders = removeDuplicates([
+                    ...sidebarThreads.map(({cwd}) => cwd),
+                    ...standaloneThreads.map(({cwd}) => cwd),
+                ]);
+                const missingFolders = new Set(await awaitedFilter(allFolders, isFolderMissing));
+                const orphanedSidebarIds = sidebarThreads
                     .filter(({cwd}) => missingFolders.has(cwd))
                     .map(({id}) => id);
-                await awaitedForEach(orphanedThreadIds, async (threadId) => {
+                const orphanedStandaloneIds = standaloneThreads
+                    .filter(({cwd}) => missingFolders.has(cwd))
+                    .map(({id}) => id);
+                const orphanedSidebarChatIds = await awaitedBlockingMap(
+                    orphanedSidebarIds,
+                    async (sidebarThreadId) => {
+                        /** Read first, since archiving hides them. */
+                        const chatIds = await store.listActiveChatIds({
+                            sidebarThreadId,
+                        });
+                        await calls.archiveSidebarThread({
+                            sidebarThreadId,
+                        });
+                        return chatIds;
+                    },
+                );
+                await awaitedForEach(orphanedStandaloneIds, async (threadId) => {
                     await calls.archiveThread({
                         threadId,
                     });
                 });
-                return orphanedThreadIds;
+                return [
+                    ...orphanedSidebarChatIds.flat(),
+                    ...orphanedStandaloneIds,
+                ];
             } catch (error) {
                 log.warning(
                     `Archiving threads with deleted folders failed: ${extractErrorMessage(error)}`,
@@ -5065,17 +5291,23 @@ export default definePluginServer({
                         milliseconds: true,
                     },
                 ).milliseconds;
-            function isIdle(threadId: string) {
+            function isIdle(threadId: ChatThreadId) {
                 return (sessionActivity.get(threadId) ?? 0) < activeSince;
             }
-            function isCurrentIdleSession(threadId: string, session: Promise<ProviderSession>) {
+            function isCurrentIdleSession(
+                threadId: ChatThreadId,
+                session: Promise<ProviderSession>,
+            ) {
                 return (
                     !shutdown.signal.aborted &&
                     sessions.get(threadId) === session &&
                     isIdle(threadId)
                 );
             }
-            async function releaseIfIdle(threadId: string, session: Promise<ProviderSession>) {
+            async function releaseIfIdle(
+                threadId: ChatThreadId,
+                session: Promise<ProviderSession>,
+            ) {
                 const started = await session.catch(() => undefined);
                 if (
                     !started ||
@@ -5130,27 +5362,14 @@ export default definePluginServer({
                 ) {
                     return;
                 }
-                const modelDefaults = readModelDefaults(await host.loadSettings());
                 await awaitedForEach(worktrees, async (worktree) => {
                     const folder = normalizePath(worktree.path);
                     const repoPath = host.findFolderRepoPath(folder) || folder;
-                    const modelDefault = resolveThreadModelDefault({
-                        defaults: modelDefaults,
-                        folder: repoPath,
-                        origin: ThreadOrigin.User,
-                    });
-                    await store.createThread({
-                        id: createCuid2(),
+                    await store.createSidebarThread({
+                        id: createCuid2() satisfies string as SidebarThreadId,
                         repoPath,
                         cwd: folder,
                         worktreeBranch: worktree.branch,
-                        provider: modelDefault.provider,
-                        model: modelDefault.model,
-                        effort: modelDefault.effort,
-                        speedTier: modelDefault.speedTier,
-                        isUltracodeEnabled: !!modelDefault.isUltracodeEnabled,
-                        customProviderId: modelDefault.customProviderId,
-                        runtimeMode: RuntimeMode.FullAccess,
                         title: worktree.name,
                     });
                 });
@@ -5229,7 +5448,7 @@ export default definePluginServer({
                         }),
                     ),
                     isThreadInUse(threadId) {
-                        return sessions.has(threadId);
+                        return sessions.has(threadId satisfies string as ChatThreadId);
                     },
                 });
             } catch (error) {
@@ -5257,7 +5476,7 @@ export default definePluginServer({
         async function resumeThread({
             threadId,
             turnMessages,
-        }: Readonly<{threadId: string; turnMessages: ReadonlyArray<string>}>) {
+        }: Readonly<{threadId: ChatThreadId; turnMessages: ReadonlyArray<string>}>) {
             await sendMessage({
                 threadId,
                 text: buildResumeMessage([...turnMessages]),
@@ -5272,7 +5491,11 @@ export default definePluginServer({
             threadId,
             turnId,
             turnMessages,
-        }: Readonly<{threadId: string; turnId: string; turnMessages: ReadonlyArray<string>}>) {
+        }: Readonly<{
+            threadId: ChatThreadId;
+            turnId: string;
+            turnMessages: ReadonlyArray<string>;
+        }>) {
             turnIds.set(threadId, turnId);
             const isNew = new Promise<boolean>((resolve) => {
                 attachListeners.set(threadId, resolve);
@@ -5436,15 +5659,25 @@ export default definePluginServer({
             exports: pluginExports,
             folderHooks: {
                 async archiveRepoThreads(repoPath) {
-                    const threads = await store.listActiveRepoThreads(repoPath);
-                    await Promise.all(
-                        threads.map(async ({id}) => {
+                    const {sidebarThreads, standaloneThreads} =
+                        await store.listActiveRepoThreads(repoPath);
+                    await Promise.all([
+                        ...sidebarThreads.map(async ({id}) => {
+                            await calls.archiveSidebarThread({
+                                sidebarThreadId: id,
+                            });
+                        }),
+                        ...standaloneThreads.map(async ({id}) => {
                             await calls.archiveThread({
                                 threadId: id,
                             });
                         }),
-                    );
-                    if (threads.length && (await store.listActiveRepoThreads(repoPath)).length) {
+                    ]);
+                    const remaining = await store.listActiveRepoThreads(repoPath);
+                    if (
+                        (sidebarThreads.length || standaloneThreads.length) &&
+                        (remaining.sidebarThreads.length || remaining.standaloneThreads.length)
+                    ) {
                         throw new Error(
                             'A thread opened while archiving. The folder is still visible.',
                         );

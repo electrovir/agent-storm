@@ -57,18 +57,24 @@ import {
     viraThemeByKeys,
     type ViraMenuItemEntry,
 } from 'vira';
-import {type Thread} from '../../build-api.js';
+import {
+    ThreadStatus,
+    type SidebarThread,
+    type SidebarThreadId,
+    type Thread,
+} from '../../build-api.js';
 import {buildClient} from '../../util/build-client.js';
 import {setRepoCollapsed} from '../../util/build-local-db.client.js';
 import {buildMemory} from '../../util/build-memory.js';
 import {
     confirmThreadArchive,
-    findStateThread,
+    findSidebarThread,
     findThreadRepos,
     loadThreads,
     newThreadSubPath,
-    removeThread,
-    storeThread,
+    removeSidebarThread,
+    storeChat,
+    storeSidebarThread,
     type BuildState,
 } from '../../util/build-state.js';
 import {groupSidebarFolders, moveFolderToGroup} from '../../util/sidebar-folder-groups.js';
@@ -77,13 +83,9 @@ import {
     getSavedReposByPath,
     moveInManualOrder,
 } from '../../util/sidebar-groups.js';
-import {isThreadWorking} from '../../util/thread-activity.js';
+import {isThreadWorking, statusPriority} from '../../util/thread-activity.js';
 import {groupThreadsByRepo, type ThreadRepoGroup} from '../../util/thread-timeline.js';
-import {
-    paneThreadSidebarStatus,
-    sidebarStatusDisplays,
-    sideChatSidebarStatus,
-} from './thread-display.js';
+import {paneThreadSidebarStatus, sidebarStatusDisplays} from './thread-display.js';
 import {VirBuildAddFolderModal} from './vir-build-add-folder-modal.element.js';
 import {VirBuildArchivedThreadsModal} from './vir-build-archived-threads-modal.element.js';
 import {
@@ -92,7 +94,7 @@ import {
 } from './vir-build-quick-search-modal.element.js';
 import {VirBuildSidebarFolderGroup} from './vir-build-sidebar-folder-group.element.js';
 import {VirBuildSidebarHeader} from './vir-build-sidebar-header.element.js';
-import {VirBuildThreadRow} from './vir-build-thread-row.element.js';
+import {VirBuildThreadRow, type SidebarThreadActivity} from './vir-build-thread-row.element.js';
 import {VirFolderSettingsModal} from './vir-folder-settings-modal.element.js';
 
 const repoChevronIcon = ViraIcon.assign({
@@ -134,9 +136,16 @@ const collapsedRepoPathsByList = new WeakMap<
     ReadonlySet<string>
 >();
 const emptyThreads: NonNullable<BuildState['threads']['value']> = [];
-const sideChatActivityByList = new WeakMap<
-    BuildState['sideChats']['value'],
-    ReturnType<typeof collectSideChatActivity>
+const emptySidebarThreadActivity: SidebarThreadActivity = {
+    status: ThreadStatus.Idle,
+    isAskingQuestion: false,
+    backgroundTaskCount: 0,
+    hasUnreadReply: false,
+    hasActiveChat: false,
+};
+const chatActivityByList = new WeakMap<
+    BuildState['chats']['value'],
+    ReturnType<typeof collectChatActivity>
 >();
 /** Skips recollecting the folders with working or asking panes while the pane list is unchanged. */
 const paneActivityByList = new WeakMap<
@@ -149,7 +158,7 @@ const groupsByRepos = new WeakMap<
 >();
 const threadIndexesByGroups = new WeakMap<
     ReadonlyArray<Readonly<ThreadRepoGroup>>,
-    ReadonlyMap<Thread['repoPath'], ReadonlyArray<Readonly<Thread>>>
+    ReadonlyMap<SidebarThread['repoPath'], ReadonlyArray<Readonly<SidebarThread>>>
 >();
 
 const folderGroupsByList = new WeakMap<
@@ -194,46 +203,45 @@ function isPointerOver({
     );
 }
 
-const folderDotByThreads = new WeakMap<
-    ReadonlyArray<Readonly<Thread>>,
-    (typeof sidebarStatusDisplays)[Thread['status']]['folderDot']
->();
-
 function threadFromRowEvent(event: Event) {
     return extractEventTarget(event, VirBuildThreadRow, {
         useOriginalTarget: true,
     }).instanceInputs.thread;
 }
 
-function collectSideChatActivity(sideChats: BuildState['sideChats']['value']) {
-    const workingParentIds = new Set<Thread['id']>();
-    const askingParentIds = new Set<Thread['id']>();
-    const unreadParentIds = new Set<Thread['id']>();
-    const messageAtByParentId = new Map<Thread['id'], number>();
-    sideChats.forEach((sideChat) => {
-        const parentThreadId = sideChat.parentThreadId;
-        if (parentThreadId == undefined) {
+function collectChatActivity(chats: BuildState['chats']['value']) {
+    const activityBySidebarId = new Map<SidebarThread['id'], SidebarThreadActivity>();
+    const latestChatBySidebarId = new Map<SidebarThread['id'], Readonly<Thread>>();
+    const messageAtBySidebarId = new Map<SidebarThread['id'], number>();
+    chats.forEach((chat) => {
+        const sidebarThreadId = chat.sidebarThreadId;
+        if (sidebarThreadId == undefined) {
             return;
         }
-        if (isThreadWorking(sideChat)) {
-            workingParentIds.add(parentThreadId);
+        const existing = activityBySidebarId.get(sidebarThreadId);
+        activityBySidebarId.set(sidebarThreadId, {
+            status:
+                existing && statusPriority[existing.status] > statusPriority[chat.status]
+                    ? existing.status
+                    : chat.status,
+            isAskingQuestion: !!existing?.isAskingQuestion || chat.isAskingQuestion,
+            backgroundTaskCount: (existing?.backgroundTaskCount ?? 0) + chat.backgroundTaskCount,
+            hasUnreadReply: !!existing?.hasUnreadReply || chat.hasUnreadReply,
+            hasActiveChat: true,
+        });
+        const previousLatest = latestChatBySidebarId.get(sidebarThreadId);
+        if (!previousLatest || chat.updatedAt > previousLatest.updatedAt) {
+            latestChatBySidebarId.set(sidebarThreadId, chat);
         }
-        if (sideChat.isAskingQuestion) {
-            askingParentIds.add(parentThreadId);
-        }
-        if (sideChat.hasUnreadReply) {
-            unreadParentIds.add(parentThreadId);
-        }
-        messageAtByParentId.set(
-            parentThreadId,
-            Math.max(messageAtByParentId.get(parentThreadId) ?? 0, sideChat.lastUserMessageAt),
+        messageAtBySidebarId.set(
+            sidebarThreadId,
+            Math.max(messageAtBySidebarId.get(sidebarThreadId) ?? 0, chat.lastUserMessageAt),
         );
     });
     return {
-        workingParentIds,
-        askingParentIds,
-        unreadParentIds,
-        messageAtByParentId,
+        activityBySidebarId,
+        latestChatBySidebarId,
+        messageAtBySidebarId,
     };
 }
 
@@ -256,7 +264,10 @@ function collectPaneActivity(paneThreads: BuildState['paneThreads']['value']) {
 
 function readSidebarThreadsByRepo(groups: ReadonlyArray<Readonly<ThreadRepoGroup>>) {
     return getOrSetFromMap(threadIndexesByGroups, groups, () => {
-        const threadsByRepo = new Map<Thread['repoPath'], ReadonlyArray<Readonly<Thread>>>();
+        const threadsByRepo = new Map<
+            SidebarThread['repoPath'],
+            ReadonlyArray<Readonly<SidebarThread>>
+        >();
         groups.forEach(({repo, threads}) => {
             threadsByRepo.set(repo.path, threads);
         });
@@ -265,7 +276,7 @@ function readSidebarThreadsByRepo(groups: ReadonlyArray<Readonly<ThreadRepoGroup
 }
 
 const priorityNamesByThread = new WeakMap<
-    Readonly<Thread>,
+    Readonly<SidebarThread>,
     Readonly<{
         folderName: FolderInfo['name'] | undefined;
         branch: FolderInfo['branch'] | undefined;
@@ -279,7 +290,7 @@ function findPriorityTooltip({
     folderInfo,
     context,
 }: Readonly<{
-    thread: Readonly<Thread>;
+    thread: Readonly<SidebarThread>;
     folderInfo: Readonly<FolderInfo> | undefined;
     context: AppContext;
 }>) {
@@ -680,9 +691,9 @@ export const VirBuildSidebar = defineAppElement<{
         const isMobile = inputs.context.screenSize === ScreenSize.Mobile;
         const search = state.search;
         const threads = inputs.buildState.threads.value;
-        const sideChats = inputs.buildState.sideChats.value;
-        const sideChatActivity = getOrSetFromMap(sideChatActivityByList, sideChats, () => {
-            return collectSideChatActivity(sideChats);
+        const chats = inputs.buildState.chats.value;
+        const chatActivity = getOrSetFromMap(chatActivityByList, chats, () => {
+            return collectChatActivity(chats);
         });
         const paneThreads = inputs.buildState.paneThreads.value;
         const paneActivity = getOrSetFromMap(paneActivityByList, paneThreads, () => {
@@ -715,7 +726,7 @@ export const VirBuildSidebar = defineAppElement<{
                 sortFolders: snapshot?.settings.sortSidebarFolders,
                 folderOrder: snapshot?.settings.sidebarFolderOrder,
                 threadOrder: snapshot?.settings.sidebarThreadOrder,
-                sideChatMessageAt: sideChatActivity.messageAtByParentId,
+                chatMessageAt: chatActivity.messageAtBySidebarId,
                 onlyShowRecent: snapshot?.settings.onlyShowRecent,
                 showHidden,
                 searchQuery,
@@ -776,7 +787,10 @@ export const VirBuildSidebar = defineAppElement<{
             live &&
             inputs.buildState.hasLoadedInitialThreads.value &&
             inputs.context.consumeNotificationOpen(buildPluginId)
-                ? findStateThread(inputs.buildState, activeThreadId)
+                ? findSidebarThread(
+                      inputs.buildState,
+                      activeThreadId satisfies string as SidebarThreadId,
+                  )
                 : undefined;
         if (notificationThread) {
             if (
@@ -1112,8 +1126,8 @@ export const VirBuildSidebar = defineAppElement<{
             threads,
         }: Readonly<{
             event: PointerEvent;
-            threadId: Thread['id'];
-            threads: ReadonlyArray<Readonly<Thread>>;
+            threadId: SidebarThread['id'];
+            threads: ReadonlyArray<Readonly<SidebarThread>>;
         }>) {
             startManualDrag({
                 event,
@@ -1159,8 +1173,7 @@ export const VirBuildSidebar = defineAppElement<{
             }
         }
 
-        /** Opening a thread counts as reading it, even when its AI chat pane isn't shown. */
-        async function selectThread(thread: Readonly<Thread>) {
+        function selectThread(thread: Readonly<SidebarThread>) {
             void touchFolder(thread.repoPath);
             inputs.buildState.draftRepoPath.setValue(undefined);
             inputs.buildState.markedUnreadThreadId.setValue(undefined);
@@ -1168,16 +1181,9 @@ export const VirBuildSidebar = defineAppElement<{
             inputs.route.navigate([
                 thread.id,
             ]);
-            if (thread.hasUnreadReply) {
-                await runAction(async () => {
-                    await buildClient.call('markThreadRead', {
-                        threadId: thread.id,
-                    });
-                });
-            }
         }
 
-        async function archiveThread(thread: Readonly<Thread>) {
+        async function archiveThread(thread: Readonly<SidebarThread>) {
             if (state.archivingThreadIds.includes(thread.id)) {
                 return;
             }
@@ -1197,11 +1203,11 @@ export const VirBuildSidebar = defineAppElement<{
                     return;
                 }
                 await runAction(async () => {
-                    await buildClient.call('archiveThread', {
-                        threadId: thread.id,
+                    await buildClient.call('archiveSidebarThread', {
+                        sidebarThreadId: thread.id,
                         deleteWorktree: true,
                     });
-                    removeThread(inputs.buildState, thread.id);
+                    removeSidebarThread(inputs.buildState, thread.id);
                     if (thread.id === inputs.route.subPaths[0]) {
                         inputs.route.navigate([]);
                     }
@@ -1224,17 +1230,16 @@ export const VirBuildSidebar = defineAppElement<{
             const isCollapsed = collapsedRepoPaths?.has(group.repo.path) ?? false;
             const isDrafting =
                 draftRepoPath === group.repo.path && inputs.route.subPaths[0] === newThreadSubPath;
-            const folderDot =
-                isCollapsed && group.threads.length
-                    ? getOrSetFromMap(folderDotByThreads, group.threads, () => {
-                          const threadWithDot = group.threads.find(
-                              ({status}) => sidebarStatusDisplays[status].folderDot,
-                          );
-                          return (
-                              threadWithDot && sidebarStatusDisplays[threadWithDot.status].folderDot
-                          );
+            const folderDot = isCollapsed
+                ? group.threads
+                      .map((thread) => {
+                          return sidebarStatusDisplays[
+                              chatActivity.activityBySidebarId.get(thread.id)?.status ||
+                                  ThreadStatus.Idle
+                          ].folderDot;
                       })
-                    : undefined;
+                      .find(check.isTruthy)
+                : undefined;
             /** Counted before search filtering. */
             const threadCount = (searchThreadsByRepo?.get(group.repo.path) || group.threads).length;
             const isHidden = !!reposByPath?.get(group.repo.path)?.hiddenAtMs;
@@ -1284,30 +1289,16 @@ export const VirBuildSidebar = defineAppElement<{
                       {
                           content: isHidden ? 'Unhide folder' : 'Hide folder',
                           async onClick() {
-                              const openThreads = [
-                                  ...threadList,
-                                  ...sideChats,
-                                  ...paneThreads,
-                              ];
-                              /**
-                               * Archiving a thread leaves its side chats open, and nothing shows them
-                               * after that, so they don't count as open here.
-                               */
                               const repoThreads = isHidden
                                   ? []
-                                  : openThreads.filter((thread) => {
-                                        return (
-                                            thread.repoPath === group.repo.path &&
-                                            (!thread.parentThreadId ||
-                                                openThreads.some(
-                                                    ({id}) => id === thread.parentThreadId,
-                                                ))
-                                        );
-                                    });
+                                  : [
+                                        ...threadList,
+                                        ...paneThreads,
+                                    ].filter((thread) => thread.repoPath === group.repo.path);
                               if (
                                   repoThreads.length &&
                                   !globalThis.confirm(
-                                      `Hide ${group.repo.name}? All open threads in this folder and its worktrees will be stopped and archived, including side chats and automated work. Files and worktrees will be kept.`,
+                                      `Hide ${group.repo.name}? All open threads in this folder and its worktrees will be stopped and archived, including all of their AI chats and automated work. Files and worktrees will be kept.`,
                                   )
                               ) {
                                   return;
@@ -1375,10 +1366,13 @@ export const VirBuildSidebar = defineAppElement<{
                                         await runAction(async () => {
                                             await Promise.all(
                                                 allThreads.map(async (thread) => {
-                                                    await buildClient.call('archiveThread', {
-                                                        threadId: thread.id,
+                                                    await buildClient.call('archiveSidebarThread', {
+                                                        sidebarThreadId: thread.id,
                                                     });
-                                                    removeThread(inputs.buildState, thread.id);
+                                                    removeSidebarThread(
+                                                        inputs.buildState,
+                                                        thread.id,
+                                                    );
                                                 }),
                                             );
                                             await fetchApi(removeRepoEndpoint, HttpMethod.Post, {
@@ -1528,13 +1522,14 @@ export const VirBuildSidebar = defineAppElement<{
                                         thread.cwd === group.repo.path
                                             ? repoFolderInfo
                                             : folderInfoByPath.get(thread.cwd);
-                                    const companionSpinner = sideChatActivity.workingParentIds.has(
-                                        thread.id,
+                                    const activity =
+                                        chatActivity.activityBySidebarId.get(thread.id) ||
+                                        emptySidebarThreadActivity;
+                                    const companionSpinner = paneActivity.workingFolders.has(
+                                        thread.cwd,
                                     )
-                                        ? sideChatSidebarStatus
-                                        : paneActivity.workingFolders.has(thread.cwd)
-                                          ? paneThreadSidebarStatus
-                                          : undefined;
+                                        ? paneThreadSidebarStatus
+                                        : undefined;
                                     return html`
                                         <li
                                             data-sidebar-search-result
@@ -1550,6 +1545,7 @@ export const VirBuildSidebar = defineAppElement<{
                                         >
                                             <${VirBuildThreadRow.assign({
                                                 thread,
+                                                activity,
                                                 folderInfo,
                                                 priorityTooltip: findPriorityTooltip({
                                                     thread,
@@ -1561,14 +1557,10 @@ export const VirBuildSidebar = defineAppElement<{
                                                 isArchiving: state.archivingThreadIds.includes(
                                                     thread.id,
                                                 ),
-                                                hasUnreadReply:
-                                                    thread.hasUnreadReply ||
-                                                    sideChatActivity.unreadParentIds.has(thread.id),
                                                 companionSpinner,
-                                                isCompanionAsking:
-                                                    sideChatActivity.askingParentIds.has(
-                                                        thread.id,
-                                                    ) || paneActivity.askingFolders.has(thread.cwd),
+                                                isCompanionAsking: paneActivity.askingFolders.has(
+                                                    thread.cwd,
+                                                ),
                                                 mobileModal: isMobile,
                                             })}></${VirBuildThreadRow}>
                                         </li>
@@ -1624,7 +1616,7 @@ export const VirBuildSidebar = defineAppElement<{
                     const [firstGroup] = groups;
                     const [firstThread] = firstGroup?.threads || [];
                     if (firstThread) {
-                        await selectThread(firstThread);
+                        selectThread(firstThread);
                     } else if (firstGroup) {
                         await startDraft(firstGroup.repo.path);
                     }
@@ -1722,39 +1714,43 @@ export const VirBuildSidebar = defineAppElement<{
                       `}
                 <ul
                     ${notificationThread ? onDomRendered(scrollToNotificationThread) : nothing}
-                    ${listen(VirBuildThreadRow.events.selected, async (event) => {
-                        await selectThread(threadFromRowEvent(event));
+                    ${listen(VirBuildThreadRow.events.selected, (event) => {
+                        selectThread(threadFromRowEvent(event));
                     })}
                     ${listen(VirBuildThreadRow.events.renamed, async (event) => {
                         const thread = threadFromRowEvent(event);
                         await runAction(async () => {
-                            const renamed = await buildClient.call('renameThread', {
-                                threadId: thread.id,
+                            const renamed = await buildClient.call('renameSidebarThread', {
+                                sidebarThreadId: thread.id,
                                 title: event.detail,
                             });
-                            storeThread(inputs.buildState, renamed.thread);
+                            storeSidebarThread(inputs.buildState, renamed.sidebarThread);
                         });
                     })}
                     ${listen(VirBuildThreadRow.events.priorityChanged, async (event) => {
                         const thread = threadFromRowEvent(event);
                         await runAction(async () => {
-                            const changed = await buildClient.call('setThreadPriority', {
-                                threadId: thread.id,
+                            const changed = await buildClient.call('setSidebarThreadPriority', {
+                                sidebarThreadId: thread.id,
                                 isPriority: event.detail,
                             });
-                            storeThread(inputs.buildState, changed.thread);
+                            storeSidebarThread(inputs.buildState, changed.sidebarThread);
                         });
                     })}
                     ${listen(VirBuildThreadRow.events.markedUnread, async (event) => {
                         const thread = threadFromRowEvent(event);
+                        const latestChat = chatActivity.latestChatBySidebarId.get(thread.id);
+                        if (!latestChat) {
+                            return;
+                        }
                         if (thread.id === activeThreadId) {
                             inputs.buildState.markedUnreadThreadId.setValue(thread.id);
                         }
                         await runAction(async () => {
                             const changed = await buildClient.call('markThreadUnread', {
-                                threadId: thread.id,
+                                threadId: latestChat.id,
                             });
-                            storeThread(inputs.buildState, changed.thread);
+                            storeChat(inputs.buildState, changed.thread);
                         });
                     })}
                     ${listen(VirBuildThreadRow.events.watchChanged, async (event) => {
@@ -1895,12 +1891,15 @@ export const VirBuildSidebar = defineAppElement<{
                           })}
                           ${listen(
                               VirBuildArchivedThreadsModal.events.threadUnarchived,
-                              async (event) => {
+                              (event) => {
                                   updateState({
                                       archivedThreadsModal: undefined,
                                   });
-                                  storeThread(inputs.buildState, event.detail);
-                                  await selectThread(event.detail);
+                                  storeSidebarThread(inputs.buildState, event.detail.sidebarThread);
+                                  event.detail.chats.forEach((chat) => {
+                                      storeChat(inputs.buildState, chat);
+                                  });
+                                  selectThread(event.detail.sidebarThread);
                               },
                           )}
                       ></${VirBuildArchivedThreadsModal}>
@@ -1917,11 +1916,11 @@ export const VirBuildSidebar = defineAppElement<{
                                   isQuickSearchOpen: false,
                               });
                           })}
-                          ${listen(VirBuildQuickSearchModal.events.threadSelect, async (event) => {
+                          ${listen(VirBuildQuickSearchModal.events.threadSelect, (event) => {
                               updateState({
                                   isQuickSearchOpen: false,
                               });
-                              await selectThread(event.detail);
+                              selectThread(event.detail);
                           })}
                           ${listen(VirBuildQuickSearchModal.events.folderSelect, async (event) => {
                               updateState({

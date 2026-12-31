@@ -44,7 +44,6 @@ export const testReviewHost: PluginServerHost = {
     getPaneSessionStatusLookup: throwUnmocked,
     getLivePaneSessionIds: throwUnmocked,
     deleteFolderState: throwUnmocked,
-    moveFolderPaneGroup: throwUnmocked,
     getFolderSessions: throwUnmocked,
     createFolderSession: throwUnmocked,
     findFolderSession: throwUnmocked,

@@ -1,6 +1,6 @@
 // cspell:words seconddone
 import {assert, assertWrap} from '@augment-vir/assert';
-import {createArray} from '@augment-vir/common';
+import {createArray, type SelectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {
     AiProvider,
@@ -9,6 +9,9 @@ import {
     ThreadItemStatus,
     ThreadOrigin,
     ThreadStatus,
+    type ChatThreadId,
+    type SidebarThread,
+    type SidebarThreadId,
     type Thread,
     type ThreadItem,
 } from '../build-api.js';
@@ -51,9 +54,11 @@ describe(findPathName.name, () => {
     });
 });
 
-function createThread(overrides: Readonly<Partial<Thread>>): Thread {
+function createThread(
+    overrides: Readonly<Partial<Omit<Thread, 'id'> & SelectFrom<SidebarThread, {id: true}>>>,
+): Omit<Thread, 'id' | 'sidebarThreadId'> & SelectFrom<SidebarThread, {id: true}> {
     return {
-        id: 'thread',
+        id: 'thread' satisfies string as SidebarThreadId,
         repoPath: '/repos/app',
         cwd: '/repos/app',
         worktreeBranch: null,
@@ -79,7 +84,7 @@ function createThread(overrides: Readonly<Partial<Thread>>): Thread {
 function createItem(overrides: Readonly<Partial<ThreadItem>>): ThreadItem {
     return {
         id: 'item',
-        threadId: 'thread',
+        threadId: 'thread' satisfies string as ChatThreadId,
         turnId: 'turn',
         kind: ThreadItemKind.Command,
         status: ThreadItemStatus.Completed,
@@ -94,7 +99,7 @@ function createItem(overrides: Readonly<Partial<ThreadItem>>): ThreadItem {
 }
 
 describe(groupThreadsByRepo.name, () => {
-    it('orders threads by latest user message and appends unlisted repos', () => {
+    it('orders threads by latest activity and appends unlisted repos', () => {
         const groups = groupThreadsByRepo({
             repos: [
                 {
@@ -108,17 +113,15 @@ describe(groupThreadsByRepo.name, () => {
             ],
             threads: [
                 createThread({
-                    id: 'old',
-                    lastUserMessageAt: 1,
-                    updatedAt: 3,
-                }),
-                createThread({
-                    id: 'new',
-                    lastUserMessageAt: 3,
+                    id: 'old' satisfies string as SidebarThreadId,
                     updatedAt: 1,
                 }),
                 createThread({
-                    id: 'other',
+                    id: 'new' satisfies string as SidebarThreadId,
+                    updatedAt: 3,
+                }),
+                createThread({
+                    id: 'other' satisfies string as SidebarThreadId,
                     repoPath: '/repos/gone',
                     updatedAt: 2,
                 }),
@@ -142,15 +145,15 @@ describe(groupThreadsByRepo.name, () => {
                 {
                     name: 'app',
                     threadIds: [
-                        'new',
-                        'old',
+                        'new' satisfies string as SidebarThreadId,
+                        'old' satisfies string as SidebarThreadId,
                     ],
                     latestThreadUpdate: 3,
                 },
                 {
                     name: 'gone',
                     threadIds: [
-                        'other',
+                        'other' satisfies string as SidebarThreadId,
                     ],
                     latestThreadUpdate: 2,
                 },
@@ -161,12 +164,12 @@ describe(groupThreadsByRepo.name, () => {
     it('gives duplicate repo entries independent sorted thread lists', () => {
         const threads = [
             createThread({
-                id: 'older',
-                lastUserMessageAt: 1,
+                id: 'older' satisfies string as SidebarThreadId,
+                updatedAt: 1,
             }),
             createThread({
-                id: 'newer',
-                lastUserMessageAt: 2,
+                id: 'newer' satisfies string as SidebarThreadId,
+                updatedAt: 2,
             }),
         ];
         const groups = groupThreadsByRepo({
@@ -188,12 +191,12 @@ describe(groupThreadsByRepo.name, () => {
             groups.map(({threads: groupThreads}) => groupThreads.map(({id}) => id)),
             [
                 [
-                    'newer',
-                    'older',
+                    'newer' satisfies string as SidebarThreadId,
+                    'older' satisfies string as SidebarThreadId,
                 ],
                 [
-                    'newer',
-                    'older',
+                    'newer' satisfies string as SidebarThreadId,
+                    'older' satisfies string as SidebarThreadId,
                 ],
             ],
         );
@@ -202,11 +205,11 @@ describe(groupThreadsByRepo.name, () => {
     it('groups threads with a blank repo path once', () => {
         const threads = [
             createThread({
-                id: 'first',
+                id: 'first' satisfies string as SidebarThreadId,
                 repoPath: '',
             }),
             createThread({
-                id: 'second',
+                id: 'second' satisfies string as SidebarThreadId,
                 repoPath: '',
             }),
         ];
@@ -233,13 +236,13 @@ describe(upsertThread.name, () => {
     it('replaces each occurrence of a known thread and prepends a new one', () => {
         const threads = [
             createThread({
-                id: 'a',
+                id: 'a' satisfies string as SidebarThreadId,
             }),
             createThread({
-                id: 'c',
+                id: 'c' satisfies string as SidebarThreadId,
             }),
             createThread({
-                id: 'a',
+                id: 'a' satisfies string as SidebarThreadId,
             }),
         ];
 
@@ -248,12 +251,12 @@ describe(upsertThread.name, () => {
                 upsertThread(
                     threads,
                     createThread({
-                        id: 'a',
+                        id: 'a' satisfies string as SidebarThreadId,
                         title: 'Renamed',
                     }),
                 ),
                 createThread({
-                    id: 'b',
+                    id: 'b' satisfies string as SidebarThreadId,
                 }),
             ).map((thread) => thread.id + thread.title),
             [

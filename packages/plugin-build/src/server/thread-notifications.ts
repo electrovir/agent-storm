@@ -13,6 +13,9 @@ import {type SelectFrom, setFirstLetterCasing, StringCase} from '@augment-vir/co
 import {
     buildPluginId,
     busyThreadStatuses,
+    type ChatThreadId,
+    type SidebarThread,
+    type SidebarThreadId,
     type Thread,
     ThreadOrigin,
     ThreadStatus,
@@ -34,7 +37,20 @@ export type NotifierThread = Readonly<
             backgroundTaskCount: true;
             origin: true;
             prUrl: true;
-            parentThreadId: true;
+            sidebarThreadId: true;
+            ownerUserId: true;
+        }
+    >
+>;
+
+/** The parts of a sidebar thread its tabs' notifications depend on. */
+export type NotifierSidebarThread = Readonly<
+    SelectFrom<
+        SidebarThread,
+        {
+            id: true;
+            title: true;
+            isPriority: true;
             ownerUserId: true;
         }
     >
@@ -97,13 +113,13 @@ function findReviewPaths(prUrl: string | null | undefined) {
 }
 
 /**
- * Repeats the thread's id so the Build activity shows its chat tab, not whichever tab was last
- * open.
+ * Routes to the chat's sidebar thread followed by its own chat id so the Build activity shows its
+ * chat tab, not whichever tab was last open.
  */
 function findOwnThreadPaths({thread}: Readonly<{thread: NotifierThread}>) {
     return [
         buildPluginId,
-        thread.id,
+        thread.sidebarThreadId || thread.id,
         thread.id,
     ];
 }
@@ -120,14 +136,14 @@ type ThreadRouteParams = Readonly<{
 function findFolderThreadPaths({thread, threads}: ThreadRouteParams) {
     for (const candidate of threads.values()) {
         if (
-            candidate.origin === ThreadOrigin.User &&
+            candidate.sidebarThreadId &&
             candidate.cwd === thread.cwd &&
             /** Watch mode starts its threads outside any request, so they have no owner. */
             (!thread.ownerUserId || candidate.ownerUserId === thread.ownerUserId)
         ) {
             return [
                 buildPluginId,
-                candidate.id,
+                candidate.sidebarThreadId,
                 thread.id,
             ];
         }
@@ -156,17 +172,7 @@ const threadPathFinders: Readonly<Record<ThreadOrigin, (params: ThreadRouteParam
             aiChatPaneId,
         ];
     },
-    [ThreadOrigin.SideChat]({thread}) {
-        return thread.parentThreadId
-            ? [
-                  buildPluginId,
-                  thread.parentThreadId,
-                  thread.id,
-              ]
-            : [
-                  buildPluginId,
-              ];
-    },
+    [ThreadOrigin.SideChat]: findOwnThreadPaths,
     [ThreadOrigin.PaneChat](params) {
         return (
             findFolderThreadPaths(params) || [
@@ -186,7 +192,13 @@ export function findThreadNotification({
     previous,
     thread,
     threads,
-}: Readonly<ThreadRouteParams & {previous: NotifierThread | undefined}>) {
+    sidebarThreads,
+}: Readonly<
+    ThreadRouteParams & {
+        previous: NotifierThread | undefined;
+        sidebarThreads: ReadonlyMap<NotifierSidebarThread['id'], NotifierSidebarThread>;
+    }
+>) {
     const status = readShownThreadStatus(thread);
     const attentionReason =
         previous && readShownThreadStatus(previous) === status
@@ -198,11 +210,15 @@ export function findThreadNotification({
         status === ThreadStatus.Idle &&
         isThreadWorking(previous) &&
         !isThreadWorking(thread);
+    /** A chat in a sidebar thread is flagged through that thread, not its own row. */
+    const isPriority = thread.sidebarThreadId
+        ? !!sidebarThreads.get(thread.sidebarThreadId)?.isPriority
+        : thread.isPriority;
     const type = attentionReason
         ? buildNotificationTypes[BuildNotificationName.NeedsAttention]
         : isFinished
           ? buildNotificationTypes[
-                thread.isPriority
+                isPriority
                     ? BuildNotificationName.PriorityThreadFinished
                     : BuildNotificationName.ThreadFinished
             ]
@@ -215,16 +231,16 @@ export function findThreadNotification({
         threads,
     });
     /**
-     * A thread shown in another thread's tabs, such as an AI Watch tab, goes by the title of the
-     * sidebar thread it opens, since its own title never shows in the sidebar, and its tab's name.
+     * A thread shown in a sidebar thread's tabs goes by the title of the sidebar thread it opens,
+     * since its own title never shows in the sidebar, and its tab's name.
      */
-    const parentThread =
-        paths[0] === buildPluginId && paths[1] != undefined && paths[1] !== thread.id
-            ? threads.get(paths[1])
+    const sidebarThread =
+        paths[0] === buildPluginId && paths[1] != undefined
+            ? sidebarThreads.get(paths[1] satisfies string as SidebarThreadId)
             : undefined;
     const shownThread =
-        (parentThread?.ownerUserId || undefined) === (thread.ownerUserId || undefined)
-            ? parentThread
+        (sidebarThread?.ownerUserId || undefined) === (thread.ownerUserId || undefined)
+            ? sidebarThread
             : undefined;
     const action = attentionReason || 'finished';
     return {
@@ -253,7 +269,8 @@ export function createThreadNotifier({
     /** Takes back the notifications of `type` that open `paths`. */
     rescind: (params: Readonly<SelectFrom<NotifyParams, {type: true; paths: true}>>) => void;
 }>) {
-    const threads = new Map<string, NotifierThread>();
+    const threads = new Map<NotifierThread['id'], NotifierThread>();
+    const sidebarThreads = new Map<NotifierSidebarThread['id'], NotifierSidebarThread>();
     const unfinishedThreads = new Map<string, NotifierThread>();
     const folders = new Map<string, NotifierFolder>();
     /**
@@ -280,7 +297,7 @@ export function createThreadNotifier({
      * Sidebar threads whose finish waits on another thread's work, each with how it looked while
      * still working.
      */
-    const waitingFinishes = new Map<string, NotifierThread>();
+    const waitingFinishes = new Map<NotifierThread['id'], NotifierThread>();
     const notifierState = {
         isSeeded: false,
         shouldRecheckAllFinishes: false,
@@ -292,9 +309,9 @@ export function createThreadNotifier({
     }: Readonly<{thread: NotifierThread; companion: NotifierThread}>) {
         return (
             companion.id !== thread.id &&
-            (companion.parentThreadId === thread.id ||
+            ((!!thread.sidebarThreadId && companion.sidebarThreadId === thread.sidebarThreadId) ||
                 (companion.cwd === thread.cwd &&
-                    companion.origin !== ThreadOrigin.SideChat &&
+                    !companion.sidebarThreadId &&
                     !sidebarThreadOrigins.includes(companion.origin)))
         );
     }
@@ -354,6 +371,7 @@ export function createThreadNotifier({
                 previous: workingThread,
                 thread,
                 threads,
+                sidebarThreads,
             });
         if (resolvedNotification) {
             notify(resolvedNotification);
@@ -434,7 +452,7 @@ export function createThreadNotifier({
         if (userThread) {
             const paths = [
                 buildPluginId,
-                userThread.id,
+                userThread.sidebarThreadId || userThread.id,
             ];
             notifiedReviews.set(path, {
                 prUrl: folder.prUrl,
@@ -443,7 +461,11 @@ export function createThreadNotifier({
             if (notifierState.isSeeded) {
                 notify({
                     type: buildNotificationTypes[BuildNotificationName.WorktreeNeedsReview],
-                    title: userThread.title || 'Untitled thread',
+                    title:
+                        (userThread.sidebarThreadId &&
+                            sidebarThreads.get(userThread.sidebarThreadId)?.title) ||
+                        userThread.title ||
+                        'Untitled thread',
                     reason: 'Ready for your review',
                     paths,
                     folder: folder.path,
@@ -458,14 +480,19 @@ export function createThreadNotifier({
     return {
         seed({
             threads: seedThreads,
+            sidebarThreads: seedSidebarThreads,
             folders: seedFolders,
         }: Readonly<{
             threads: ReadonlyArray<NotifierThread>;
+            sidebarThreads: ReadonlyArray<NotifierSidebarThread>;
             folders: ReadonlyArray<NotifierFolder>;
         }>) {
             notifierState.shouldRecheckAllFinishes ||=
                 !!seedThreads.length && !!waitingFinishes.size;
             seedThreads.forEach(rememberThread);
+            seedSidebarThreads.forEach((sidebarThread) => {
+                sidebarThreads.set(sidebarThread.id, sidebarThread);
+            });
             /** A folder's PR can change while the startup thread list is still loading. */
             seedFolders.forEach((folder) => {
                 if (!folders.has(folder.path)) {
@@ -492,6 +519,7 @@ export function createThreadNotifier({
                 previous,
                 thread,
                 threads,
+                sidebarThreads,
             });
             /** A question answered or a failure retried anywhere no longer needs the user. */
             if (
@@ -545,7 +573,7 @@ export function createThreadNotifier({
             }
         },
         /** The returned function releases just this hold and can safely be called again. */
-        holdFinish(threadId: string) {
+        holdFinish(threadId: ChatThreadId) {
             function release() {
                 const hold = heldThreads.get(threadId);
                 if (!hold?.releases.includes(release)) {
@@ -591,7 +619,7 @@ export function createThreadNotifier({
             }
             return release;
         },
-        forgetThread(threadId: string) {
+        forgetThread(threadId: ChatThreadId) {
             const previous = threads.get(threadId);
             threads.delete(threadId);
             unfinishedThreads.delete(threadId);
@@ -603,6 +631,12 @@ export function createThreadNotifier({
             if (previous) {
                 checkFolder(previous.cwd);
             }
+        },
+        observeSidebarThread(sidebarThread: NotifierSidebarThread) {
+            sidebarThreads.set(sidebarThread.id, sidebarThread);
+        },
+        forgetSidebarThread(sidebarThreadId: SidebarThreadId) {
+            sidebarThreads.delete(sidebarThreadId);
         },
         observeFolder(folder: NotifierFolder) {
             folders.set(folder.path, folder);

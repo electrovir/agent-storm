@@ -23,9 +23,15 @@ import {
     optionalShape,
     unknownShape,
 } from 'object-shape-tester';
-import {type buildApi, type Thread, ThreadOrigin, ThreadStatus} from '../build-api.js';
 import {
-    describeThread,
+    type buildApi,
+    type SidebarThreadId,
+    type Thread,
+    ThreadOrigin,
+    ThreadStatus,
+} from '../build-api.js';
+import {
+    describeSidebarThreads,
     voiceInstructions,
     type VoiceToolContext,
     voiceTools,
@@ -159,7 +165,9 @@ export function createVoiceCalls({
 }: Readonly<{
     emit: PluginServerContext<typeof buildApi>['emit'];
     host: SelectFrom<VoiceToolContext, {listFolders: true; loadSettings: true}> &
-        SelectFrom<PluginServerHost, {findRequestUser: true; runAsOwner: true}>;
+        SelectFrom<PluginServerHost, {findRequestUser: true; runAsOwner: true}> & {
+            findSidebarThreadTitle(sidebarThreadId: SidebarThreadId): Promise<string | undefined>;
+        };
 }>) {
     const sessions = new Map<string, VoiceSession>();
 
@@ -303,7 +311,7 @@ export function createVoiceCalls({
             calls: PluginCallHandlers<typeof buildApi>;
         }>) {
             const apiKey = await readOpenAiApiKey();
-            const {threads} = await calls.listThreads({});
+            const {threads, chats} = await calls.listThreads({});
             const form = new FormData();
             form.set('sdp', sdpOffer);
             form.set(
@@ -314,7 +322,10 @@ export function createVoiceCalls({
                     instructions: [
                         voiceInstructions,
                         `Briefing on the threads as the call started: ${JSON.stringify(
-                            threads.map(describeThread),
+                            describeSidebarThreads({
+                                threads,
+                                chats,
+                            }),
                         )}`,
                     ].join('\n\n'),
                     tool_choice: 'auto',
@@ -372,7 +383,7 @@ export function createVoiceCalls({
                 socket,
                 owner: host.findRequestUser(),
                 threadStatuses: new Map(
-                    threads.map((thread) => {
+                    chats.map((thread) => {
                         return [
                             thread.id,
                             thread.status,
@@ -433,8 +444,8 @@ export function createVoiceCalls({
             sessions.delete(callId);
         },
         /** Tells every call's model when `thread`'s status changes in a way worth hearing about. */
-        observeThread(thread: Readonly<Thread>) {
-            sessions.forEach((session) => {
+        async observeThread(thread: Readonly<Thread>) {
+            await awaitedForEach(Array.from(sessions.values()), async (session) => {
                 if (
                     session.owner &&
                     !isOwnedByUser({
@@ -444,11 +455,24 @@ export function createVoiceCalls({
                 ) {
                     return;
                 }
-                const update = findStatusUpdate({
-                    previousStatus: session.threadStatuses.get(thread.id),
-                    thread,
-                });
+                const previousStatus = session.threadStatuses.get(thread.id);
                 session.threadStatuses.set(thread.id, thread.status);
+                if (previousStatus === thread.status) {
+                    return;
+                }
+                /** A sidebar thread's first chat is only titled with its tab's label. */
+                const sidebarTitle = thread.sidebarThreadId
+                    ? await host
+                          .findSidebarThreadTitle(thread.sidebarThreadId)
+                          .catch(() => undefined)
+                    : undefined;
+                const update = findStatusUpdate({
+                    previousStatus,
+                    thread: {
+                        ...thread,
+                        title: sidebarTitle || thread.title,
+                    },
+                });
                 if (!update) {
                     return;
                 }

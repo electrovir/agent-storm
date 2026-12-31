@@ -7,12 +7,11 @@ import {
     type OwnerAudience,
     type PaneKind,
     type PaneSessionStatus,
+    type PrReviewNotReadyReason,
     type PrStatus,
     type PublicUser,
     type SessionMeta,
     type Settings,
-    type SharedTabLayout,
-    type TabSelection,
 } from '@agent-storm/common';
 import {type AgentStormConfig} from '@agent-storm/config';
 import {type MaybePromise, type PartialWithUndefined, type SelectFrom} from '@augment-vir/common';
@@ -67,12 +66,6 @@ export type HostedProcessExit = Readonly<{
     /** The end of what the process wrote to stderr. */
     stderr: string;
 }>;
-
-/** A pane group's tabs and which of them are selected. */
-export type PaneGroupState = {
-    tabLayout: SharedTabLayout;
-    tabSelection: TabSelection | undefined;
-};
 
 /**
  * The app's own state and machinery a plugin's server part reaches through, so the plugin never
@@ -226,18 +219,6 @@ export type PluginServerHost = Readonly<{
     getLivePaneSessionIds(folder: string, kind: PaneKind): Promise<ReadonlyArray<string>>;
     /** Deletes the UI state the app keeps for the folder, for a folder that's being deleted. */
     deleteFolderState(folder: string): Promise<void>;
-    /**
-     * Moves the folder's own pane group, its tabs' sessions included, into the pane group `scope`,
-     * with the layout `changeLayout` returns. Undefined from `changeLayout` leaves the scoped pane
-     * group to start from its default tabs.
-     */
-    moveFolderPaneGroup(
-        params: Readonly<{
-            folder: string;
-            scope: string;
-            changeLayout(state: Readonly<PaneGroupState>): PaneGroupState | undefined;
-        }>,
-    ): Promise<void>;
     getFolderSessions(folder: string): Promise<FolderSessions>;
     createFolderSession(
         params: Readonly<{

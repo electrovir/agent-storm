@@ -10,7 +10,7 @@ import {readFile, writeFile} from 'node:fs/promises';
 import {createServer, type Server} from 'node:http';
 import {join} from 'node:path';
 import {checkValidShape, defineShape} from 'object-shape-tester';
-import {isFolderMcpTargetKey} from '../build-api.js';
+import {isFolderMcpTargetKey, type ChatThreadId} from '../build-api.js';
 import {type AgentTool, type AgentToolContext} from './agent-tools.js';
 import {type McpHub} from './mcp-hub.js';
 
@@ -116,11 +116,11 @@ export async function startAgentToolServer({
         return separatorIndex > 0 &&
             signature.length === expected.length &&
             timingSafeEqual(signature, expected)
-            ? threadId
+            ? (threadId satisfies string as ChatThreadId)
             : undefined;
     }
 
-    function createMcpServer(callerId: string) {
+    function createMcpServer(callerId: ChatThreadId) {
         const mcpServer = new McpServer(
             {
                 name: agentToolServerName,

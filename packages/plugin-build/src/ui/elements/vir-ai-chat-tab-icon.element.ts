@@ -8,6 +8,7 @@ import {
     viraThemeByKeys,
     type ViraIconSvg,
 } from 'vira';
+import {type ChatThreadId} from '../../build-api.js';
 import {findActiveThread, type ActiveThreadLists} from '../../util/build-state.js';
 import {isThreadWorking} from '../../util/thread-activity.js';
 
@@ -32,7 +33,7 @@ const unreadTabIcon = html`
 /** An AI Chat tab's icon: its thread's spinner, question, or new-reply dot, else `icon`. */
 export const VirAiChatTabIcon = defineAppElement<{
     threadLists: Readonly<ActiveThreadLists>;
-    threadId: string;
+    threadId: ChatThreadId;
     icon: ViraIconSvg;
 }>()({
     tagName: 'vir-ai-chat-tab-icon',
@@ -87,8 +88,7 @@ export const VirAiChatTabIcon = defineAppElement<{
             }
         }
         const removers = [
-            threadLists.threads.listen(false, updateIcon),
-            threadLists.sideChats.listen(false, updateIcon),
+            threadLists.chats.listen(false, updateIcon),
             threadLists.paneThreads.listen(false, updateIcon),
         ];
         updateIcon();

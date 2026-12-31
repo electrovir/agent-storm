@@ -11,7 +11,7 @@ import {buildApi, type CustomProvider, selectVisibleCustomProviders} from './bui
  */
 const knownThreadIdKeys = [
     'threadId',
-    'parentThreadId',
+    'sidebarThreadId',
     'afterThreadId',
 ];
 

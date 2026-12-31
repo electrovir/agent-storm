@@ -22,13 +22,15 @@ import {
     ThreadOrigin,
     ThreadStatus,
     type buildApi,
+    type ChatThreadId,
+    type SidebarThreadId,
 } from '../build-api.js';
 import {PrismaClient} from './generated/client.js';
 import {serializePluginLaunch} from './plugin-launch.js';
 import {createThreadStore} from './thread-store.js';
 
 const testThread = {
-    id: 'thread-1',
+    id: 'thread-1' satisfies string as ChatThreadId,
     repoPath: '/repo',
     provider: AiProvider.Codex,
     model: 'test-model',
@@ -73,58 +75,73 @@ describe(createThreadStore.name, () => {
                 findRequestUser() {
                     return owner;
                 },
-                onThreadOpened({id}) {
-                    opened.push(id);
+                onThreadOpened({repoPath}) {
+                    opened.push(repoPath);
                 },
                 emit() {},
             });
-            const thread = await store.createThread({
-                ...testThread,
+            const sidebarThread = await store.createSidebarThread({
+                id: 'sidebar-1' satisfies string as SidebarThreadId,
+                repoPath: testThread.repoPath,
+                title: testThread.title,
                 ownerUserId: owner.id,
             });
-            await store.archiveThread(thread.id);
-            await store.createThread({
-                ...testThread,
-                id: 'side',
-                origin: ThreadOrigin.SideChat,
+            await store.archiveSidebarThread(sidebarThread.id);
+            await store.createSidebarThread({
+                id: 'sidebar-2' satisfies string as SidebarThreadId,
+                repoPath: testThread.repoPath,
                 cwd: '/worktree',
+                title: 'Active thread',
                 ownerUserId: owner.id,
             });
-            await store.createThread({
-                ...testThread,
-                id: 'watch',
-                origin: ThreadOrigin.Watch,
-            });
-            await store.createThread({
-                ...testThread,
-                id: 'other-owner',
+            await store.createSidebarThread({
+                id: 'other-owner' satisfies string as SidebarThreadId,
+                repoPath: testThread.repoPath,
+                title: 'Other owner',
                 ownerUserId: 'other',
             });
+            await store.createSidebarThread({
+                id: 'other-repo' satisfies string as SidebarThreadId,
+                repoPath: '/other',
+                title: 'Other repo',
+                ownerUserId: owner.id,
+            });
             await store.createThread({
                 ...testThread,
-                id: 'other-repo',
-                repoPath: '/other',
+                id: 'sidebar-chat' satisfies string as ChatThreadId,
+                sidebarThreadId: 'sidebar-2' satisfies string as SidebarThreadId,
+                ownerUserId: owner.id,
             });
-            assert.deepEquals(
-                (await store.listActiveRepoThreads(testThread.repoPath))
-                    .map(({id}) => id)
-                    .toSorted(),
-                [
-                    'side',
-                    'watch',
+            await store.createThread({
+                ...testThread,
+                id: 'standalone-review' satisfies string as ChatThreadId,
+                origin: ThreadOrigin.Review,
+                ownerUserId: owner.id,
+            });
+            assert.deepEquals(await store.listActiveRepoThreads(testThread.repoPath), {
+                sidebarThreads: [
+                    {
+                        id: 'sidebar-2' satisfies string as SidebarThreadId,
+                    },
                 ],
-            );
-            await store.unarchiveThread({
-                threadId: thread.id,
+                standaloneThreads: [
+                    {
+                        id: 'standalone-review' satisfies string as ChatThreadId,
+                    },
+                ],
+            });
+            await store.unarchiveSidebarThread({
+                sidebarThreadId: sidebarThread.id,
                 cwd: undefined,
             });
             assert.deepEquals(opened, [
-                thread.id,
-                'side',
-                'watch',
-                'other-owner',
-                'other-repo',
-                thread.id,
+                testThread.repoPath,
+                testThread.repoPath,
+                testThread.repoPath,
+                '/other',
+                testThread.repoPath,
+                testThread.repoPath,
+                testThread.repoPath,
             ]);
         });
     });
@@ -210,7 +227,9 @@ describe(createThreadStore.name, () => {
                 hasCustomTitle: true,
             });
             await startPerfTrace(async ({spans}) => {
-                const details = await store.findTitleDetails(testThread.id);
+                const details = await store.findTitleDetails(
+                    testThread.id satisfies string as ChatThreadId,
+                );
                 assert.deepEquals(
                     selectFrom(details, {
                         title: true,
@@ -249,16 +268,17 @@ describe(createThreadStore.name, () => {
                 emit() {},
             });
             await store.createThread(testThread);
-            await store.archiveThread(testThread.id);
+            await store.archiveThread(testThread.id satisfies string as ChatThreadId);
             await assert.throws(
                 store.setGeneratedTitle({
-                    threadId: testThread.id,
+                    threadId: testThread.id satisfies string as ChatThreadId,
                     title: 'Late title',
                     isFinal: true,
                 }),
             );
             assert.strictEquals(
-                (await store.findArchivedThread(testThread.id)).title,
+                (await store.findArchivedThread(testThread.id satisfies string as ChatThreadId))
+                    .title,
                 testThread.title,
             );
         });
@@ -333,7 +353,7 @@ describe(createThreadStore.name, () => {
                 ],
             });
             await store.addRequest({
-                threadId: other.id,
+                threadId: other.id satisfies string as ChatThreadId,
                 kind: ApprovalKind.Question,
                 title: 'Question',
                 detail: '',
@@ -492,15 +512,26 @@ describe(createThreadStore.name, () => {
                     ownerUserId: 'fixture-other-account',
                 },
             ];
-            await prismaClient.thread.createMany({
-                data: folders.map((folder) => {
-                    return {
-                        ...testThread,
-                        status: ThreadStatus.Idle,
-                        ownerUserId,
-                        ...folder,
-                    };
-                }),
+            await prismaClient.sidebarThread.createMany({
+                data: folders
+                    .filter(
+                        (folder) => !('origin' in folder) || folder.origin !== ThreadOrigin.Review,
+                    )
+                    .map((folder) => {
+                        return {
+                            id: folder.id,
+                            repoPath: testThread.repoPath,
+                            cwd: folder.cwd,
+                            title: testThread.title,
+                            ownerUserId: 'ownerUserId' in folder ? folder.ownerUserId : ownerUserId,
+                            updatedAt: folder.updatedAt,
+                            ...('deactivatedAt' in folder
+                                ? {
+                                      deactivatedAt: folder.deactivatedAt,
+                                  }
+                                : {}),
+                        };
+                    }),
             });
 
             await startPerfTrace(async ({spans}) => {
@@ -515,7 +546,7 @@ describe(createThreadStore.name, () => {
                             '/repo/second',
                         ],
                         queries: [
-                            'sqlite SELECT Thread',
+                            'sqlite SELECT SidebarThread',
                         ],
                     },
                 );
@@ -540,26 +571,31 @@ describe(createThreadStore.name, () => {
                 status: ThreadStatus.Idle,
                 cwd: '/repo/worktree',
             };
-            await prismaClient.thread.createMany({
+            await prismaClient.sidebarThread.createMany({
                 data: [
                     {
-                        ...thread,
+                        id: testThread.id,
+                        repoPath: testThread.repoPath,
+                        cwd: '/repo/worktree',
+                        title: testThread.title,
                         ownerUserId: 'other-member',
-                        origin: ThreadOrigin.SelfImprove,
                         deactivatedAt: '1970-01-01T00:00:00.001Z',
                     },
                     {
-                        ...thread,
-                        id: 'review',
-                        cwd: '/repo/review',
-                        origin: ThreadOrigin.Review,
-                    },
-                    {
-                        ...thread,
                         id: 'other-folder',
+                        repoPath: testThread.repoPath,
                         cwd: '/repo/other',
+                        title: testThread.title,
                     },
                 ],
+            });
+            await prismaClient.thread.create({
+                data: {
+                    ...thread,
+                    id: 'review',
+                    cwd: '/repo/review',
+                    origin: ThreadOrigin.Review,
+                },
             });
             await startPerfTrace(async ({spans}) => {
                 assert.deepEquals(
@@ -600,7 +636,7 @@ describe(createThreadStore.name, () => {
             const thread = await store.createThread(testThread);
             const empty = await store.createThread({
                 ...testThread,
-                id: 'empty-thread',
+                id: 'empty-thread' satisfies string as ChatThreadId,
             });
             const question = {
                 kind: ApprovalKind.Question,
@@ -690,7 +726,7 @@ describe(createThreadStore.name, () => {
                         'sqlite SELECT ThreadItem',
                     ],
                 );
-                return result.threads.filter(({id}) => id === thread.id || id === empty.id);
+                return result.paneThreads.filter(({id}) => id === thread.id || id === empty.id);
             });
             const statsSelection = {
                 id: true,
@@ -737,11 +773,12 @@ describe(createThreadStore.name, () => {
 
             await store.archiveThread(thread.id);
             await store.archiveThread(empty.id);
-            const archived = await store.listArchivedThreads({
-                searchQuery: '',
-            });
+            const archived = await Promise.all([
+                store.readThread(empty.id),
+                store.readThread(thread.id),
+            ]);
             assert.deepEquals(
-                archived.threads
+                archived
                     .map(({thread}) => selectFrom(thread, statsSelection))
                     .toSorted((first, second) => first.id.localeCompare(second.id)),
                 expectedStats,
@@ -749,7 +786,7 @@ describe(createThreadStore.name, () => {
         });
     });
 
-    it('reads ordered notification groups and pending questions without reading thread items', async () => {
+    it('reads notification threads latest first and pending questions without reading thread items', async () => {
         await withThreadDatabase(async (prismaClient) => {
             const store = createThreadStore({
                 prismaClient,
@@ -758,7 +795,15 @@ describe(createThreadStore.name, () => {
                 },
                 emit() {},
             });
-            const thread = await store.createThread(testThread);
+            const sidebar = await store.createSidebarThread({
+                id: 'sidebar-notification' satisfies string as SidebarThreadId,
+                repoPath: testThread.repoPath,
+                title: testThread.title,
+            });
+            const thread = await store.createThread({
+                ...testThread,
+                sidebarThreadId: sidebar.id,
+            });
             const companionThread = {
                 ...testThread,
                 cwd: testThread.repoPath,
@@ -769,13 +814,15 @@ describe(createThreadStore.name, () => {
                     {
                         ...companionThread,
                         id: 'older-side-chat',
-                        origin: ThreadOrigin.SideChat,
+                        sidebarThreadId: sidebar.id,
+                        origin: ThreadOrigin.User,
                         updatedAt: '1970-01-01T00:00:00.001Z',
                     },
                     {
                         ...companionThread,
                         id: 'newer-side-chat',
-                        origin: ThreadOrigin.SideChat,
+                        sidebarThreadId: sidebar.id,
+                        origin: ThreadOrigin.User,
                         updatedAt: '1970-01-01T00:00:00.002Z',
                     },
                     {
@@ -814,15 +861,15 @@ describe(createThreadStore.name, () => {
                             isAskingQuestion: true,
                         },
                         {
-                            id: 'newer-side-chat',
+                            id: 'pane-chat' satisfies string as ChatThreadId,
                             isAskingQuestion: false,
                         },
                         {
-                            id: 'older-side-chat',
+                            id: 'newer-side-chat' satisfies string as ChatThreadId,
                             isAskingQuestion: false,
                         },
                         {
-                            id: 'pane-chat',
+                            id: 'older-side-chat' satisfies string as ChatThreadId,
                             isAskingQuestion: false,
                         },
                     ],
@@ -970,7 +1017,7 @@ describe(createThreadStore.name, () => {
                 },
                 {
                     owned: {
-                        id: 'owned',
+                        id: 'owned' satisfies string as ChatThreadId,
                         status: ThreadStatus.Idle,
                         origin: ThreadOrigin.User,
                         updatedAt: 5,
@@ -1513,7 +1560,7 @@ describe(createThreadStore.name, () => {
             const source = await store.createThread(testThread);
             const fork = await store.createThread({
                 ...testThread,
-                id: 'thread-fork',
+                id: 'thread-fork' satisfies string as ChatThreadId,
             });
             const reply = {
                 turnId: 'first-turn',
@@ -1994,12 +2041,12 @@ describe(createThreadStore.name, () => {
                     earlierTurnId: 'second-turn',
                 },
                 {
-                    threadId: 'thread-2',
+                    threadId: 'thread-2' satisfies string as ChatThreadId,
                     turnId: 'second-turn',
                     earlierTurnId: 'first-turn',
                 },
             ];
-            const emptyThreadId = 'thread-3';
+            const emptyThreadId = 'thread-3' satisfies string as ChatThreadId;
             await prismaClient.thread.createMany({
                 data: [
                     ...turns.map(({threadId}) => threadId),
@@ -2079,7 +2126,7 @@ describe(createThreadStore.name, () => {
                                 };
                             }),
                             {
-                                threadId: emptyThreadId,
+                                threadId: emptyThreadId satisfies string as ChatThreadId,
                                 turnId: '',
                                 isLive: true,
                                 turnMessages: [],
@@ -2232,7 +2279,6 @@ describe(createThreadStore.name, () => {
             });
 
             const trace = await startPerfTrace(async () => {
-                await store.setThreadPriority(thread.id, true);
                 await store.markThreadUnread(thread.id);
                 return takePerfTrace();
             });
@@ -2240,7 +2286,6 @@ describe(createThreadStore.name, () => {
             assert.deepEquals(
                 {
                     thread: selectFrom(await store.findThread(thread.id), {
-                        isPriority: true,
                         hasUnreadReply: true,
                         updatedAt: true,
                     }),
@@ -2250,13 +2295,10 @@ describe(createThreadStore.name, () => {
                 },
                 {
                     thread: {
-                        isPriority: true,
                         hasUnreadReply: true,
                         updatedAt: 0,
                     },
                     queries: [
-                        'sqlite UPDATE Thread',
-                        'sqlite SELECT Thread',
                         'sqlite UPDATE Thread',
                         'sqlite SELECT Thread',
                     ],
@@ -2294,16 +2336,16 @@ describe(createThreadStore.name, () => {
             };
             await store.createThread({
                 ...testThread,
-                id: 'unowned',
+                id: 'unowned' satisfies string as ChatThreadId,
             });
             await store.createThread({
                 ...testThread,
-                id: 'member-thread',
+                id: 'member-thread' satisfies string as ChatThreadId,
                 ownerUserId: member.id,
             });
             await store.createThread({
                 ...testThread,
-                id: 'admin-thread',
+                id: 'admin-thread' satisfies string as ChatThreadId,
                 ownerUserId: admin.id,
             });
             await prismaClient.thread.create({
@@ -2318,11 +2360,11 @@ describe(createThreadStore.name, () => {
 
             async function listThreadIds(user: typeof viewer.user) {
                 viewer.user = user;
-                const activeIds = (await store.listActiveThreadGroups()).threads
-                    .map(({id}) => id)
+                const activeIds = (await store.listActiveThreadGroups()).paneThreads
+                    .map(({id}): string => id)
                     .toSorted();
                 assert.deepEquals(
-                    (await store.listNotificationThreads()).map(({id}) => id).toSorted(),
+                    (await store.listNotificationThreads()).map(({id}): string => id).toSorted(),
                     activeIds,
                 );
                 return activeIds;
@@ -2386,7 +2428,7 @@ describe(createThreadStore.name, () => {
                 );
                 await assert.throws(
                     store.readThreadItems({
-                        threadId: 'unowned',
+                        threadId: 'unowned' satisfies string as ChatThreadId,
                         itemLimit: 1,
                     }),
                     {
@@ -2406,6 +2448,41 @@ describe(createThreadStore.name, () => {
             viewer.user = undefined;
             await store.assertThreadVisible('admin-thread');
 
+            await prismaClient.sidebarThread.createMany({
+                data: [
+                    {
+                        id: 'unowned',
+                        repoPath: testThread.repoPath,
+                        cwd: testThread.repoPath,
+                        title: testThread.title,
+                        deactivatedAt: '1970-01-01T00:00:00.001Z',
+                    },
+                    {
+                        id: 'member-thread',
+                        repoPath: testThread.repoPath,
+                        cwd: testThread.repoPath,
+                        title: testThread.title,
+                        ownerUserId: member.id,
+                        deactivatedAt: '1970-01-01T00:00:00.001Z',
+                    },
+                    {
+                        id: 'admin-thread',
+                        repoPath: testThread.repoPath,
+                        cwd: testThread.repoPath,
+                        title: testThread.title,
+                        ownerUserId: admin.id,
+                        deactivatedAt: '1970-01-01T00:00:00.001Z',
+                    },
+                    {
+                        id: 'empty-owner',
+                        repoPath: testThread.repoPath,
+                        cwd: testThread.repoPath,
+                        title: testThread.title,
+                        ownerUserId: '',
+                        deactivatedAt: '1970-01-01T00:00:00.001Z',
+                    },
+                ],
+            });
             await prismaClient.thread.updateMany({
                 data: {
                     deactivatedAt: '1970-01-01T00:00:00.001Z',
@@ -2417,13 +2494,16 @@ describe(createThreadStore.name, () => {
                     folder: testThread.repoPath,
                     searchQuery: testThread.title,
                 });
-                return page.threads.map(({thread}) => thread.id).toSorted();
+                return page.threads.map(({thread}): string => thread.id).toSorted();
             }
             viewer.user = admin;
-            assert.strictEquals((await store.readThread('empty-owner')).thread.id, 'empty-owner');
+            assert.strictEquals(
+                (await store.readThread('empty-owner')).thread.id,
+                'empty-owner' satisfies string as ChatThreadId,
+            );
             assert.deepEquals(
                 await store.readThreadItems({
-                    threadId: 'empty-owner',
+                    threadId: 'empty-owner' satisfies string as ChatThreadId,
                 }),
                 {
                     items: [],
@@ -2452,11 +2532,11 @@ describe(createThreadStore.name, () => {
             });
             await store.createThread({
                 ...testThread,
-                id: 'unowned',
+                id: 'unowned' satisfies string as ChatThreadId,
             });
             await store.createThread({
                 ...testThread,
-                id: 'member-thread',
+                id: 'member-thread' satisfies string as ChatThreadId,
                 ownerUserId: 'member-1',
             });
             await prismaClient.thread.updateMany({
@@ -2474,7 +2554,9 @@ describe(createThreadStore.name, () => {
                     owners: (await store.listThreadOwners()).sort((first, second) => {
                         return first.id.localeCompare(second.id);
                     }),
-                    activityTime: (await store.findThread('unowned')).updatedAt,
+                    activityTime: (
+                        await store.findThread('unowned' satisfies string as ChatThreadId)
+                    ).updatedAt,
                 },
                 {
                     owners: [
@@ -2505,20 +2587,19 @@ describe(createThreadStore.name, () => {
                 },
                 emit() {},
             });
-            await prismaClient.thread.createMany({
+            await prismaClient.sidebarThread.createMany({
                 data: createArray(51, (index) => {
                     return {
-                        ...testThread,
                         id: `archived-${index}`,
+                        repoPath: testThread.repoPath,
                         cwd: testThread.repoPath,
-                        status: ThreadStatus.Idle,
                         title: index === 3 ? 'Fix login redirect' : `Thread ${index}`,
                         deactivatedAt: `1970-01-01T00:00:${String(index).padStart(2, '0')}.000Z`,
                     };
                 }),
             });
             const storedKeywords = await store.setThreadKeywords({
-                threadId: 'archived-7',
+                threadId: 'archived-7' satisfies string as ChatThreadId,
                 keywords: [
                     ' OAuth   callback ',
                     'oauth callback',
@@ -2573,22 +2654,22 @@ describe(createThreadStore.name, () => {
                     ],
                     firstPage: {
                         count: 50,
-                        firstId: 'archived-50',
+                        firstId: 'archived-50' satisfies string as SidebarThreadId,
                         hasMore: true,
                         matchedKeywords: [],
                     },
                     secondPage: [
-                        'archived-0',
+                        'archived-0' satisfies string as SidebarThreadId,
                     ],
                     searched: [
                         {
-                            id: 'archived-3',
+                            id: 'archived-3' satisfies string as SidebarThreadId,
                             matchedKeywords: [],
                         },
                     ],
                     keywordSearched: [
                         {
-                            id: 'archived-7',
+                            id: 'archived-7' satisfies string as SidebarThreadId,
                             matchedKeywords: [
                                 'OAuth callback',
                             ],
@@ -2799,6 +2880,199 @@ describe(createThreadStore.name, () => {
                         updatedAt,
                     },
                 ],
+            );
+        });
+    });
+
+    it('treats all chats in a sidebar thread as peers across close, archive, and unarchive', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return undefined;
+                },
+                emit() {},
+            });
+            const sidebar = await store.createSidebarThread({
+                id: 'sidebar-peer-test' satisfies string as SidebarThreadId,
+                repoPath: testThread.repoPath,
+                title: 'Feedback',
+            });
+            const firstChat = await store.createThread({
+                ...testThread,
+                id: 'chat-first' satisfies string as ChatThreadId,
+                sidebarThreadId: sidebar.id,
+                title: 'AI Chat',
+                hasCustomTitle: true,
+            });
+            const secondChat = await store.createThread({
+                ...testThread,
+                id: 'chat-second' satisfies string as ChatThreadId,
+                sidebarThreadId: sidebar.id,
+                title: 'second chat',
+            });
+            await store.markThreadUnread(firstChat.id);
+
+            await store.archiveThread(firstChat.id);
+            const afterClose = await store.listActiveThreadGroups();
+            assert.deepEquals(
+                {
+                    sidebarIds: afterClose.threads.map(({id}) => id),
+                    chatIds: afterClose.chats.map(({id}) => id),
+                    hasUnread: afterClose.chats.some((chat) => chat.hasUnreadReply),
+                },
+                {
+                    sidebarIds: [sidebar.id],
+                    chatIds: [secondChat.id],
+                    hasUnread: false,
+                },
+            );
+
+            const archivedChatIds = await store.archiveSidebarThread(sidebar.id);
+            assert.deepEquals(archivedChatIds, [secondChat.id]);
+            const afterArchive = await store.listActiveThreadGroups();
+            assert.deepEquals(
+                {
+                    sidebarIds: afterArchive.threads.map(({id}) => id),
+                    chatIds: afterArchive.chats.map(({id}) => id),
+                },
+                {
+                    sidebarIds: [],
+                    chatIds: [],
+                },
+            );
+
+            const restored = await store.unarchiveSidebarThread({
+                sidebarThreadId: sidebar.id,
+                cwd: undefined,
+            });
+            assert.deepEquals(
+                {
+                    sidebarId: restored.sidebarThread.id,
+                    restoredChatIds: restored.chats.map(({id}) => id),
+                },
+                {
+                    sidebarId: sidebar.id,
+                    restoredChatIds: [secondChat.id],
+                },
+            );
+        });
+    });
+
+    it('reads a sidebar thread through its latest chat, skipping closed tabs', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return undefined;
+                },
+                emit() {},
+            });
+            const sidebar = await store.createSidebarThread({
+                id: 'sidebar-preview' satisfies string as SidebarThreadId,
+                repoPath: testThread.repoPath,
+                title: testThread.title,
+            });
+            await prismaClient.thread.createMany({
+                data: [
+                    {
+                        ...testThread,
+                        id: 'open-tab',
+                        cwd: testThread.repoPath,
+                        status: ThreadStatus.Idle,
+                        sidebarThreadId: sidebar.id,
+                        updatedAt: '1970-01-01T00:00:00.001Z',
+                    },
+                    {
+                        ...testThread,
+                        id: 'closed-tab',
+                        cwd: testThread.repoPath,
+                        status: ThreadStatus.Idle,
+                        sidebarThreadId: sidebar.id,
+                        updatedAt: '1970-01-01T00:00:00.002Z',
+                        deactivatedAt: '1970-01-01T00:00:00.003Z',
+                    },
+                ],
+            });
+
+            const activeRead = await store.readThread(sidebar.id);
+            await store.archiveSidebarThread(sidebar.id);
+            const archivedRead = await store.readThread(sidebar.id);
+            const archived = await store.listArchivedThreads({
+                searchQuery: '',
+            });
+
+            assert.deepEquals(
+                [
+                    activeRead.thread.id,
+                    archivedRead.thread.id,
+                    archived.threads[0]?.previewChatId,
+                ],
+                [
+                    'open-tab' satisfies string as ChatThreadId,
+                    'open-tab' satisfies string as ChatThreadId,
+                    'open-tab' satisfies string as ChatThreadId,
+                ],
+            );
+        });
+    });
+
+    it('keeps a title the user set over a generated one', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return undefined;
+                },
+                emit() {},
+            });
+            await store.createSidebarThread({
+                id: 'renamed' satisfies string as SidebarThreadId,
+                repoPath: testThread.repoPath,
+                title: 'My name',
+                hasCustomTitle: true,
+            });
+
+            assert.deepEquals(
+                [
+                    await store.setSidebarThreadGeneratedTitle({
+                        sidebarThreadId: 'renamed' satisfies string as SidebarThreadId,
+                        title: 'Generated',
+                    }),
+                    (await store.findSidebarThread('renamed' satisfies string as SidebarThreadId))
+                        .title,
+                ],
+                [
+                    'My name',
+                    'My name',
+                ],
+            );
+        });
+    });
+
+    it('rejects keywords for a chat outside the sidebar', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return undefined;
+                },
+                emit() {},
+            });
+            await store.createThread(testThread);
+
+            await assert.throws(
+                () => {
+                    return store.setThreadKeywords({
+                        threadId: testThread.id satisfies string as ChatThreadId,
+                        keywords: [
+                            'oauth',
+                        ],
+                    });
+                },
+                {
+                    matchMessage: 'not listed in the sidebar',
+                },
             );
         });
     });

@@ -1,6 +1,11 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
-import {ThreadItemKind, ThreadItemStatus, type ThreadItem} from '../build-api.js';
+import {
+    ThreadItemKind,
+    ThreadItemStatus,
+    type ChatThreadId,
+    type ThreadItem,
+} from '../build-api.js';
 import {
     buildMinimapTurns,
     getMinimapViewport,
@@ -12,7 +17,7 @@ import {applyItemDelta, readMinimapTurns} from './thread-timeline.js';
 function createItem(overrides: Readonly<Partial<ThreadItem>>): ThreadItem {
     return {
         id: 'item',
-        threadId: 'thread',
+        threadId: 'thread' satisfies string as ChatThreadId,
         turnId: 'turn',
         kind: ThreadItemKind.Command,
         status: ThreadItemStatus.Completed,

@@ -21,7 +21,7 @@ import {
     noPaneAttentions,
     paneAttentionPriority,
     selectTab,
-    updateTabState,
+    showViewerTab,
     VirPaneGroup,
     type TabLayout,
 } from '@agent-storm/core/frontend';
@@ -35,52 +35,70 @@ import {
 import {HttpMethod} from '@rest-vir/api';
 import {css, html, keyed, listen, nothing} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
-import {ThreadStatus, toThreadScope, type Thread} from '../../build-api.js';
+import {
+    ThreadStatus,
+    toThreadScope,
+    type ChatThreadId,
+    type SidebarThread,
+    type SidebarThreadId,
+} from '../../build-api.js';
 import {buildClient} from '../../util/build-client.js';
 import {buildMemory} from '../../util/build-memory.js';
 import {
     buildActivityId,
     createBuildState,
     findBuildRedirect,
-    findStateThread,
+    findListedThread,
+    findSidebarThread,
     newThreadScope,
     newThreadSubPath,
     startThreadSync,
     type BuildState,
 } from '../../util/build-state.js';
+import {findStrayChatTabIds} from '../../util/stray-chat-tabs.js';
 import {isReviewTabsWanted, readShownThreadStatus} from '../../util/thread-activity.js';
-import {findChatTab, showViewerTab} from '../../util/viewer-placement.js';
+import {findChatTab} from '../../util/viewer-placement.js';
 import {aiChatPane} from './ai-chat-pane.js';
 import {VirAiChat} from './vir-ai-chat.element.js';
 import {VirBuildSidebar} from './vir-build-sidebar.element.js';
 
-const approvalCountsByThreadList = new WeakMap<
-    NonNullable<BuildState['threads']['value']>,
-    number
->();
+/** The sidebar thread's message count across all of its chats. */
+function countThreadMessages(
+    chats: BuildState['chats']['value'],
+    sidebarThreadId: SidebarThread['id'],
+) {
+    return {
+        userMessageCount: chats.reduce((count, chat) => {
+            return count + (chat.sidebarThreadId === sidebarThreadId ? chat.userMessageCount : 0);
+        }, 0),
+    };
+}
+
+/** The pane group key of a sidebar thread's tabs in the folder it works in. */
+function toSidebarThreadLayoutKey(sidebarThread: Readonly<SidebarThread>) {
+    return toPaneGroupKey({
+        folder: sidebarThread.cwd || sidebarThread.repoPath,
+        scope: toThreadScope(sidebarThread.id),
+    });
+}
+
+const approvalCountsByChatList = new WeakMap<BuildState['chats']['value'], number>();
 const defaultTabsByBuildState = new WeakMap<
     Readonly<BuildState>,
     Readonly<{
-        threadId: string | undefined;
-        sideChats: BuildState['sideChats']['value'] | undefined;
+        threadId: SidebarThreadId | undefined;
+        chats: BuildState['chats']['value'] | undefined;
         isReviewWanted: boolean;
         tabs: NonNullable<typeof VirPaneGroup.InputsType.defaultTabs>;
     }>
 >();
 
-/** An AI Chat tab showing the side chat `threadId` in `parentThreadId`'s tabs. */
-function createSideChatTab({
-    threadId,
-    parentThreadId,
-}: Readonly<{
-    threadId: string;
-    parentThreadId: string;
-}>) {
+/** An AI Chat tab showing `threadId` in its sidebar thread's tabs. */
+function createChatTab(threadId: ChatThreadId | '') {
     return {
         kind: aiChatPane.id,
         state: {
             threadId,
-            parentThreadId,
         },
     };
 }
@@ -91,19 +109,29 @@ function readDefaultTabs({
     isReviewWanted,
 }: Readonly<{
     state: Readonly<BuildState>;
-    threadId: string | undefined;
+    threadId: SidebarThreadId | undefined;
     isReviewWanted: boolean;
 }>) {
-    const sideChats = threadId ? state.sideChats.value : undefined;
+    const chats = threadId ? state.chats.value : undefined;
     const cached = defaultTabsByBuildState.get(state);
     if (
         cached &&
         cached.threadId === threadId &&
-        cached.sideChats === sideChats &&
+        cached.chats === chats &&
         cached.isReviewWanted === isReviewWanted
     ) {
         return cached.tabs;
     }
+    const threadChats =
+        threadId && chats
+            ? filterMap(
+                  chats,
+                  (chat) => {
+                      return chat.sidebarThreadId === threadId ? createChatTab(chat.id) : undefined;
+                  },
+                  check.isDefined,
+              )
+            : [];
     /** A PR waiting on the viewer opens on its diff, with the Review tab beside it. */
     const firstGroupTabs = [
         ...(isReviewWanted
@@ -113,26 +141,11 @@ function readDefaultTabs({
                   },
               ]
             : []),
-        {
-            kind: aiChatPane.id,
-            state: {
-                threadId: threadId || '',
-            },
-        },
-        ...(threadId && sideChats
-            ? filterMap(
-                  sideChats,
-                  (sideChat) => {
-                      return sideChat.parentThreadId === threadId
-                          ? createSideChatTab({
-                                threadId: sideChat.id,
-                                parentThreadId: threadId,
-                            })
-                          : undefined;
-                  },
-                  check.isDefined,
-              )
-            : []),
+        ...(threadChats.length
+            ? threadChats
+            : [
+                  createChatTab(''),
+              ]),
     ];
     const tabs = isReviewWanted
         ? [
@@ -148,7 +161,7 @@ function readDefaultTabs({
           ];
     defaultTabsByBuildState.set(state, {
         threadId,
-        sideChats,
+        chats,
         isReviewWanted,
         tabs,
     });
@@ -259,7 +272,10 @@ export const buildActivity = defineActivity({
             tabThreadId,
         ] = route.subPaths;
         const draftRepoPath = state.draftRepoPath.value;
-        const threadId = firstSubPath === newThreadSubPath ? undefined : firstSubPath;
+        const threadId =
+            firstSubPath === newThreadSubPath
+                ? undefined
+                : (firstSubPath satisfies string | undefined as SidebarThreadId | undefined);
         const folderInfo = context.folderData.value.folderInfo;
         /**
          * The server won't save a tab layout for a folder that no longer exists, so a thread whose
@@ -270,7 +286,7 @@ export const buildActivity = defineActivity({
         function isFolderGone(path: string) {
             return !!folderInfo.size && !folderInfo.get(path)?.createdAtMs;
         }
-        function findThreadFolder(thread: Readonly<Thread>) {
+        function findThreadFolder(thread: Readonly<SidebarThread>) {
             return (!isFolderGone(thread.cwd) && thread.cwd) || thread.repoPath;
         }
         /**
@@ -290,7 +306,7 @@ export const buildActivity = defineActivity({
                 if (
                     !threadPr?.prUrl ||
                     !isReviewTabsWanted({
-                        thread: sidebarThread,
+                        thread: countThreadMessages(state.chats.value, sidebarThread.id),
                         folder: threadPr,
                     })
                 ) {
@@ -351,7 +367,7 @@ export const buildActivity = defineActivity({
             `;
         }
 
-        const thread = threadId ? findStateThread(state, threadId) : undefined;
+        const thread = threadId ? findSidebarThread(state, threadId) : undefined;
 
         if (threadId && !thread) {
             return nothing;
@@ -359,6 +375,9 @@ export const buildActivity = defineActivity({
 
         const folder = thread ? findThreadFolder(thread) : draftRepoPath || '';
         if (thread && isFolderGone(folder)) {
+            const latestChat = state.chats.value
+                .filter((chat) => chat.sidebarThreadId === thread.id)
+                .toSorted((first, second) => second.updatedAt - first.updatedAt)[0];
             return html`
                 <div
                     style=${css`
@@ -375,17 +394,19 @@ export const buildActivity = defineActivity({
                     >
                         ${folder} no longer exists, so this thread has no tabs.
                     </span>
-                    ${keyed(
-                        thread.id,
-                        html`
-                            <${VirAiChat.assign({
-                                context,
-                                threadId: thread.id,
-                                repoPath: folder,
-                                isShown: true,
-                            })}></${VirAiChat}>
-                        `,
-                    )}
+                    ${latestChat
+                        ? keyed(
+                              latestChat.id,
+                              html`
+                                  <${VirAiChat.assign({
+                                      context,
+                                      threadId: latestChat.id,
+                                      repoPath: folder,
+                                      isShown: true,
+                                  })}></${VirAiChat}>
+                              `,
+                          )
+                        : nothing}
                 </div>
             `;
         }
@@ -396,7 +417,7 @@ export const buildActivity = defineActivity({
         });
         const folderPr = folderInfo.get(folder);
         const isReviewWanted = isReviewTabsWanted({
-            thread,
+            thread: thread ? countThreadMessages(state.chats.value, thread.id) : undefined,
             folder: folderPr,
         });
         const tabLayouts = context.uiLayout.value.layout?.tabLayouts;
@@ -410,68 +431,47 @@ export const buildActivity = defineActivity({
                   return key !== layoutKey && parsePaneGroupKey(key).scope === scope;
               })
             : undefined;
-        if (previousFolderLayoutKey) {
+        if (previousFolderLayoutKey && thread) {
             context.uiLayout.updateTabLayout({
                 folder: layoutKey,
                 update() {
                     const previousLayout = context.uiLayout.getTabLayout(previousFolderLayoutKey);
-                    return previousLayout && isReviewWanted
-                        ? showReviewTabs(previousLayout)
-                        : previousLayout;
+                    if (!previousLayout) {
+                        return previousLayout;
+                    }
+                    const cleanedLayout = findStrayChatTabIds({
+                        tabs: previousLayout.tabs,
+                        sidebarThreadId: thread.id,
+                        folder,
+                        chats: state.chats.value,
+                        paneThreads: state.paneThreads.value,
+                    }).reduce((layout, tabId) => closeTab(layout, tabId), previousLayout);
+                    return isReviewWanted ? showReviewTabs(cleanedLayout) : cleanedLayout;
                 },
             });
         }
         /**
-         * An extra AI Chat tab in a thread's tabs is a side chat, so its thread stays out of the
-         * sidebar and never retitles itself. A tab holding another sidebar thread closes, since
-         * that thread would otherwise show under both entries. A tab holding a thread another
-         * plugin started, such as a review or watch mode thread, stays.
+         * A tab holding a chat that belongs to a different sidebar thread, or a Review/Watch thread
+         * from a different folder, closes so it doesn't show under the wrong entry.
          */
         const savedTabs = threadId && context.uiLayout.value.layout?.tabLayouts[layoutKey]?.tabs;
-        const strayChatTabs = savedTabs
-            ? filterMap(
-                  getObjectTypedKeys(savedTabs),
-                  (tabId) => {
-                      const tab = savedTabs[tabId];
-                      return tab?.kind === aiChatPane.id &&
-                          tab.state?.threadId !== threadId &&
-                          !tab.state?.parentThreadId &&
-                          (!check.isString(tab.state?.threadId) ||
-                              !!findStateThread(state, tab.state.threadId))
-                          ? ([
-                                tabId,
-                                tab,
-                            ] as const)
-                          : undefined;
-                  },
-                  check.isDefined,
-              )
-            : undefined;
+        const strayChatTabs =
+            savedTabs && threadId
+                ? findStrayChatTabIds({
+                      tabs: savedTabs,
+                      sidebarThreadId: threadId,
+                      folder,
+                      chats: state.chats.value,
+                      paneThreads: state.paneThreads.value,
+                  })
+                : undefined;
         if (strayChatTabs?.length) {
             context.uiLayout.updateTabLayout({
                 folder: layoutKey,
                 update(current) {
                     return (
                         current &&
-                        strayChatTabs.reduce(
-                            (
-                                layout,
-                                [
-                                    tabId,
-                                    tab,
-                                ],
-                            ) => {
-                                return tab.state?.threadId
-                                    ? closeTab(layout, tabId)
-                                    : updateTabState(layout, {
-                                          tabId,
-                                          state: {
-                                              parentThreadId: threadId,
-                                          },
-                                      });
-                            },
-                            current,
-                        )
+                        strayChatTabs.reduce((layout, tabId) => closeTab(layout, tabId), current)
                     );
                 },
             });
@@ -527,7 +527,8 @@ export const buildActivity = defineActivity({
                     defaultTabs,
                 })}
                     ${listen(VirAiChat.events.threadCreated, async (event) => {
-                        const newThreadId = event.detail.thread.id;
+                        const newThreadId = (event.detail.sidebarThread?.id ||
+                            event.detail.thread.id) satisfies string as SidebarThreadId;
                         if (threadId) {
                             return;
                         }
@@ -559,13 +560,24 @@ export const buildActivity = defineActivity({
                          * The thread keeps the draft's tabs and splits. Its AI Chat tab already points at
                          * the new thread, so this copy happens before that's cleared.
                          */
+                        const targetFolder =
+                            event.detail.thread.cwd || event.detail.thread.repoPath;
+                        const cleanedDraftLayout = draftLayout
+                            ? findStrayChatTabIds({
+                                  tabs: draftLayout.tabs,
+                                  sidebarThreadId: newThreadId,
+                                  folder: targetFolder,
+                                  chats: state.chats.value,
+                                  paneThreads: state.paneThreads.value,
+                              }).reduce((layout, tabId) => closeTab(layout, tabId), draftLayout)
+                            : draftLayout;
                         context.uiLayout.updateTabLayout({
                             folder: toPaneGroupKey({
-                                folder: event.detail.thread.cwd || event.detail.thread.repoPath,
+                                folder: targetFolder,
                                 scope: toThreadScope(newThreadId),
                             }),
                             update(current) {
-                                return current ? undefined : draftLayout;
+                                return current ? undefined : cleanedDraftLayout;
                             },
                         });
                         /**
@@ -624,22 +636,29 @@ export const buildActivity = defineActivity({
     },
     findTitle({state, subPaths}) {
         const [threadId] = subPaths;
-        return threadId ? findStateThread(state, threadId)?.title : undefined;
+        return threadId
+            ? findSidebarThread(state, threadId satisfies string as SidebarThreadId)?.title
+            : undefined;
     },
     findShownPaneAttentions(scope) {
         return scope?.startsWith(toThreadScope('')) ? paneAttentionPriority : noPaneAttentions;
     },
     findCount({state}) {
-        const threads = state.threads.value;
-        if (!threads?.length) {
+        const chats = state.chats.value;
+        if (!chats.length) {
             return undefined;
         }
-        const approvalCount = getOrSetFromMap(approvalCountsByThreadList, threads, () => {
-            return threads.reduce((count, thread) => {
-                return (
-                    count + (readShownThreadStatus(thread) === ThreadStatus.NeedsApproval ? 1 : 0)
-                );
-            }, 0);
+        const approvalCount = getOrSetFromMap(approvalCountsByChatList, chats, () => {
+            const needingApproval = new Set<string>();
+            chats.forEach((chat) => {
+                if (
+                    chat.sidebarThreadId &&
+                    readShownThreadStatus(chat) === ThreadStatus.NeedsApproval
+                ) {
+                    needingApproval.add(chat.sidebarThreadId);
+                }
+            });
+            return needingApproval.size;
         });
         return approvalCount || undefined;
     },
@@ -649,8 +668,10 @@ export const buildActivity = defineActivity({
                 newThreadSubPath,
             ];
         }
-        const rememberedId = buildMemory.selectedThread.read();
-        return rememberedId && findStateThread(state, rememberedId)
+        const rememberedId = buildMemory.selectedThread.read() satisfies string | undefined as
+            | SidebarThreadId
+            | undefined;
+        return rememberedId && findSidebarThread(state, rememberedId)
             ? [
                   rememberedId,
               ]
@@ -659,17 +680,16 @@ export const buildActivity = defineActivity({
     findRedirect: findBuildRedirect,
     startWithApp({state, services}) {
         const stopThreadSync = startThreadSync(state);
-        function findThreadChatTab(threadId: string) {
-            const thread = state.threads.value?.find((each) => each.id === threadId);
+        function findThreadChatTab(chatId: ChatThreadId) {
+            const chat = findListedThread(state.chats.value, chatId);
+            const sidebarThread = findListedThread(
+                state.threads.value,
+                chat?.sidebarThreadId || undefined,
+            );
             return findChatTab({
                 tabLayouts: services.uiLayout.value.layout?.tabLayouts || {},
-                threadId,
-                preferredLayoutKey:
-                    thread &&
-                    toPaneGroupKey({
-                        folder: thread.cwd || thread.repoPath,
-                        scope: toThreadScope(thread.id),
-                    }),
+                threadId: chatId,
+                preferredLayoutKey: sidebarThread && toSidebarThreadLayoutKey(sidebarThread),
             });
         }
         const removeViewerListener = buildClient.listen('showViewerFile', ({threadId, path}) => {
@@ -682,7 +702,7 @@ export const buildActivity = defineActivity({
                             current &&
                             showViewerTab(current, {
                                 path,
-                                chatTabId: chat.tabId,
+                                anchorTabId: chat.tabId,
                             })
                         );
                     },
@@ -690,16 +710,24 @@ export const buildActivity = defineActivity({
             }
         });
         /**
-         * A parent thread with no tabs yet gets its side chats from `defaultTabs` once it's shown
-         * instead.
+         * A sidebar thread with no saved layout yet gets its chats from `defaultTabs` once it's
+         * shown instead.
          */
-        const removeSideChatListener = buildClient.listen(
-            'showSideChat',
-            ({threadId, parentThreadId}) => {
-                const chat = findThreadChatTab(parentThreadId);
-                if (chat) {
+        const removeChatTabListener = buildClient.listen(
+            'showChatTab',
+            ({threadId, sidebarThreadId}) => {
+                const sidebarThread = findSidebarThread(state, sidebarThreadId);
+                const tabLayouts = services.uiLayout.value.layout?.tabLayouts || {};
+                const scope = toThreadScope(sidebarThreadId);
+                const preferredKey = sidebarThread && toSidebarThreadLayoutKey(sidebarThread);
+                const layoutKey =
+                    (preferredKey && tabLayouts[preferredKey] ? preferredKey : undefined) ||
+                    getObjectTypedKeys(tabLayouts).find(
+                        (key) => parsePaneGroupKey(key).scope === scope,
+                    );
+                if (layoutKey) {
                     services.uiLayout.updateTabLayout({
-                        folder: chat.layoutKey,
+                        folder: layoutKey,
                         update(current) {
                             /** Every open window gets this event, and only the first adds the tab. */
                             if (
@@ -710,18 +738,15 @@ export const buildActivity = defineActivity({
                             ) {
                                 return current;
                             }
-                            const groupId = findTabGroupId(current, chat.tabId);
-                            const group = groupId && current.groups[groupId];
+                            const [firstGroupId] = listGroupIds(current);
+                            const group = firstGroupId ? current.groups[firstGroupId] : undefined;
                             return addTab(current, {
                                 tab: {
                                     id: createTabId(aiChatPane.id),
-                                    ...createSideChatTab({
-                                        threadId,
-                                        parentThreadId,
-                                    }),
+                                    ...createChatTab(threadId),
                                 },
-                                groupId,
-                                index: group ? group.tabIds.indexOf(chat.tabId) + 1 : undefined,
+                                groupId: firstGroupId,
+                                index: group ? group.tabIds.length : undefined,
                             });
                         },
                     });
@@ -731,7 +756,7 @@ export const buildActivity = defineActivity({
         return () => {
             stopThreadSync();
             void removeViewerListener();
-            void removeSideChatListener();
+            void removeChatTabListener();
         };
     },
 });

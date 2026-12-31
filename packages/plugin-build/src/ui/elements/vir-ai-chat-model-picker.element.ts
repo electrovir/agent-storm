@@ -35,6 +35,7 @@ import {
     usesCustomProvider,
     type AuthMethod,
     type AuthScope,
+    type ChatThreadId,
     type CliUpdate,
     type CustomProvider,
     type CustomProviderSummary,
@@ -432,7 +433,7 @@ export const VirAiChatModelPicker = defineAppElement<
         /** Off for a default that no thread runs on yet. */
         checksSpeedTier: boolean;
         /** The thread whose chat history shows why a speed tier check refused or failed. */
-        threadId: string | undefined;
+        threadId: ChatThreadId | undefined;
         isDisabled: boolean;
     } & PartialWithUndefined<{
         /** Opens the picker in a modal instead of a popover. */

@@ -1,18 +1,25 @@
-import {aiChatPaneId, botsPluginId, type NotifyParams, PrStatus} from '@agent-storm/common';
-import {assert} from '@augment-vir/assert';
+import {aiChatPaneId, botsPluginId, PrStatus, type NotifyParams} from '@agent-storm/common';
+import {assert, assertWrap} from '@augment-vir/assert';
 import {selectFrom, type SelectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
-import {buildPluginId, ThreadOrigin, ThreadStatus} from '../build-api.js';
+import {
+    buildPluginId,
+    ThreadOrigin,
+    ThreadStatus,
+    type ChatThreadId,
+    type SidebarThreadId,
+} from '../build-api.js';
 import {BuildNotificationName, buildNotificationTypes} from '../notification-types.js';
 import {
     createThreadNotifier,
     findThreadNotification,
     type NotifierFolder,
+    type NotifierSidebarThread,
     type NotifierThread,
 } from './thread-notifications.js';
 
 const userThread: NotifierThread = {
-    id: 'thread-1',
+    id: 'thread-1' satisfies string as ChatThreadId,
     cwd: '/repos/app-feature',
     title: 'Fix the build',
     status: ThreadStatus.Idle,
@@ -21,9 +28,23 @@ const userThread: NotifierThread = {
     backgroundTaskCount: 0,
     origin: ThreadOrigin.User,
     prUrl: null,
-    parentThreadId: null,
+    sidebarThreadId: 'thread-1' satisfies string as SidebarThreadId,
     ownerUserId: null,
 };
+
+const userSidebarThread: NotifierSidebarThread = {
+    id: 'thread-1' satisfies string as SidebarThreadId,
+    title: 'Fix the build',
+    isPriority: false,
+    ownerUserId: null,
+};
+
+const sidebarThreads = new Map([
+    [
+        userSidebarThread.id,
+        userSidebarThread,
+    ],
+]);
 
 const runningThread: NotifierThread = {
     ...userThread,
@@ -36,10 +57,22 @@ const reviewFolder: NotifierFolder = {
     prStatus: PrStatus.ReviewStarted,
 };
 
-function findTypeId(params: Readonly<{previous: NotifierThread; thread: NotifierThread}>) {
+function findTypeId({
+    isPriority,
+    ...params
+}: Readonly<{previous: NotifierThread; thread: NotifierThread; isPriority?: boolean}>) {
     return findThreadNotification({
         ...params,
         threads: new Map(),
+        sidebarThreads: new Map([
+            [
+                userSidebarThread.id,
+                {
+                    ...userSidebarThread,
+                    isPriority: !!isPriority,
+                },
+            ],
+        ]),
     })?.type.id;
 }
 
@@ -58,6 +91,7 @@ describe(findThreadNotification.name, () => {
                     isAskingQuestion: true,
                 },
                 threads: new Map(),
+                sidebarThreads,
             })?.paths,
             [
                 botsPluginId,
@@ -76,10 +110,8 @@ describe(findThreadNotification.name, () => {
                 }),
                 findTypeId({
                     previous: runningThread,
-                    thread: {
-                        ...userThread,
-                        isPriority: true,
-                    },
+                    thread: userThread,
+                    isPriority: true,
                 }),
                 findTypeId({
                     previous: runningThread,
@@ -114,11 +146,13 @@ describe(findThreadNotification.name, () => {
                     previous: reviewThread,
                     thread: questionThread,
                     threads: new Map(),
+                    sidebarThreads,
                 }),
                 findThreadNotification({
                     previous: questionThread,
                     thread: questionThread,
                     threads: new Map(),
+                    sidebarThreads,
                 }),
             ],
             [
@@ -145,7 +179,7 @@ describe(findThreadNotification.name, () => {
     it("routes an ownerless watch thread to its folder's sidebar thread, or to its PR without one", () => {
         const watchThread: NotifierThread = {
             ...runningThread,
-            id: 'watch-thread',
+            id: 'watch-thread' satisfies string as ChatThreadId,
             title: 'PR 12 rebase',
             origin: ThreadOrigin.Watch,
             prUrl: 'https://github.com/example/app/pull/12',
@@ -166,6 +200,7 @@ describe(findThreadNotification.name, () => {
                             userThread,
                         ],
                     ]),
+                    sidebarThreads,
                 }),
                 findThreadNotification({
                     previous: watchThread,
@@ -179,11 +214,21 @@ describe(findThreadNotification.name, () => {
                             },
                         ],
                     ]),
+                    sidebarThreads: new Map([
+                        [
+                            userSidebarThread.id,
+                            {
+                                ...userSidebarThread,
+                                ownerUserId: 'user-1',
+                            },
+                        ],
+                    ]),
                 }),
                 findThreadNotification({
                     previous: watchThread,
                     thread: questionThread,
                     threads: new Map(),
+                    sidebarThreads,
                 }),
             ].map((notification) => {
                 return (
@@ -228,6 +273,42 @@ describe(findThreadNotification.name, () => {
         );
     });
 
+    it('names the sidebar thread, not its chat tab, when a tab asks a question', () => {
+        const tabThread: NotifierThread = {
+            ...runningThread,
+            id: 'tab-thread' satisfies string as ChatThreadId,
+            title: 'AI Chat',
+        };
+        assert.deepEquals(
+            selectFrom(
+                assertWrap.isDefined(
+                    findThreadNotification({
+                        previous: tabThread,
+                        thread: {
+                            ...tabThread,
+                            status: ThreadStatus.NeedsApproval,
+                            isAskingQuestion: true,
+                        },
+                        threads: new Map(),
+                        sidebarThreads,
+                    }),
+                ),
+                {
+                    title: true,
+                    paths: true,
+                },
+            ),
+            {
+                title: userSidebarThread.title,
+                paths: [
+                    buildPluginId,
+                    userSidebarThread.id,
+                    tabThread.id,
+                ],
+            },
+        );
+    });
+
     it("asks for attention when an ask_user question opens and doesn't report its turn ending", () => {
         const askingThread: NotifierThread = {
             ...runningThread,
@@ -266,11 +347,14 @@ describe(createThreadNotifier.name, () => {
         });
         const watchThread: NotifierThread = {
             ...runningThread,
-            id: 'watch-thread',
+            id: 'watch-thread' satisfies string as ChatThreadId,
             title: 'Refresh PR checks',
             origin: ThreadOrigin.Watch,
         };
         notifier.seed({
+            sidebarThreads: [
+                userSidebarThread,
+            ],
             threads: [
                 userThread,
                 watchThread,
@@ -314,6 +398,9 @@ describe(createThreadNotifier.name, () => {
             },
         });
         notifier.seed({
+            sidebarThreads: [
+                userSidebarThread,
+            ],
             threads: [
                 runningThread,
             ],
@@ -357,6 +444,9 @@ describe(createThreadNotifier.name, () => {
         });
         notifier.observeFolder(reviewFolder);
         notifier.seed({
+            sidebarThreads: [
+                userSidebarThread,
+            ],
             threads: [
                 runningThread,
             ],
@@ -394,6 +484,9 @@ describe(createThreadNotifier.name, () => {
             rescind() {},
         });
         notifier.seed({
+            sidebarThreads: [
+                userSidebarThread,
+            ],
             threads: [
                 runningThread,
             ],
@@ -434,7 +527,7 @@ describe(createThreadNotifier.name, () => {
         });
         const watchThread: NotifierThread = {
             ...userThread,
-            id: 'thread-2',
+            id: 'thread-2' satisfies string as ChatThreadId,
             origin: ThreadOrigin.Watch,
         };
         const runningWatchThread: NotifierThread = {
@@ -442,6 +535,9 @@ describe(createThreadNotifier.name, () => {
             status: ThreadStatus.Running,
         };
         notifier.seed({
+            sidebarThreads: [
+                userSidebarThread,
+            ],
             threads: [
                 runningThread,
                 runningWatchThread,
@@ -489,10 +585,14 @@ describe(createThreadNotifier.name, () => {
         });
         const companion = {
             ...runningThread,
-            id: 'companion',
+            id: 'companion' satisfies string as ChatThreadId,
             origin: ThreadOrigin.Watch,
+            sidebarThreadId: null,
         };
         notifier.seed({
+            sidebarThreads: [
+                userSidebarThread,
+            ],
             threads: [
                 runningThread,
                 companion,
@@ -550,10 +650,14 @@ describe(createThreadNotifier.name, () => {
         });
         const companion = {
             ...runningThread,
-            id: 'companion',
+            id: 'companion' satisfies string as ChatThreadId,
             origin: ThreadOrigin.Watch,
+            sidebarThreadId: null,
         };
         notifier.seed({
+            sidebarThreads: [
+                userSidebarThread,
+            ],
             threads: [
                 runningThread,
                 companion,
@@ -591,10 +695,13 @@ describe(createThreadNotifier.name, () => {
         });
         const watchThread: NotifierThread = {
             ...runningThread,
-            id: 'thread-2',
+            id: 'thread-2' satisfies string as ChatThreadId,
             origin: ThreadOrigin.Watch,
         };
         notifier.seed({
+            sidebarThreads: [
+                userSidebarThread,
+            ],
             threads: [
                 runningThread,
                 watchThread,
@@ -635,11 +742,14 @@ describe(createThreadNotifier.name, () => {
         });
         const watchThread: NotifierThread = {
             ...userThread,
-            id: 'watch-thread',
+            id: 'watch-thread' satisfies string as ChatThreadId,
             origin: ThreadOrigin.Watch,
         };
         const releaseSeededHold = notifier.holdFinish(watchThread.id);
         notifier.seed({
+            sidebarThreads: [
+                userSidebarThread,
+            ],
             threads: [
                 runningThread,
                 watchThread,
@@ -686,10 +796,13 @@ describe(createThreadNotifier.name, () => {
         });
         const watchThread: NotifierThread = {
             ...runningThread,
-            id: 'thread-2',
+            id: 'thread-2' satisfies string as ChatThreadId,
             origin: ThreadOrigin.Watch,
         };
         notifier.seed({
+            sidebarThreads: [
+                userSidebarThread,
+            ],
             threads: [
                 userThread,
                 watchThread,
@@ -729,6 +842,9 @@ describe(createThreadNotifier.name, () => {
             rescind() {},
         });
         notifier.seed({
+            sidebarThreads: [
+                userSidebarThread,
+            ],
             threads: [
                 runningThread,
             ],
@@ -768,6 +884,9 @@ describe(createThreadNotifier.name, () => {
             rescind() {},
         });
         notifier.seed({
+            sidebarThreads: [
+                userSidebarThread,
+            ],
             threads: [
                 runningThread,
             ],
@@ -808,6 +927,9 @@ describe(createThreadNotifier.name, () => {
             rescind() {},
         });
         notifier.seed({
+            sidebarThreads: [
+                userSidebarThread,
+            ],
             threads: [
                 userThread,
             ],
@@ -839,7 +961,7 @@ describe(createThreadNotifier.name, () => {
         });
         const watchThread: NotifierThread = {
             ...userThread,
-            id: 'thread-2',
+            id: 'thread-2' satisfies string as ChatThreadId,
             origin: ThreadOrigin.Watch,
         };
         const runningWatchThread: NotifierThread = {
@@ -847,6 +969,9 @@ describe(createThreadNotifier.name, () => {
             status: ThreadStatus.Running,
         };
         notifier.seed({
+            sidebarThreads: [
+                userSidebarThread,
+            ],
             threads: [
                 userThread,
                 runningWatchThread,

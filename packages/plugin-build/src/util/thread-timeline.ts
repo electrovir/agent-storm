@@ -1,7 +1,12 @@
 import {type FolderInfo} from '@agent-storm/common';
 import {assertWrap, check} from '@augment-vir/assert';
 import {setOwnValue, type PartialWithUndefined, type SelectFrom} from '@augment-vir/common';
-import {ThreadItemKind, ThreadItemStatus, type Thread, type ThreadItem} from '../build-api.js';
+import {
+    ThreadItemKind,
+    ThreadItemStatus,
+    type SidebarThread,
+    type ThreadItem,
+} from '../build-api.js';
 import {buildMinimapTurns, updateLastMinimapReply, type MinimapTurn} from './chat-minimap.js';
 import {stripMessageAttachments} from './message-attachments.js';
 
@@ -14,14 +19,16 @@ export type ThreadRepo = Readonly<{
 /** One repo's threads in the sidebar. */
 export type ThreadRepoGroup = {
     repo: ThreadRepo;
-    /** Latest user message first. */
-    threads: Thread[];
+    /** Latest activity first. */
+    threads: SidebarThread[];
     /** Latest activity across the folder's threads, including threads filtered out by search. */
     latestThreadUpdate: number;
 };
 
 /** Epoch milliseconds of the latest activity among `threads`, or 0 when there are none. */
-export function findLatestUpdate(threads: ReadonlyArray<Readonly<Thread>>) {
+export function findLatestUpdate(
+    threads: ReadonlyArray<Readonly<SelectFrom<SidebarThread, {updatedAt: true}>>>,
+) {
     return threads.reduce((latest, thread) => Math.max(latest, thread.updatedAt), 0);
 }
 
@@ -33,7 +40,7 @@ export function findWorktreeBranch({
     thread,
     folderInfo,
 }: Readonly<{
-    thread: Readonly<SelectFrom<Thread, {worktreeBranch: true}>>;
+    thread: Readonly<SelectFrom<SidebarThread, {worktreeBranch: true}>>;
     folderInfo: Readonly<SelectFrom<FolderInfo, {branch: true; parentRepoPath: true}>> | undefined;
 }>) {
     return thread.worktreeBranch || (folderInfo?.parentRepoPath ? folderInfo.branch : undefined);
@@ -75,7 +82,7 @@ export function groupThreadsByRepo({
     threads,
 }: Readonly<{
     repos: ReadonlyArray<ThreadRepo>;
-    threads: ReadonlyArray<Readonly<Thread>>;
+    threads: ReadonlyArray<Readonly<SidebarThread>>;
 }>): ThreadRepoGroup[] {
     if (!threads.length) {
         return repos.map((repo) => {
@@ -101,7 +108,7 @@ export function groupThreadsByRepo({
         /** Two repos with the same path would otherwise get the same array as their `threads`. */
         const repoThreads = (hasUniqueRepoPaths ? groupedThreads : groupedThreads?.slice()) || [];
         if (repoThreads.length > 1) {
-            repoThreads.sort((first, second) => second.lastUserMessageAt - first.lastUserMessageAt);
+            repoThreads.sort((first, second) => second.updatedAt - first.updatedAt);
         }
         return {
             repo,
@@ -122,11 +129,12 @@ export function groupThreadsByRepo({
 }
 
 /** Replaces the thread with the same id, or adds it first. */
-export function upsertThread(threads: ReadonlyArray<Readonly<Thread>>, thread: Readonly<Thread>) {
+export function upsertThread<Entry extends Readonly<{id: string}>>(
+    threads: ReadonlyArray<Entry>,
+    thread: Entry,
+) {
     const id = thread.id;
-    const index = threads.findIndex(
-        (existing: Readonly<Thread> | undefined) => existing?.id === id,
-    );
+    const index = threads.findIndex((existing: Entry | undefined) => existing?.id === id);
     if (index === -1) {
         return [
             thread,

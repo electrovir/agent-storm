@@ -9,8 +9,8 @@ import {
     type SelectFrom,
 } from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
-import {type Thread} from '../build-api.js';
-import {type ThreadRepoGroup} from './thread-timeline.js';
+import {type SidebarThread} from '../build-api.js';
+import {findPathName, type ThreadRepoGroup} from './thread-timeline.js';
 
 type RepoGroupSortInputs = Readonly<{
     folderInfo: ReadonlyMap<string, Readonly<FolderInfo>>;
@@ -18,8 +18,8 @@ type RepoGroupSortInputs = Readonly<{
     folderOrder: ReadonlyArray<string>;
     /** Thread ids in the order manual sorting shows them. */
     threadOrder: ReadonlyArray<string>;
-    /** Epoch milliseconds of the latest user message in each thread's side chats, by thread id. */
-    sideChatMessageAt: ReadonlyMap<Thread['id'], number>;
+    /** Epoch milliseconds of the latest user message in each thread's chats, by sidebar thread id. */
+    chatMessageAt: ReadonlyMap<SidebarThread['id'], number>;
 }>;
 
 type RepoGroupSortParams = RepoGroupSortInputs &
@@ -39,7 +39,7 @@ type RepoGroupSort<InputKey extends keyof RepoGroupSortInputs = keyof RepoGroupS
                 highestThreadSortKey: number | undefined,
             ) => number;
             threadSortKey: (
-                thread: Readonly<Thread>,
+                thread: Readonly<SidebarThread>,
                 inputs: Pick<RepoGroupSortInputs, NoInfer<InputKey>>,
                 activity: number,
             ) => number;
@@ -86,20 +86,22 @@ const searchNameByRepo = new WeakMap<ThreadRepoGroup['repo'], string>();
 const searchTextByFolder = new WeakMap<
     Readonly<FolderInfo>,
     Readonly<{
+        name: string;
         branch: string;
         pullRequestText?: string | undefined;
     }>
 >();
 const searchTextByThread = new WeakMap<
-    Readonly<Thread>,
+    Readonly<SidebarThread>,
     Readonly<{
         title: string;
         worktreeBranch: string;
+        cwdName: string;
     }>
 >();
 
 const emptyOrder: ReadonlyArray<string> = [];
-const emptySideChatMessageAt: RepoGroupSortInputs['sideChatMessageAt'] = new Map();
+const emptyChatMessageAt: RepoGroupSortInputs['chatMessageAt'] = new Map();
 const orderIndexesByList = new WeakMap<ReadonlyArray<string>, ReadonlyMap<string, number>>();
 
 const repoNameCollator = new Intl.Collator(undefined, {
@@ -141,16 +143,16 @@ function defineRepoGroupSort<const InputKey extends keyof RepoGroupSortInputs>(
     return definition;
 }
 
-/** A message in a side chat counts as activity in the thread that holds it. */
+/** A message in any of a thread's chats counts as activity in that thread. */
 function getThreadActivity(
-    thread: Readonly<Thread>,
-    sideChatMessageAt: RepoGroupSortInputs['sideChatMessageAt'],
+    thread: Readonly<SidebarThread>,
+    chatMessageAt: RepoGroupSortInputs['chatMessageAt'],
 ) {
-    return Math.max(thread.lastUserMessageAt, sideChatMessageAt.get(thread.id) ?? 0);
+    return Math.max(thread.createdAt, chatMessageAt.get(thread.id) ?? 0);
 }
 
 function getThreadRingRank(
-    thread: Readonly<Thread> | undefined,
+    thread: Readonly<SidebarThread> | undefined,
     folderInfo: RepoGroupSortInputs['folderInfo'],
 ) {
     const folder = thread && folderInfo.get(thread.cwd);
@@ -163,24 +165,33 @@ function getThreadRingRank(
  */
 const repoGroupSorts: Readonly<Record<SidebarSorting, RepoGroupSort>> = {
     [SidebarSorting.Name]: defineRepoGroupSort({
-        inputKeys: [],
+        inputKeys: [
+            'chatMessageAt',
+        ],
+        threadSortKey(_thread, _inputs, activity) {
+            return activity;
+        },
     }),
     [SidebarSorting.Date]: defineRepoGroupSort({
         inputKeys: [
             'folderInfo',
+            'chatMessageAt',
         ],
         groupSortKey(group, {folderInfo}) {
             return folderInfo.get(group.repo.path)?.createdAtMs || 0;
         },
+        threadSortKey(_thread, _inputs, activity) {
+            return activity;
+        },
     }),
     [SidebarSorting.Activity]: defineRepoGroupSort({
         inputKeys: [
-            'sideChatMessageAt',
+            'chatMessageAt',
         ],
-        groupSortKey(group, {sideChatMessageAt}, highestThreadSortKey) {
+        groupSortKey(group, {chatMessageAt}, highestThreadSortKey) {
             return (
                 highestThreadSortKey ??
-                (group.threads[0] ? getThreadActivity(group.threads[0], sideChatMessageAt) : 0)
+                (group.threads[0] ? getThreadActivity(group.threads[0], chatMessageAt) : 0)
             );
         },
         threadSortKey(_thread, _inputs, activity) {
@@ -190,7 +201,7 @@ const repoGroupSorts: Readonly<Record<SidebarSorting, RepoGroupSort>> = {
     [SidebarSorting.Status]: defineRepoGroupSort({
         inputKeys: [
             'folderInfo',
-            'sideChatMessageAt',
+            'chatMessageAt',
         ],
         /** A folder ranks as its highest-ranked thread. */
         groupSortKey(group, {folderInfo}, highestThreadSortKey) {
@@ -205,7 +216,7 @@ const repoGroupSorts: Readonly<Record<SidebarSorting, RepoGroupSort>> = {
         inputKeys: [
             'folderOrder',
             'threadOrder',
-            'sideChatMessageAt',
+            'chatMessageAt',
         ],
         /** Folders added since the last drag go last. */
         groupSortKey(group, {folderOrder}) {
@@ -233,10 +244,12 @@ function readRepoSearchName(repo: ThreadRepoGroup['repo']) {
 
 function matchesFolderSearch(folder: Readonly<FolderInfo>, needle: string) {
     const cached = searchTextByFolder.get(folder);
+    const name = cached ? cached.name : (folder.name || findPathName(folder.path)).toLowerCase();
     const branch = cached ? cached.branch : folder.branch?.toLowerCase() || '';
-    if (branch.includes(needle)) {
+    if (name.includes(needle) || branch.includes(needle)) {
         if (!cached) {
             searchTextByFolder.set(folder, {
+                name,
                 branch,
             });
         }
@@ -247,13 +260,14 @@ function matchesFolderSearch(folder: Readonly<FolderInfo>, needle: string) {
     const prNumber = folder.prUrl?.match(/\/pull\/(\d+)/)?.[1];
     const pullRequestText = prNumber ? `#${prNumber}` : '';
     searchTextByFolder.set(folder, {
+        name,
         branch,
         pullRequestText,
     });
     return pullRequestText.includes(needle);
 }
 
-function readThreadSearchText(thread: Readonly<Thread>) {
+function readThreadSearchText(thread: Readonly<SidebarThread>) {
     const cached = searchTextByThread.get(thread);
     if (cached) {
         return cached;
@@ -261,6 +275,7 @@ function readThreadSearchText(thread: Readonly<Thread>) {
     const normalized = {
         title: thread.title.toLowerCase(),
         worktreeBranch: thread.worktreeBranch?.toLowerCase() || '',
+        cwdName: thread.cwd === thread.repoPath ? '' : findPathName(thread.cwd).toLowerCase(),
     };
     searchTextByThread.set(thread, normalized);
     return normalized;
@@ -268,8 +283,8 @@ function readThreadSearchText(thread: Readonly<Thread>) {
 
 /**
  * Keeps whole folders whose name, branch, or PR number matches, and otherwise the threads whose
- * title, branch, or working folder's branch or PR number matches, so an issue id in a branch name
- * finds its thread.
+ * title, branch, or working folder's name, branch, or PR number matches, so an issue id in a branch
+ * name or a worktree folder name finds its thread.
  */
 function filterBySearch(
     groups: ReadonlyArray<ThreadRepoGroup>,
@@ -313,13 +328,14 @@ function filterBySearch(
              * array.
              */
             let matchedPrefixLength = 0;
-            let threads: Thread[] | undefined;
+            let threads: SidebarThread[] | undefined;
             group.threads.forEach((thread, index) => {
                 const searchText = readThreadSearchText(thread);
                 if (
                     searchText.title.includes(needle) ||
                     searchText.worktreeBranch.includes(needle) ||
-                    (thread.cwd !== group.repo.path && folderMatchesNeedle(thread.cwd))
+                    (thread.cwd !== group.repo.path &&
+                        (folderMatchesNeedle(thread.cwd) || searchText.cwdName.includes(needle)))
                 ) {
                     if (index === matchedPrefixLength) {
                         matchedPrefixLength++;
@@ -445,7 +461,7 @@ export function arrangeRepoGroups({
     sortFolders,
     folderOrder,
     threadOrder,
-    sideChatMessageAt,
+    chatMessageAt,
     onlyShowRecent,
     showHidden,
     searchQuery,
@@ -458,7 +474,7 @@ export function arrangeRepoGroups({
         } & PartialWithUndefined<
             SelectFrom<
                 RepoGroupSortParams,
-                {sortFolders: true; folderOrder: true; threadOrder: true; sideChatMessageAt: true}
+                {sortFolders: true; folderOrder: true; threadOrder: true; chatMessageAt: true}
             >
         >
     >) {
@@ -489,7 +505,7 @@ export function arrangeRepoGroups({
         folderInfo,
         folderOrder: folderOrder || emptyOrder,
         threadOrder: threadOrder || emptyOrder,
-        sideChatMessageAt: sideChatMessageAt || emptySideChatMessageAt,
+        chatMessageAt: chatMessageAt || emptyChatMessageAt,
     };
     const {inputKeys} = repoGroupSorts[sortParams.sorting];
     const cachedSort = sortedGroupsByList.get(groups);
@@ -539,7 +555,7 @@ function sortRepoGroups({groups, sorting, sortFolders, ...inputs}: RepoGroupSort
     function rankGroupThreads(group: Readonly<ThreadRepoGroup>) {
         return threadSortKey && group.threads.length > 1
             ? group.threads.map((thread) => {
-                  const activity = getThreadActivity(thread, inputs.sideChatMessageAt);
+                  const activity = getThreadActivity(thread, inputs.chatMessageAt);
                   return {
                       thread,
                       sortKey: threadSortKey(thread, inputs, activity),

@@ -63,25 +63,25 @@ function selectTitleMessages(items: ReadonlyArray<TitleMessage>) {
 /**
  * Asks a model to title a thread from its conversation: the first message and the latest few. With
  * `thread`, the model keeps its current title unless the conversation shows it is vague or
- * outdated. With `isSideChat`, asks for a side chat's tab name instead: a word or two.
+ * outdated. With `isTabTitle`, asks for a chat tab's name instead: a single word.
  */
 export function createThreadTitlePrompt({
     items,
     thread,
-    isSideChat,
+    isTabTitle,
 }: Readonly<
     {
         items: ReadonlyArray<TitleMessage>;
     } & PartialWithUndefined<{
         thread: Readonly<SelectFrom<Thread, {title: true}>>;
-        isSideChat: boolean;
+        isTabTitle: boolean;
     }>
 >) {
     const quotedMessages = selectTitleMessages(items);
     return [
-        ...(isSideChat
+        ...(isTabTitle
             ? [
-                  'Name the side chat below for its tab in a crowded tab strip.',
+                  'Name the chat below for its tab in a crowded tab strip.',
                   'Reply with exactly one plain English word: the one that best tells this chat apart from other chats about the same project, such as "assignee", "markdown", "search", "resume", or "datepicker".',
                   'Name its specific subject (the feature, component, question, or error), not the kind of task.',
                   'One word only: no spaces, no hyphens, no camelCase, no quotes, no punctuation.',
@@ -93,10 +93,11 @@ export function createThreadTitlePrompt({
                   'Keep it to 30 characters or fewer.',
               ]),
         "Title the thread's main deliverable: the change or answer the user mainly wants, which is usually what the bulk of the work and any PR or commit is about. The first message usually states it, but it may only link to it, and the assistant's messages then show what it turned out to be. Do not title whatever the latest messages happen to be working on.",
-        'How the user wants the work run is never the subject: skill or slash command invocations (such as "$open-worktree" or "/review"), opening worktrees or PRs, and requests to fix the tooling along the way. When a message asks for both a main task and such side work, title the main task.',
+        'How the user wants the work run is never the subject: skill or slash command invocations that only set how the work is run (such as "$open-worktree" or "/review"), opening worktrees or PRs, and requests to fix the tooling along the way. When a message asks for both a main task and such side work, title the main task.',
+        'A skill or slash command whose name states the work itself (such as "$update-deps" or "/fix-lint") is the main task: title the thread from that name.',
         'Title the work the user wants done, never the conversation itself: no notes about missing context, links that cannot be opened, or what the assistant could not do.',
-        `If the conversation does not yet show what that main work is, such as when it holds only a link or a command to run, reply with exactly ${unknownTitleReply}.`,
-        ...(thread && !isSideChat
+        `If the conversation does not yet show what that main work is, such as when it holds only a link or a command whose name does not state the work, reply with exactly ${unknownTitleReply}.`,
+        ...(thread && !isTabTitle
             ? [
                   `Its current title is "${thread.title}". Reply with that title unchanged unless it is only a placeholder, raw message text, too vague to tell this thread apart, or names side work or how the work is run instead of the main deliverable. Side work, follow-up fixes, and detours later in the thread never justify a new title.`,
               ]

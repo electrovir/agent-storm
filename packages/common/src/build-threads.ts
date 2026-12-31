@@ -54,7 +54,7 @@ export enum ThreadOrigin {
     Review = 'review',
     /** Runs watch mode's passes for the Review plugin. */
     Watch = 'watch',
-    /** An extra AI Chat tab in a thread's tabs. Its generated title names its tab. */
+    /** Unused: every chat in a sidebar thread is a `User` chat. */
     SideChat = 'sideChat',
     /** An AI Chat tab outside Build's threads, such as in a Review or Build folder's tabs. */
     PaneChat = 'paneChat',
@@ -130,19 +130,16 @@ export const sidebarThreadOrigins = getEnumValues(ThreadOrigin).filter(isSidebar
 
 /** The origin of a thread started from an AI Chat tab. */
 export function findNewThreadOrigin({
-    parentThreadId,
+    sidebarThreadId,
     isSidebarThread,
 }: Readonly<
     PartialWithUndefined<{
-        parentThreadId: string | null;
+        sidebarThreadId: string | null;
         /** Set only by Build's new-thread composer and the agent tool that starts threads. */
         isSidebarThread: boolean | null;
     }>
 >) {
-    if (parentThreadId) {
-        return ThreadOrigin.SideChat;
-    }
-    return isSidebarThread ? ThreadOrigin.User : ThreadOrigin.PaneChat;
+    return sidebarThreadId || isSidebarThread ? ThreadOrigin.User : ThreadOrigin.PaneChat;
 }
 
 /** The agent CLI a thread talks to. */

@@ -18,13 +18,14 @@ import {
     planLimitsShape,
     UsageProvider,
 } from '@agent-storm/plugin-usage/src/usage-api.js';
-import {selectFrom, type SelectFrom} from '@augment-vir/common';
+import {type Branded, selectFrom, type SelectFrom} from '@augment-vir/common';
 import {
     defineShape,
     enumShape,
     nullableShape,
     optionalShape,
     pickShape,
+    typedStringShape,
     unionShape,
 } from 'object-shape-tester';
 
@@ -448,8 +449,18 @@ export enum ApprovalDecision {
     Decline = 'decline',
 }
 
+export const chatThreadIdShape = typedStringShape<Branded<string, 'model-Thread-field-id'>>();
+
+export type ChatThreadId = typeof chatThreadIdShape.runtimeType;
+
+export const sidebarThreadIdShape =
+    typedStringShape<Branded<string, 'model-SidebarThread-field-id'>>();
+
+export type SidebarThreadId = typeof sidebarThreadIdShape.runtimeType;
+
+/** One AI chat. The sidebar's rows are {@link sidebarThreadShape} instead. */
 export const threadShape = defineShape({
-    id: '',
+    id: chatThreadIdShape,
     /** The checkout the thread belongs to, which groups it in the sidebar. */
     repoPath: '',
     /** Where the provider runs: `repoPath`, or the worktree the thread moved to. */
@@ -472,7 +483,10 @@ export const threadShape = defineShape({
     status: enumShape(ThreadStatus),
     /** The agent finished a reply since the thread was last on screen. */
     hasUnreadReply: false,
-    /** The user flagged the thread as a priority in the sidebar. */
+    /**
+     * The user flagged the chat as a priority. A chat in a sidebar thread takes its priority from
+     * the sidebar thread instead.
+     */
     isPriority: false,
     /**
      * Every request the thread waits on is a question for the user rather than an action to
@@ -484,8 +498,8 @@ export const threadShape = defineShape({
     origin: enumShape(ThreadOrigin),
     /** The PR a `Review` or `Watch` thread works on. */
     prUrl: nullableShape(''),
-    /** The thread whose tabs hold a `SideChat` thread. */
-    parentThreadId: nullableShape(''),
+    /** The sidebar thread whose tabs hold this chat. Unset for standalone plugin or pane chats. */
+    sidebarThreadId: nullableShape(sidebarThreadIdShape),
     /** Unset for the folder's default, then the global default. */
     authMethodId: nullableShape(''),
     /**
@@ -496,19 +510,50 @@ export const threadShape = defineShape({
     /** Messages the user sent in the thread. */
     userMessageCount: 0,
     /**
-     * Epoch milliseconds of the user's latest message, which orders threads within their folder.
-     * The thread's creation time until it has one.
+     * Epoch milliseconds of the user's latest message, or the chat's creation time until it has
+     * one. A sidebar thread is ordered within its folder by the latest among its chats.
      */
     lastUserMessageAt: 0,
     /** Epoch milliseconds. */
     createdAt: 0,
-    /** Epoch milliseconds of the thread's latest activity, which orders the sidebar. */
+    /** Epoch milliseconds of the chat's latest activity. */
+    updatedAt: 0,
+    /** Epoch milliseconds of when the chat was archived. Unset while it's open. */
+    archivedAt: nullableShape(0),
+});
+
+export type Thread = typeof threadShape.runtimeType;
+
+/** A thread listed in Build's sidebar, holding one or more peer AI chats. */
+export const sidebarThreadShape = defineShape({
+    id: sidebarThreadIdShape,
+    /** The main checkout the thread belongs to, which groups it in the sidebar. */
+    repoPath: '',
+    /** Where the thread's chats and shells run: `repoPath`, or the worktree it moved to. */
+    cwd: '',
+    /** The worktree's branch once the thread has moved to one. */
+    worktreeBranch: nullableShape(''),
+    title: '',
+    /** The user flagged the thread as a priority in the sidebar. */
+    isPriority: false,
+    /**
+     * The Agent Storm account that started the thread, the only account besides an admin that sees
+     * it. Unset for a thread an admin owns.
+     */
+    ownerUserId: nullableShape(''),
+    /** Epoch milliseconds. */
+    createdAt: 0,
+    /** Epoch milliseconds of the thread's latest activity. */
     updatedAt: 0,
     /** Epoch milliseconds of when the thread was archived. Unset while it's in the sidebar. */
     archivedAt: nullableShape(0),
 });
 
-export type Thread = typeof threadShape.runtimeType;
+export type SidebarThread = typeof sidebarThreadShape.runtimeType;
+
+const sidebarThreadResponseShape = defineShape({
+    sidebarThread: sidebarThreadShape,
+});
 
 /** Statuses of a thread that's mid-turn. */
 export const busyThreadStatuses: Readonly<Record<ThreadStatus, boolean>> = {
@@ -520,7 +565,7 @@ export const busyThreadStatuses: Readonly<Record<ThreadStatus, boolean>> = {
 
 export const threadItemShape = defineShape({
     id: '',
-    threadId: '',
+    threadId: chatThreadIdShape,
     /** Groups the items one user message caused. */
     turnId: '',
     kind: enumShape(ThreadItemKind),
@@ -566,7 +611,7 @@ export type UserQuestion = typeof userQuestionShape.runtimeType;
 
 export const approvalRequestShape = defineShape({
     id: '',
-    threadId: '',
+    threadId: chatThreadIdShape,
     kind: enumShape(ApprovalKind),
     /** What the provider wants to do, in one line: the command, the file, the tool name. */
     title: '',
@@ -727,7 +772,7 @@ export type McpServer = typeof mcpServerShape.runtimeType;
 const mcpTargetShape = defineShape(
     unionShape(
         {
-            threadId: '',
+            threadId: chatThreadIdShape,
         },
         {
             provider: enumShape(AiProvider),
@@ -772,7 +817,11 @@ const mcpSignInResponseShape = defineShape({
 });
 
 export const threadRequestShape = defineShape({
-    threadId: '',
+    threadId: chatThreadIdShape,
+});
+
+export const sidebarThreadRequestShape = defineShape({
+    sidebarThreadId: sidebarThreadIdShape,
 });
 
 const okResponseShape = defineShape({
@@ -784,7 +833,7 @@ const threadResponseShape = defineShape({
 });
 
 const threadPageRequestShape = defineShape({
-    threadId: '',
+    threadId: chatThreadIdShape,
     /**
      * Sends only the latest items: at least this many, back to the user message that starts their
      * turn. Unset sends all of them.
@@ -835,18 +884,18 @@ const cliUpdatesResponseShape = defineShape({
 export const buildApi = definePluginApi({
     pluginId: buildPluginId,
     calls: {
-        /** Every thread that isn't archived, latest activity first. */
+        /** Every sidebar thread and chat that isn't archived, latest activity first. */
         listThreads: {
             requestShape: defineShape({}),
             responseShape: defineShape({
                 threads: [
+                    sidebarThreadShape,
+                ],
+                /** Every active AI chat belonging to a sidebar thread. */
+                chats: [
                     threadShape,
                 ],
-                /** Every `ThreadOrigin.SideChat` thread that isn't archived. */
-                sideChats: [
-                    threadShape,
-                ],
-                /** Every thread that isn't archived and isn't a `User` or side chat thread. */
+                /** Every active standalone chat not belonging to a sidebar thread. */
                 paneThreads: [
                     threadShape,
                 ],
@@ -863,12 +912,14 @@ export const buildApi = definePluginApi({
                 /** Only threads from this folder. Unset for every folder. */
                 folder: nullableShape(''),
                 /** The last thread of the previous page. Unset for the first page. */
-                afterThreadId: nullableShape(''),
+                afterThreadId: nullableShape(sidebarThreadIdShape),
             }),
             responseShape: defineShape({
                 threads: [
                     {
-                        thread: threadShape,
+                        thread: sidebarThreadShape,
+                        /** The latest chat's id, used to preview the thread. */
+                        previewChatId: nullableShape(chatThreadIdShape),
                         /** The thread's keywords that contain a word of `searchQuery`. */
                         matchedKeywords: [
                             '',
@@ -882,9 +933,14 @@ export const buildApi = definePluginApi({
          * Brings an archived thread back to the sidebar. When archiving deleted its worktree, first
          * checks the thread's branch out into a new worktree.
          */
-        unarchiveThread: {
-            requestShape: threadRequestShape,
-            responseShape: threadResponseShape,
+        unarchiveSidebarThread: {
+            requestShape: sidebarThreadRequestShape,
+            responseShape: defineShape({
+                sidebarThread: sidebarThreadShape,
+                chats: [
+                    threadShape,
+                ],
+            }),
         },
         /**
          * The models the provider offers, as its CLI lists them while logged in with the auth
@@ -1044,7 +1100,7 @@ export const buildApi = definePluginApi({
                  * Lets the caller show the thread before the reply arrives. The server picks one
                  * when unset.
                  */
-                id: nullableShape(''),
+                id: nullableShape(chatThreadIdShape),
                 folder: '',
                 provider: enumShape(AiProvider),
                 model: '',
@@ -1089,21 +1145,28 @@ export const buildApi = definePluginApi({
                  */
                 isStartAwaited: nullableShape(false),
                 /**
-                 * Starts a `ThreadOrigin.SideChat` thread in this thread's tabs instead of a
-                 * `ThreadOrigin.User` one.
+                 * Starts a peer AI chat inside this sidebar thread's tabs instead of creating a new
+                 * sidebar thread. With `isSidebarThread`, it is instead the caller-chosen id of the
+                 * new sidebar thread.
                  */
-                parentThreadId: nullableShape(''),
+                sidebarThreadId: nullableShape(sidebarThreadIdShape),
                 /**
-                 * Shows the thread in the sidebar as a `ThreadOrigin.User` one. Otherwise, without
-                 * `parentThreadId`, it's a hidden `ThreadOrigin.PaneChat` one.
+                 * Creates a new sidebar thread and starts its first chat. Otherwise, without
+                 * `sidebarThreadId`, starts a hidden `ThreadOrigin.PaneChat` chat.
                  */
                 isSidebarThread: nullableShape(false),
-                /** Starts the thread flagged as a priority, as `setThreadPriority` would. */
+                /** Starts the thread flagged as a priority, as `setSidebarThreadPriority` would. */
                 isPriority: nullableShape(false),
                 /** As `setThreadAuthMethod` sets it. */
                 authMethodId: nullableShape(''),
             }),
-            responseShape: threadResponseShape,
+            responseShape: defineShape({
+                thread: threadShape,
+                /** Set when creating this chat also created a new sidebar thread. */
+                sidebarThread: optionalShape(sidebarThreadShape, {
+                    alsoUndefined: true,
+                }),
+            }),
         },
         readThread: {
             requestShape: threadPageRequestShape,
@@ -1165,7 +1228,7 @@ export const buildApi = definePluginApi({
         /** Sends a message. Starts the provider again first if it isn't running. */
         sendMessage: {
             requestShape: defineShape({
-                threadId: '',
+                threadId: chatThreadIdShape,
                 text: '',
             }),
             responseShape: okResponseShape,
@@ -1177,7 +1240,7 @@ export const buildApi = definePluginApi({
          */
         runShellCommand: {
             requestShape: defineShape({
-                threadId: '',
+                threadId: chatThreadIdShape,
                 command: '',
             }),
             responseShape: okResponseShape,
@@ -1185,7 +1248,7 @@ export const buildApi = definePluginApi({
         /** Stops the running turn, declining every pending request. */
         interrupt: {
             requestShape: defineShape({
-                threadId: '',
+                threadId: chatThreadIdShape,
                 /**
                  * Also removes the thread's newest user message when the user sent it moments ago,
                  * so they can edit and send it again. The thread's next message tells the agent to
@@ -1213,7 +1276,7 @@ export const buildApi = definePluginApi({
         /**
          * Copies a thread, its finished timeline items included, into a new thread that continues
          * the conversation on its own. A running original keeps working. The copy is a
-         * `ThreadOrigin.SideChat` in the tabs of the thread that holds the original, or a
+         * `ThreadOrigin.User` chat in the tabs of the thread that holds the original, or a
          * `ThreadOrigin.PaneChat` beside an original outside Build's threads.
          */
         forkThread: {
@@ -1237,7 +1300,7 @@ export const buildApi = definePluginApi({
          */
         moveToWorktree: {
             requestShape: defineShape({
-                threadId: '',
+                threadId: chatThreadIdShape,
                 /**
                  * A worktree of the same repo to branch from instead of the thread's checkout, so
                  * the new branch stacks on that worktree's branch.
@@ -1255,7 +1318,7 @@ export const buildApi = definePluginApi({
          */
         moveToExistingWorktree: {
             requestShape: defineShape({
-                threadId: '',
+                threadId: chatThreadIdShape,
                 folder: '',
             }),
             responseShape: threadResponseShape,
@@ -1269,7 +1332,7 @@ export const buildApi = definePluginApi({
          */
         setThreadModel: {
             requestShape: defineShape({
-                threadId: '',
+                threadId: chatThreadIdShape,
                 provider: enumShape(AiProvider),
                 /** As on {@link threadShape}. */
                 customProviderId: nullableShape(''),
@@ -1289,7 +1352,7 @@ export const buildApi = definePluginApi({
          */
         setThreadAuthMethod: {
             requestShape: defineShape({
-                threadId: '',
+                threadId: chatThreadIdShape,
                 /** Unset for the folder's default, then the global default. */
                 authMethodId: nullableShape(''),
             }),
@@ -1355,7 +1418,7 @@ export const buildApi = definePluginApi({
                 model: '',
                 speedTier: '',
                 /** The thread whose chat history shows why the tier was refused or the check failed. */
-                threadId: nullableShape(''),
+                threadId: nullableShape(chatThreadIdShape),
             }),
             responseShape: defineShape({
                 problem: '',
@@ -1520,39 +1583,48 @@ export const buildApi = definePluginApi({
          */
         setThreadRuntimeMode: {
             requestShape: defineShape({
-                threadId: '',
+                threadId: chatThreadIdShape,
                 runtimeMode: enumShape(RuntimeMode),
             }),
             responseShape: threadResponseShape,
         },
         renameThread: {
             requestShape: defineShape({
-                threadId: '',
+                threadId: chatThreadIdShape,
                 title: '',
             }),
             responseShape: threadResponseShape,
         },
-        /** Sets the thread's `isPriority` without moving it in the sidebar's order. */
-        setThreadPriority: {
+        renameSidebarThread: {
             requestShape: defineShape({
-                threadId: '',
+                sidebarThreadId: sidebarThreadIdShape,
+                title: '',
+            }),
+            responseShape: sidebarThreadResponseShape,
+        },
+        /** Sets the sidebar thread's `isPriority` without moving it in the sidebar's order. */
+        setSidebarThreadPriority: {
+            requestShape: defineShape({
+                sidebarThreadId: sidebarThreadIdShape,
                 isPriority: false,
             }),
-            responseShape: threadResponseShape,
+            responseShape: sidebarThreadResponseShape,
         },
-        /** Clears the thread's `hasUnreadReply` without moving it in the sidebar's order. */
+        /** Clears the chat's `hasUnreadReply` without moving it in the sidebar's order. */
         markThreadRead: {
             requestShape: threadRequestShape,
             responseShape: okResponseShape,
         },
-        /** Sets the thread's `hasUnreadReply` without moving it in the sidebar's order. */
+        /** Sets the chat's `hasUnreadReply` without moving it in the sidebar's order. */
         markThreadUnread: {
             requestShape: threadRequestShape,
             responseShape: threadResponseShape,
         },
         /** What deleting the thread's worktree would lose, read from git at the time of the call. */
         readWorktreeChanges: {
-            requestShape: threadRequestShape,
+            requestShape: defineShape({
+                threadId: unionShape(chatThreadIdShape, sidebarThreadIdShape),
+            }),
             responseShape: defineShape({
                 hasUncommittedChanges: false,
                 /** Commits on the branch that no other branch or remote has. */
@@ -1561,10 +1633,17 @@ export const buildApi = definePluginApi({
                 unpushedCommitCount: 0,
             }),
         },
-        /** Stops the thread and hides it from the sidebar. */
+        /** Stops a single chat and hides it from its thread's tabs. */
         archiveThread: {
             requestShape: defineShape({
-                threadId: '',
+                threadId: chatThreadIdShape,
+            }),
+            responseShape: okResponseShape,
+        },
+        /** Stops a sidebar thread and all of its chats, and hides it from the sidebar. */
+        archiveSidebarThread: {
+            requestShape: defineShape({
+                sidebarThreadId: sidebarThreadIdShape,
                 /**
                  * Also deletes the thread's worktree folder, uncommitted changes included, when the
                  * thread made that worktree itself and no other thread works in it. Its branch
@@ -1639,7 +1718,7 @@ export const buildApi = definePluginApi({
         /** Shows a file in a Viewer tab beside a thread's chat, as its agent's `show_file` does. */
         showThreadFile: {
             requestShape: defineShape({
-                threadId: '',
+                threadId: chatThreadIdShape,
                 /** The thread's folder, which a relative `path` resolves against. */
                 folder: '',
                 /** Relative to `folder`, absolute, or starting with `~/`. */
@@ -1654,27 +1733,27 @@ export const buildApi = definePluginApi({
         threadArchived: threadRequestShape,
         /** Items were added or replaced in a thread. */
         itemsChanged: defineShape({
-            threadId: '',
+            threadId: chatThreadIdShape,
             items: [
                 threadItemShape,
             ],
         }),
         /** Items were removed from a thread, as when the user withdraws a message. */
         itemsRemoved: defineShape({
-            threadId: '',
+            threadId: chatThreadIdShape,
             itemIds: [
                 '',
             ],
         }),
         /** Streamed text to append to an in-progress item's `text`. */
         itemDelta: defineShape({
-            threadId: '',
+            threadId: chatThreadIdShape,
             itemId: '',
             delta: '',
         }),
         /** A thread's full set of pending requests, after any was added or answered. */
         requestsChanged: defineShape({
-            threadId: '',
+            threadId: chatThreadIdShape,
             requests: [
                 approvalRequestShape,
             ],
@@ -1728,16 +1807,20 @@ export const buildApi = definePluginApi({
             /** Empty on success. */
             errorMessage: '',
         }),
+        /** A sidebar thread was created or updated. */
+        sidebarThreadChanged: sidebarThreadShape,
+        /** A sidebar thread was archived. */
+        sidebarThreadArchived: sidebarThreadRequestShape,
         /** A thread's agent asked to show a file in a Viewer tab beside its chat. */
         showViewerFile: defineShape({
-            threadId: '',
+            threadId: chatThreadIdShape,
             /** Absolute. */
             path: '',
         }),
-        /** A thread's agent started a side chat, which opens as a tab beside its parent's chat. */
-        showSideChat: defineShape({
-            threadId: '',
-            parentThreadId: '',
+        /** A thread's agent started a new chat tab inside a sidebar thread. */
+        showChatTab: defineShape({
+            threadId: chatThreadIdShape,
+            sidebarThreadId: sidebarThreadIdShape,
         }),
     },
 });

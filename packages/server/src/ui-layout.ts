@@ -7,7 +7,6 @@ import {
     type TabSelection,
     type UiLayout,
 } from '@agent-storm/common';
-import {type PaneGroupState} from '@agent-storm/core/server';
 import {
     awaitedFilter,
     omitObjectKeys,
@@ -551,52 +550,6 @@ export async function renameFolderStateScopes(renameScope: (scope: string) => st
                         );
                     }),
                 );
-            }),
-        );
-    });
-}
-
-/**
- * Moves the state of the folder's own pane group to the pane group `scope` in every account's
- * layout, as `changeLayout` changes it. Undefined from `changeLayout` drops the state instead.
- */
-export async function moveFolderState({
-    folder,
-    scope,
-    changeLayout,
-}: Readonly<{
-    folder: string;
-    scope: string;
-    changeLayout(state: Readonly<PaneGroupState>): PaneGroupState | undefined;
-}>) {
-    await changeUiLayout(async () => {
-        await Promise.all(
-            (await listFolderStatesDirs()).map(async (statesDir) => {
-                const stateDir = toFolderStateDir({
-                    statesDir,
-                    folder,
-                });
-                const state = await readFolderState(stateDir);
-                const changed =
-                    state &&
-                    changeLayout({
-                        tabLayout: state.tabLayout,
-                        tabSelection: state.tabSelection,
-                    });
-                if (changed) {
-                    await writeFolderState({
-                        statesDir,
-                        state: {
-                            ...changed,
-                            folder,
-                            scope,
-                        },
-                    });
-                }
-                await rm(stateDir, {
-                    recursive: true,
-                    force: true,
-                });
             }),
         );
     });

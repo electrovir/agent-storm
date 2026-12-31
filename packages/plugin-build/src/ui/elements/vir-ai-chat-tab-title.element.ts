@@ -1,14 +1,14 @@
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {type Observable} from 'element-vir';
-import {aiChatTabLabel, isTabName, type Thread} from '../../build-api.js';
+import {aiChatTabLabel, isTabName, type ChatThreadId, type Thread} from '../../build-api.js';
 import {findListedThread} from '../../util/build-state.js';
 
-/** A side chat's tab label: its thread's title, unless that title is too long for a tab. */
+/** An AI chat tab's label: its chat's title, unless that title is too long for a tab. */
 export const VirAiChatTabTitle = defineAppElement<{
     /** Element Vir subscribes directly to top-level observable inputs. */
     source: Readonly<{
-        sideChats: Readonly<Observable<ReadonlyArray<Readonly<Thread>>>>;
-        threadId: string;
+        chats: Readonly<Observable<ReadonlyArray<Readonly<Thread>>>>;
+        threadId: ChatThreadId;
     }>;
 }>()({
     tagName: 'vir-ai-chat-tab-title',
@@ -20,12 +20,12 @@ export const VirAiChatTabTitle = defineAppElement<{
     },
     init({
         inputs: {
-            source: {sideChats, threadId},
+            source: {chats, threadId},
         },
         state,
         updateState,
     }) {
-        const stopListening = sideChats.listen(true, (threads) => {
+        const stopListening = chats.listen(true, (threads) => {
             const title = findListedThread(threads, threadId)?.title || '';
             const label = isTabName(title) ? title : aiChatTabLabel;
             if (state.label !== label) {

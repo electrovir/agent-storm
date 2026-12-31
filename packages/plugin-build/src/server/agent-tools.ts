@@ -1,9 +1,4 @@
-import {
-    findNearestFolderSetting,
-    finishedPrStatuses,
-    type FolderInfo,
-    sidebarThreadOrigins,
-} from '@agent-storm/common';
+import {findNearestFolderSetting, finishedPrStatuses, type FolderInfo} from '@agent-storm/common';
 import {type PluginCallHandlers, type PluginServerHost} from '@agent-storm/core/server';
 import {check} from '@augment-vir/assert';
 import {
@@ -19,8 +14,10 @@ import {
     ApprovalDecision,
     type ApprovalRequest,
     type buildApi,
+    type ChatThreadId,
     ReasoningEffort,
     RuntimeMode,
+    type SidebarThreadId,
     type Thread,
     ThreadItemKind,
     ThreadOrigin,
@@ -31,11 +28,13 @@ import {findListedModel} from '../util/provider-model.js';
 import {resolveReviewSkill} from './review-skill.js';
 import {createWorktreeName} from './thread-names.js';
 import {type ThreadStore} from './thread-store.js';
+import {findThreadTarget, findThreadTargetIfExists} from './thread-targets.js';
 
 /** What Agent Storm's tools reach the plugin through. */
 export type AgentToolContext = Readonly<{
     calls: PluginCallHandlers<typeof buildApi>;
     findThread: ThreadStore['findThread'];
+    findSidebarThreadIfExists: ThreadStore['findSidebarThreadIfExists'];
     isThreadActive: ThreadStore['isThreadActive'];
     assertThreadVisible: ThreadStore['assertThreadVisible'];
     runAsOwner: PluginServerHost['runAsOwner'];
@@ -69,7 +68,7 @@ export type AgentToolContext = Readonly<{
      */
     askQuestions(
         params: Readonly<{
-            threadId: string;
+            threadId: ChatThreadId;
             questions: ReadonlyArray<Readonly<UserQuestion>>;
         }>,
     ): Promise<boolean>;
@@ -79,7 +78,7 @@ export type AgentToolContext = Readonly<{
      */
     showImages(
         params: Readonly<{
-            threadId: string;
+            threadId: ChatThreadId;
             imagePaths: ReadonlyArray<string>;
             /** Markdown. */
             caption: string;
@@ -92,15 +91,15 @@ export type AgentToolContext = Readonly<{
      */
     showFile(
         params: Readonly<{
-            threadId: string;
+            threadId: ChatThreadId;
             path: string;
         }>,
     ): Promise<string>;
-    /** Opens the side chat `threadId` as a tab beside its parent thread's chat in every open window. */
-    showSideChat(
+    /** Opens the chat `threadId` as a tab in `sidebarThreadId` in every open window. */
+    showChatTab(
         params: Readonly<{
-            threadId: string;
-            parentThreadId: string;
+            threadId: ChatThreadId;
+            sidebarThreadId: SidebarThreadId;
         }>,
     ): void;
     /**
@@ -119,7 +118,14 @@ export type AgentToolContext = Readonly<{
      * Renames the thread's worktree branch to `branch` while that branch still has a placeholder
      * name and hasn't been pushed, and returns whether it did.
      */
-    renamePlaceholderBranch(params: Readonly<{threadId: string; branch: string}>): Promise<boolean>;
+    renamePlaceholderBranch(
+        params: Readonly<{
+            threadId: ChatThreadId;
+            /** Also renames the sidebar thread's branch, and that of all its chats. */
+            sidebarThreadId: SidebarThreadId | null | undefined;
+            branch: string;
+        }>,
+    ): Promise<boolean>;
     /**
      * Checks out a new branch named `branch` at the checkout's current commit, keeping its
      * uncommitted changes. Rejects a name the repo already has a branch for.
@@ -134,7 +140,7 @@ export type AgentToolContext = Readonly<{
      * Runs `action` once the thread's current turn ends. A tool that stops the thread's own session
      * waits for this, since stopping it mid-turn would end the very call running the tool.
      */
-    runAfterTurn(threadId: string, action: () => Promise<void>): void;
+    runAfterTurn(threadId: ChatThreadId, action: () => Promise<void>): void;
 }>;
 
 /** A git checkout's state, as `AgentToolContext.readCheckoutState` reads it. */
@@ -220,7 +226,7 @@ export type AgentTool = Readonly<{
     run(
         params: Readonly<{
             /** The id of the thread whose agent called the tool. */
-            callerId: string;
+            callerId: ChatThreadId;
             input: unknown;
             context: AgentToolContext;
             /** Aborts when the agent stops waiting for the tool. */
@@ -242,7 +248,7 @@ function defineAgentTool<const Schema extends AgentTool['inputSchema']>({
         inputSchema: Schema;
         run(
             params: Readonly<{
-                callerId: string;
+                callerId: ChatThreadId;
                 input: ReturnType<typeof mapSchemaToShape<Schema>>['runtimeType'];
                 context: AgentToolContext;
                 signal: AbortSignal;
@@ -290,11 +296,8 @@ function assertOtherThread({callerId, threadId}: Readonly<{callerId: string; thr
     }
 }
 
-/**
- * The sidebar thread whose tabs a side chat started from `threadId` joins: that thread, or the
- * parent of a side chat.
- */
-async function findSideChatParent({
+/** Resolves a sidebar thread id or any of its chat ids to the sidebar thread that holds its tabs. */
+async function findSidebarThreadTarget({
     threadId,
     context,
 }: Readonly<{
@@ -302,16 +305,77 @@ async function findSideChatParent({
     context: AgentToolContext;
 }>) {
     await context.assertThreadVisible(threadId);
-    const thread = await context.findThread(threadId);
-    if (thread.parentThreadId) {
-        return await context.findThread(thread.parentThreadId);
-    } else if (sidebarThreadOrigins.includes(thread.origin)) {
-        return thread;
-    } else {
-        throw new Error(
-            `Thread ${threadId} isn't in the sidebar, so it has no tabs for a side chat. Pass a thread from list_threads as parentThreadId.`,
-        );
+    const direct = await context.findSidebarThreadIfExists(
+        threadId satisfies string as SidebarThreadId,
+    );
+    if (direct) {
+        return direct;
     }
+    const chat = await context.findThread(threadId satisfies string as ChatThreadId);
+    const parent = chat.sidebarThreadId
+        ? await context.findSidebarThreadIfExists(chat.sidebarThreadId)
+        : undefined;
+    if (parent) {
+        return parent;
+    }
+    throw new Error(
+        `Thread ${threadId} isn't in the sidebar, so it has no tabs for a chat. Pass a thread from list_threads as parentThreadId.`,
+    );
+}
+
+/** The name the sidebar shows for `thread`. */
+async function readShownTitle({
+    thread,
+    context,
+}: Readonly<{
+    thread: Readonly<Thread>;
+    context: AgentToolContext;
+}>) {
+    const sidebarThread = thread.sidebarThreadId
+        ? await context.findSidebarThreadIfExists(thread.sidebarThreadId)
+        : undefined;
+    /** A sidebar thread's first chat is only titled with its tab's label. */
+    return sidebarThread?.title || thread.title;
+}
+
+/** The chat of another thread that `threadId` names, when the caller may act on it. */
+async function findOtherThreadTarget({
+    callerId,
+    threadId,
+    context,
+}: Readonly<{
+    callerId: string;
+    threadId: string;
+    context: AgentToolContext;
+}>) {
+    assertOtherThread({
+        callerId,
+        threadId,
+    });
+    const caller = await context.findThread(callerId satisfies string as ChatThreadId);
+    const {chat} = await findThreadTarget({
+        calls: context.calls,
+        threadId,
+    });
+    assertOtherThread({
+        callerId,
+        threadId: chat.id,
+    });
+    /** The caller's own sidebar thread id can resolve to one of its other tabs. */
+    if (chat.id !== threadId) {
+        assertOtherThread({
+            callerId: caller.sidebarThreadId || '',
+            threadId,
+        });
+    }
+    assertWithinCallerMode({
+        caller,
+        runtimeMode: chat.runtimeMode,
+    });
+    return {
+        caller,
+        chat,
+    };
 }
 
 /**
@@ -389,7 +453,7 @@ async function summarizeThread({
     return {
         ...selectFrom(thread, {
             id: true,
-            parentThreadId: true,
+            sidebarThreadId: true,
             title: true,
             repoPath: true,
             cwd: true,
@@ -655,7 +719,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
     defineAgentTool({
         name: 'list_threads',
         description:
-            "Lists Agent Storm's chat threads that aren't archived, latest activity first, and says which one is this thread. Each thread includes its nested AI Chat tabs in aiChatTabs (each with its own id, parentThreadId, title, status, provider, model, and authMethodName), which can be passed as threadId to read_thread, send_to_thread, interrupt_thread, and other thread tools. Each entry has its provider, model, and authMethodName: the name of the saved login its provider uses, empty for none.",
+            "Lists Agent Storm's sidebar threads that aren't archived, latest activity first, and says which one is this thread. Each has its id, title, repoPath, cwd, worktreeBranch, updatedAt, and its AI Chat tabs in aiChatTabs. Each tab has its own id, sidebarThreadId, title, status, provider, model, and authMethodName (the name of the saved login its provider uses, empty for none). A thread's or tab's id can be passed as threadId to read_thread, send_to_thread, interrupt_thread, and other thread tools.",
         isReadOnly: true,
         inputSchema: {
             type: 'object',
@@ -663,22 +727,23 @@ export const agentTools: ReadonlyArray<AgentTool> = [
             properties: {},
         },
         async run({callerId, context}) {
-            const {threads, sideChats} = await context.calls.listThreads({});
-            const sideChatsByParentId = Object.groupBy(
-                sideChats.filter((sideChat) => !!sideChat.parentThreadId),
-                (sideChat) => sideChat.parentThreadId || '',
-            );
+            const {threads, chats} = await context.calls.listThreads({});
+            const chatsBySidebarId = Object.groupBy(chats, (chat) => chat.sidebarThreadId || '');
             return {
                 thisThreadId: callerId,
                 threads: await Promise.all(
                     threads.map(async (thread) => {
                         return {
-                            ...(await summarizeThread({
-                                thread,
-                                context,
-                            })),
+                            ...selectFrom(thread, {
+                                id: true,
+                                title: true,
+                                repoPath: true,
+                                cwd: true,
+                                worktreeBranch: true,
+                                updatedAt: true,
+                            }),
                             aiChatTabs: await summarizeThreads({
-                                threads: sideChatsByParentId[thread.id] || [],
+                                threads: chatsBySidebarId[thread.id] || [],
                                 context,
                             }),
                         };
@@ -705,15 +770,28 @@ export const agentTools: ReadonlyArray<AgentTool> = [
             },
         },
         async run({callerId, input, context}) {
+            const target = input.threadId
+                ? await findThreadTargetIfExists({
+                      calls: context.calls,
+                      threadId: input.threadId,
+                  })
+                : undefined;
             const {thread, items, requests} = await context.calls.readThread({
-                threadId: input.threadId || callerId,
+                /** An archived thread has no active chat, and `readThread` still opens it. */
+                threadId:
+                    target?.chat.id ||
+                    (input.threadId satisfies string | undefined as ChatThreadId | undefined) ||
+                    callerId,
             });
             const aiChatTabs =
-                thread.parentThreadId || thread.archivedAt
+                !thread.sidebarThreadId || thread.archivedAt
                     ? []
-                    : (await context.calls.listThreads({})).sideChats.filter(
-                          (sideChat) => sideChat.parentThreadId === thread.id,
-                      );
+                    : (await context.calls.listThreads({})).chats.filter((chat) => {
+                          return (
+                              chat.sidebarThreadId === thread.sidebarThreadId &&
+                              chat.id !== thread.id
+                          );
+                      });
             return {
                 thread: await summarizeThread({
                     thread,
@@ -936,11 +1014,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
             },
         },
         async run({callerId, input, context, signal}) {
-            const caller = await context.findThread(callerId);
-            /** An AI Chat tab works in its thread's folder, so the tab's thread moves with it. */
-            const thread = caller.parentThreadId
-                ? await context.findThread(caller.parentThreadId)
-                : caller;
+            const thread = await context.findThread(callerId);
             const folders = await context.listFolders();
             if (
                 input.baseFolder &&
@@ -973,7 +1047,14 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 };
             } else if (keepThread && isThreadInWorktree) {
                 if (checkout?.isOnDefaultBranch) {
-                    const branch = input.branchName || createWorktreeName(thread.title);
+                    const branch =
+                        input.branchName ||
+                        createWorktreeName(
+                            await readShownTitle({
+                                thread,
+                                context,
+                            }),
+                        );
                     await context.createBranch({
                         folder: thread.cwd,
                         branch,
@@ -998,6 +1079,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 const isBranchRenamed = input.branchName
                     ? await context.renamePlaceholderBranch({
                           threadId: thread.id,
+                          sidebarThreadId: thread.sidebarThreadId,
                           branch: input.branchName,
                       })
                     : false;
@@ -1102,14 +1184,14 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 } else {
                     const {thread: newThread} = await context.calls.createThread({
                         folder: input.baseFolder || thread.repoPath,
-                        provider: caller.provider,
-                        customProviderId: caller.customProviderId,
-                        model: caller.model,
-                        effort: caller.effort,
+                        provider: thread.provider,
+                        customProviderId: thread.customProviderId,
+                        model: thread.model,
+                        effort: thread.effort,
                         /** Fast mode costs more, so it stays with the thread it was turned on in. */
                         speedTier: null,
                         isUltracodeEnabled: false,
-                        runtimeMode: caller.runtimeMode,
+                        runtimeMode: thread.runtimeMode,
                         text: input.continuationPrompt || '',
                         isInWorktree: true,
                         branchName: input.branchName,
@@ -1175,7 +1257,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
         async run({callerId, input, context}) {
             if (input.parentThreadId && (input.repoPath || input.isInWorktree)) {
                 throw new Error(
-                    "A side chat works in its parent thread's folder, so pass parentThreadId without repoPath or isInWorktree.",
+                    "An AI Chat tab works in its thread's folder, so pass parentThreadId without repoPath or isInWorktree.",
                 );
             } else if (
                 input.repoPath &&
@@ -1215,7 +1297,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                     ? caller.id
                     : undefined);
             const parent = parentThreadId
-                ? await findSideChatParent({
+                ? await findSidebarThreadTarget({
                       threadId: parentThreadId,
                       context,
                   })
@@ -1236,13 +1318,13 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 isOpenWorktreeSkillUsed: false,
                 branchName: input.branchName,
                 isStartAwaited: true,
-                parentThreadId: parent?.id,
+                sidebarThreadId: parent?.id,
                 isSidebarThread: !parent,
             });
             if (parent) {
-                context.showSideChat({
+                context.showChatTab({
                     threadId: thread.id,
-                    parentThreadId: parent.id,
+                    sidebarThreadId: parent.id,
                 });
             }
             return {
@@ -1279,19 +1361,19 @@ export const agentTools: ReadonlyArray<AgentTool> = [
             ],
         },
         async run({callerId, input, context}) {
-            assertOtherThread({
+            const {caller, chat} = await findOtherThreadTarget({
                 callerId,
                 threadId: input.threadId,
+                context,
             });
-            const caller = await context.findThread(callerId);
-            assertWithinCallerMode({
-                caller,
-                runtimeMode: (await context.findThread(input.threadId)).runtimeMode,
+            const callerTitle = await readShownTitle({
+                thread: caller,
+                context,
             });
             return await context.calls.sendMessage({
-                threadId: input.threadId,
+                threadId: chat.id,
                 text: [
-                    `From thread ${caller.id}, "${caller.title}", which send_to_thread reaches.`,
+                    `From thread ${caller.id}, "${callerTitle}", which send_to_thread reaches.`,
                     input.text,
                     input.data
                         ? [
@@ -1322,15 +1404,14 @@ export const agentTools: ReadonlyArray<AgentTool> = [
             ],
         },
         async run({callerId, input, context}) {
-            assertOtherThread({
+            const {chat} = await findOtherThreadTarget({
                 callerId,
                 threadId: input.threadId,
+                context,
             });
-            assertWithinCallerMode({
-                caller: await context.findThread(callerId),
-                runtimeMode: (await context.findThread(input.threadId)).runtimeMode,
+            await context.calls.interrupt({
+                threadId: chat.id,
             });
-            await context.calls.interrupt(input);
             return {
                 ok: true,
             };
@@ -1355,8 +1436,33 @@ export const agentTools: ReadonlyArray<AgentTool> = [
             ],
         },
         async run({callerId, input, context}) {
+            /** This thread is its whole sidebar thread. Another tab's id renames only that tab. */
+            const sidebarThreadId =
+                !input.threadId || input.threadId === callerId
+                    ? (await context.findThread(callerId)).sidebarThreadId
+                    : (await context.calls.listThreads({})).threads.find(
+                          (each) => each.id === input.threadId,
+                      )?.id;
+            if (sidebarThreadId) {
+                const {sidebarThread} = await context.calls.renameSidebarThread({
+                    sidebarThreadId,
+                    title: input.title,
+                });
+                return {
+                    thread: selectFrom(sidebarThread, {
+                        id: true,
+                        title: true,
+                        repoPath: true,
+                        cwd: true,
+                        worktreeBranch: true,
+                        updatedAt: true,
+                    }),
+                };
+            }
             const {thread} = await context.calls.renameThread({
-                threadId: input.threadId || callerId,
+                threadId:
+                    (input.threadId satisfies string | undefined as ChatThreadId | undefined) ||
+                    callerId,
                 title: input.title,
             });
             return {
@@ -1392,7 +1498,9 @@ export const agentTools: ReadonlyArray<AgentTool> = [
         async run({callerId, input, context}) {
             return {
                 keywords: await context.setThreadKeywords({
-                    threadId: input.threadId || callerId,
+                    threadId:
+                        (input.threadId satisfies string | undefined as ChatThreadId | undefined) ||
+                        callerId,
                     keywords: input.keywords,
                 }),
             };
@@ -1419,31 +1527,64 @@ export const agentTools: ReadonlyArray<AgentTool> = [
         },
         async run({callerId, input, context}) {
             const threadId = input.threadId || callerId;
-            const thread = await context.findThread(threadId);
-            if (threadId !== callerId) {
-                assertWithinCallerMode({
-                    caller: await context.findThread(callerId),
-                    runtimeMode: thread.runtimeMode,
+            const {threads, chats} = await context.calls.listThreads({});
+            const targetSidebarThread = threads.find((each) => each.id === threadId);
+            const targetChat = chats.find((each) => each.id === threadId);
+            const thread =
+                targetChat ||
+                (await context
+                    .findThread(threadId satisfies string as ChatThreadId)
+                    .catch(() => undefined));
+            const sidebarThreadId = targetSidebarThread?.id || thread?.sidebarThreadId || undefined;
+            const siblingChats = sidebarThreadId
+                ? chats.filter((chat) => chat.sidebarThreadId === sidebarThreadId)
+                : [];
+            const shouldArchiveSidebarThread =
+                !!sidebarThreadId &&
+                (!!targetSidebarThread || !!input.deleteWorktree || siblingChats.length <= 1);
+            const archivedChats = shouldArchiveSidebarThread
+                ? siblingChats
+                : thread
+                  ? [thread]
+                  : [];
+            if (archivedChats.length) {
+                const caller = await context.findThread(callerId);
+                archivedChats.forEach((chat) => {
+                    assertWithinCallerMode({
+                        caller,
+                        runtimeMode: chat.runtimeMode,
+                    });
                 });
             }
             if (input.deleteWorktree) {
-                if (!thread.worktreeBranch) {
+                /** A later tab's own row has no `worktreeBranch`. */
+                const sidebarThread = threads.find((each) => each.id === sidebarThreadId);
+                const worktreeBranch = sidebarThread?.worktreeBranch || thread?.worktreeBranch;
+                const cwd = sidebarThread?.cwd || thread?.cwd;
+                if (!sidebarThreadId || !worktreeBranch || !cwd) {
                     throw new Error("The thread isn't in its own worktree.");
-                }
-                const {threads} = await context.calls.listThreads({});
-                if (threads.some((other) => other.id !== threadId && other.cwd === thread.cwd)) {
+                } else if (
+                    threads.some((other) => other.id !== sidebarThreadId && other.cwd === cwd)
+                ) {
                     throw new Error(
-                        `Another thread works in ${thread.cwd}, so its worktree can't be deleted.`,
+                        `Another thread works in ${cwd}, so its worktree can't be deleted.`,
                     );
                 }
             }
             async function archive() {
-                await context.calls.archiveThread({
-                    threadId,
-                    deleteWorktree: input.deleteWorktree,
-                });
+                if (shouldArchiveSidebarThread && sidebarThreadId) {
+                    await context.calls.archiveSidebarThread({
+                        sidebarThreadId,
+                        deleteWorktree: input.deleteWorktree,
+                    });
+                } else {
+                    await context.calls.archiveThread({
+                        threadId: threadId satisfies string as ChatThreadId,
+                    });
+                }
             }
-            if (threadId !== callerId) {
+            /** Archiving the caller's chat stops the session running this tool. */
+            if (threadId !== callerId && !archivedChats.some((chat) => chat.id === callerId)) {
                 await archive();
                 return {
                     ok: true,
@@ -1482,12 +1623,18 @@ export const agentTools: ReadonlyArray<AgentTool> = [
             },
         },
         async run({callerId, input, context}) {
-            const threadId = input.threadId || callerId;
-            const target = await context.findThread(threadId);
+            const target = input.threadId
+                ? (
+                      await findThreadTarget({
+                          calls: context.calls,
+                          threadId: input.threadId,
+                      })
+                  ).chat
+                : await context.findThread(callerId);
+            const threadId = target.id;
             if (input.folder) {
                 await context.calls.moveToExistingWorktree({
-                    /** An AI Chat tab works in its thread's folder, so the tab's thread moves. */
-                    threadId: target.parentThreadId || threadId,
+                    threadId,
                     folder: input.folder,
                 });
             }

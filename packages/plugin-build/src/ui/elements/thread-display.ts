@@ -323,33 +323,22 @@ export const questionSidebarStatusDisplay: (typeof sidebarStatusDisplays)[Thread
 };
 
 /**
- * Replaces the sidebar status of a thread one of whose side chats, or whose folder's AI Review or
- * AI Watch thread, asks a question.
+ * Replaces the sidebar status of a thread whose folder's AI Review or AI Watch thread asks a
+ * question.
  */
 export const companionQuestionSidebarStatusDisplay: (typeof sidebarStatusDisplays)[ThreadStatus] = {
     ...sidebarStatusDisplays[ThreadStatus.NeedsApproval],
     status: {
         ...questionStatusFields,
-        tooltip:
-            "An AI Chat tab in this thread, or this folder's AI Review or AI Watch tab, asked you a question.",
+        tooltip: "This folder's AI Review or AI Watch tab asked you a question.",
     },
 };
 
-const elsewhereWorkingSidebarStatus = {
+/** The sidebar's spinner for a thread whose folder's AI Review or AI Watch tab still works. */
+export const paneThreadSidebarStatus = {
     label: undefined,
     icon: workingIcon,
     isSpinning: true,
     color: 'pink',
-} as const;
-
-/** The sidebar's spinner for a thread whose folder's AI Review or AI Watch tab still works. */
-export const paneThreadSidebarStatus = {
-    ...elsewhereWorkingSidebarStatus,
     tooltip: "The AI is working in this folder's AI Review or AI Watch tab.",
-} as const;
-
-/** The sidebar's spinner for a thread one of whose side chats still works. */
-export const sideChatSidebarStatus = {
-    ...elsewhereWorkingSidebarStatus,
-    tooltip: 'An AI Chat tab in this thread is still working.',
 } as const;

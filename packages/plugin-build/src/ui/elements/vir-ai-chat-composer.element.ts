@@ -50,6 +50,7 @@ import {
     findMcpTargetKey,
     type AiProvider,
     type AuthScope,
+    type ChatThreadId,
     type ComposerCommand,
     type ComposerPathEntry,
     type McpTarget,
@@ -352,7 +353,7 @@ export const VirAiChatComposer = defineAppElement<{
     /** The tab whose threads the auth pickers offer methods for. */
     authScope: AuthScope;
     /** Unset for a draft. */
-    threadId: string | undefined;
+    threadId: ChatThreadId | undefined;
     /** Whether the thread this message creates starts as a priority. Unset hides the flag button. */
     isPriority: boolean | undefined;
     /** The folder whose MCP servers a draft thread shows, before the thread has an ID. */

@@ -65,11 +65,10 @@ import {
     forgetFolderSessions,
     getFolderSessions,
     renameFolderSession,
-    scopeFolderSessions,
 } from './sessions.js';
 import {runSettingsFileInWorker} from './settings-file.js';
 import {loadRequestUserSettings, loadSettings} from './settings.js';
-import {deleteFolderState, moveFolderState} from './ui-layout.js';
+import {deleteFolderState} from './ui-layout.js';
 import {listenToUserInput, readLastUserInputAt} from './user-input.js';
 import {getUserStore} from './users-database.js';
 
@@ -155,11 +154,6 @@ export const pluginServerHost = {
     getPaneSessionStatusLookup,
     getLivePaneSessionIds,
     deleteFolderState,
-    async moveFolderPaneGroup(params) {
-        /** First, so the sessions are in the scope by the time a window sees the moved layout. */
-        await scopeFolderSessions(params);
-        await moveFolderState(params);
-    },
     getFolderSessions,
     createFolderSession,
     findFolderSession,

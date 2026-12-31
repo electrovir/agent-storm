@@ -438,35 +438,6 @@ export async function forgetFolderSessions(folderPath: string): Promise<void> {
     persistStore(updated);
 }
 
-/**
- * Moves every session of the folder's own pane group into the pane group `scope`. Materializes the
- * folder's default sessions first, so a tab of the moved layout that shows one still finds it.
- */
-export async function scopeFolderSessions({
-    folder: folderPath,
-    scope,
-}: Readonly<{
-    folder: string;
-    scope: string;
-}>) {
-    const folder = normalizePath(folderPath);
-    await loadStore();
-    const current = getOrCreateFolderSessions(folder);
-    writeFolder(
-        folder,
-        mapEnumToObject(PaneKind, (kind) => {
-            return current[kind].map((session) => {
-                return session.scope
-                    ? session
-                    : {
-                          ...session,
-                          scope,
-                      };
-            });
-        }),
-    );
-}
-
 /** Moves the request user's sessions in pane group `fromScope` into pane group `toScope`. */
 export async function moveFolderSessionScope({
     folder: folderPath,

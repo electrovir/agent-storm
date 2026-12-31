@@ -1,3 +1,4 @@
+import {parsePaneGroupKey} from '@agent-storm/common';
 import {
     addTab,
     createTabId,
@@ -9,18 +10,28 @@ import {
     type PaneRenderParams,
 } from '@agent-storm/core/frontend';
 import {isReviewFolder} from '@agent-storm/plugin-review';
-import {extractErrorMessage} from '@augment-vir/common';
+import {extractErrorMessage, getObjectTypedEntries} from '@augment-vir/common';
 import {guard, html, keyed, listen, type HtmlInterpolation} from 'element-vir';
 import {defineShape} from 'object-shape-tester';
 import {createSizedIcon, LucideMessageSquareIcon} from 'vira';
-import {aiChatPaneId, aiChatTabLabel, parseThreadScope} from '../../build-api.js';
+import {
+    aiChatPaneId,
+    aiChatTabLabel,
+    chatThreadIdShape,
+    parseThreadScope,
+    type ChatThreadId,
+    type SidebarThreadId,
+} from '../../build-api.js';
 import {buildClient} from '../../util/build-client.js';
 import {
     findActiveThread,
     findBuildState,
+    findListedThread,
     newThreadScope,
-    removeThread,
-    storeThread,
+    removeChat,
+    removeSidebarThread,
+    storeChat,
+    storeSidebarThread,
     type BuildState,
 } from '../../util/build-state.js';
 import {VirAiChatTabIcon} from './vir-ai-chat-tab-icon.element.js';
@@ -31,10 +42,8 @@ const aiChatIcon = createSizedIcon(LucideMessageSquareIcon, 14);
 
 /** An AI Chat tab's own state. */
 const aiChatTabStateShape = defineShape({
-    /** The thread the tab shows. Empty until the tab's first message creates one. */
-    threadId: '',
-    /** Set on an extra tab in a thread's tabs, whose own thread stays out of the sidebar. */
-    parentThreadId: '',
+    /** The chat thread the tab shows. Empty until the tab's first message creates one. */
+    threadId: chatThreadIdShape,
 });
 
 const chatTabTitleBindings = new WeakMap<
@@ -55,12 +64,13 @@ const chatTabIconBindings = new WeakMap<
 >();
 
 function renderAiChat(params: PaneRenderParams<typeof aiChatTabStateShape>) {
-    function setTabThread(threadId: string) {
+    /** Without a `threadId` the tab goes back to the new-thread composer. */
+    function setTabThread(threadId?: ChatThreadId) {
         params.writeLayout((current) => {
             return updateTabState(current, {
                 tabId: params.tabId,
                 state: {
-                    threadId,
+                    threadId: threadId || ('' satisfies string as ChatThreadId),
                 } satisfies Partial<typeof aiChatTabStateShape.runtimeType>,
             });
         });
@@ -68,7 +78,11 @@ function renderAiChat(params: PaneRenderParams<typeof aiChatTabStateShape>) {
 
     const isSidebarThread = params.scope === newThreadScope;
     const buildState = findBuildState(params.context);
-    const scopeThreadId = parseThreadScope(params.scope);
+    const scopeThreadId = isSidebarThread
+        ? undefined
+        : (parseThreadScope(params.scope) satisfies string | undefined as
+              | SidebarThreadId
+              | undefined);
     /**
      * The new-thread screen's tab stores the thread it creates until the handoff to that thread
      * resets the draft. A reload in between leaves the id behind, which would reopen that thread on
@@ -84,7 +98,7 @@ function renderAiChat(params: PaneRenderParams<typeof aiChatTabStateShape>) {
                 repoPath: params.folder,
                 draftTabId: isSidebarThread ? undefined : params.tabId,
                 isShown: params.isDisplayed && params.isActive,
-                parentThreadId: params.tabState.parentThreadId || undefined,
+                sidebarThreadId: scopeThreadId,
                 isSidebarThread,
                 isReviewFolder: isReviewFolder(params),
                 headerThreads: buildState?.threads,
@@ -93,7 +107,10 @@ function renderAiChat(params: PaneRenderParams<typeof aiChatTabStateShape>) {
                 ${listen(VirAiChat.events.threadCreated, async (event) => {
                     const state = findBuildState(params.context);
                     if (state) {
-                        storeThread(state, event.detail.thread);
+                        storeChat(state, event.detail.thread);
+                        if (event.detail.sidebarThread) {
+                            storeSidebarThread(state, event.detail.sidebarThread);
+                        }
                     }
                     setTabThread(event.detail.thread.id);
                     try {
@@ -101,18 +118,21 @@ function renderAiChat(params: PaneRenderParams<typeof aiChatTabStateShape>) {
                     } catch {
                         /** The draft composer already put the failed message back. */
                         if (state) {
-                            removeThread(state, event.detail.thread.id);
+                            removeChat(state, event.detail.thread.id);
+                            if (event.detail.sidebarThread) {
+                                removeSidebarThread(state, event.detail.sidebarThread.id);
+                            }
                         }
-                        setTabThread('');
+                        setTabThread();
                     }
                 })}
                 ${listen(VirAiChat.events.threadArchived, () => {
-                    setTabThread('');
+                    setTabThread();
                 })}
                 ${listen(VirAiChat.events.threadForked, (event) => {
                     const state = findBuildState(params.context);
                     if (state) {
-                        storeThread(state, event.detail);
+                        storeChat(state, event.detail);
                     }
                     params.writeLayout((current) => {
                         const groupId = findTabGroupId(current, params.tabId);
@@ -123,7 +143,6 @@ function renderAiChat(params: PaneRenderParams<typeof aiChatTabStateShape>) {
                                 kind: aiChatPaneId,
                                 state: {
                                     threadId: event.detail.id,
-                                    parentThreadId: event.detail.parentThreadId || '',
                                 } satisfies typeof aiChatTabStateShape.runtimeType,
                             },
                             groupId,
@@ -154,23 +173,20 @@ export const aiChatPane: PaneDefinition<typeof aiChatTabStateShape> = {
     icon: aiChatIcon,
     renderTabLabel({tabState, context}) {
         const state = findBuildState(context);
-        if (!state || !tabState.threadId || !tabState.parentThreadId) {
+        if (!state || !tabState.threadId) {
             return aiChatTabLabel;
         }
         const cached = chatTabTitleBindings.get(tabState);
-        if (
-            cached?.source.sideChats === state.sideChats &&
-            cached.source.threadId === tabState.threadId
-        ) {
+        if (cached?.source.chats === state.chats && cached.source.threadId === tabState.threadId) {
             return cached.binding;
         }
         const source = {
-            sideChats: state.sideChats,
+            chats: state.chats,
             threadId: tabState.threadId,
         };
         const binding = guard(
             [
-                source.sideChats,
+                source.chats,
                 source.threadId,
             ],
             () => {
@@ -235,11 +251,30 @@ export const aiChatPane: PaneDefinition<typeof aiChatTabStateShape> = {
     },
     render: renderAiChat,
     /**
-     * Nothing shows a side chat once its tab closes, so closing the tab archives the chat instead
-     * of leaving it running and asking questions no one can see.
+     * Nothing shows a thread's AI chat once its tab closes, so closing any chat tab in a sidebar
+     * thread archives that chat instead of leaving it running or unread where no one can see it.
      */
-    confirmClose({tabState}) {
-        if (tabState.parentThreadId && tabState.threadId) {
+    confirmClose({tabId, tabState, context}) {
+        const state = findBuildState(context);
+        /** The new-thread screen's tab can keep a created thread's id that it doesn't show. */
+        const isDraftTab = getObjectTypedEntries(
+            context.uiLayout.value.layout?.tabLayouts || {},
+        ).some(
+            ([
+                layoutKey,
+                layout,
+            ]) => {
+                return (
+                    !!layout.tabs[tabId] && parsePaneGroupKey(layoutKey).scope === newThreadScope
+                );
+            },
+        );
+        if (
+            !isDraftTab &&
+            tabState.threadId &&
+            state &&
+            findListedThread(state.chats.value, tabState.threadId)
+        ) {
             void buildClient
                 .call('archiveThread', {
                     threadId: tabState.threadId,

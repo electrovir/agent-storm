@@ -27,7 +27,7 @@ import {
     ViraTag,
     viraThemeByKeys,
 } from 'vira';
-import {type buildApi, type Thread} from '../../build-api.js';
+import {type buildApi, type ChatThreadId, type SidebarThread} from '../../build-api.js';
 import {createArchiveDateFormatter} from '../../util/archive-day-label.js';
 import {buildClient} from '../../util/build-client.js';
 import {renderHighlighted, splitSearchTerms} from '../../util/search-highlight.js';
@@ -57,8 +57,11 @@ export const VirBuildArchivedThreadsModal = defineAppElement<{
     tagName: 'vir-build-archived-threads-modal',
     events: {
         close: defineElementEvent<void>(),
-        /** The thread, already back in the sidebar's list on the server. */
-        threadUnarchived: defineElementEvent<Readonly<Thread>>(),
+        /** The thread and its restored chats, already back in the sidebar's list on the server. */
+        threadUnarchived:
+            defineElementEvent<
+                Readonly<PluginCallResponse<typeof buildApi, 'unarchiveSidebarThread'>>
+            >(),
     },
     state() {
         return {
@@ -75,7 +78,11 @@ export const VirBuildArchivedThreadsModal = defineAppElement<{
             previewRead: asyncProp({
                 async updateCallback({threadId}: Readonly<{threadId: string}>) {
                     return await buildClient.call('readThread', {
-                        threadId,
+                        /**
+                         * `readThread` also takes a sidebar thread id, the fallback without a
+                         * preview chat.
+                         */
+                        threadId: threadId satisfies string as ChatThreadId,
                     });
                 },
             }),
@@ -311,7 +318,7 @@ export const VirBuildArchivedThreadsModal = defineAppElement<{
         const previewEntry = state.previewEntry;
         if (previewEntry) {
             state.previewRead.update({
-                threadId: previewEntry.thread.id,
+                threadId: previewEntry.previewChatId || previewEntry.thread.id,
             });
         }
 
@@ -336,7 +343,7 @@ export const VirBuildArchivedThreadsModal = defineAppElement<{
             });
         }
 
-        async function unarchive(thread: Readonly<Thread>) {
+        async function unarchive(thread: Readonly<SidebarThread>) {
             /** A second click would recreate the same missing worktree again. */
             if (state.isUnarchiving) {
                 return;
@@ -346,12 +353,12 @@ export const VirBuildArchivedThreadsModal = defineAppElement<{
                 unarchiveError: undefined,
             });
             try {
-                const unarchived = await buildClient.call('unarchiveThread', {
-                    threadId: thread.id,
+                const unarchived = await buildClient.call('unarchiveSidebarThread', {
+                    sidebarThreadId: thread.id,
                 });
                 dispatch(
                     new events.threadUnarchived({
-                        detail: unarchived.thread,
+                        detail: unarchived,
                     }),
                 );
             } catch (error) {

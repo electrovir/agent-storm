@@ -22,6 +22,14 @@ export function readShownThreadStatus(
     return thread.isAskingQuestion ? ThreadStatus.NeedsApproval : thread.status;
 }
 
+/** Which status a group of chats shows: the highest ranked among them. */
+export const statusPriority: Readonly<Record<ThreadStatus, number>> = {
+    [ThreadStatus.Idle]: 0,
+    [ThreadStatus.Failed]: 1,
+    [ThreadStatus.Running]: 2,
+    [ThreadStatus.NeedsApproval]: 3,
+};
+
 /** PR statuses that wait on the viewer's own review. */
 export const isAwaitingViewerReview: Readonly<Record<PrStatus, boolean>> = {
     [PrStatus.None]: false,
