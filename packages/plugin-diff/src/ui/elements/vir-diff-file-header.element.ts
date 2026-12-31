@@ -1,6 +1,6 @@
 // cspell:words meslo menlo
 
-import {GitDiffSide, GitFileChange} from '@agent-storm/common';
+import {GitDiffSide, GitFileChange, splitFilePath} from '@agent-storm/common';
 import {defineAppElement} from '@agent-storm/core/frontend';
 import {mapObjectValuesSync} from '@augment-vir/common';
 import {css, defineElementEvent, guard, html, listen, nothing} from 'element-vir';
@@ -93,9 +93,12 @@ export const VirDiffFileHeader = defineAppElement<
 
         .file-label {
             display: flex;
+            flex-grow: 1;
+            flex-basis: 0;
             align-items: center;
             gap: 8px;
             min-width: 0;
+            pointer-events: none;
         }
 
         .file-icon {
@@ -113,6 +116,7 @@ export const VirDiffFileHeader = defineAppElement<
             background: none;
             cursor: pointer;
             color: inherit;
+            pointer-events: auto;
 
             & .open-file-icon {
                 display: none;
@@ -134,16 +138,53 @@ export const VirDiffFileHeader = defineAppElement<
         }
 
         .file-path {
+            display: flex;
+            flex-grow: 1;
+            flex-basis: 0;
             min-width: 0;
-            overflow: hidden;
-            white-space: nowrap;
-            text-overflow: ellipsis;
             font-family: 'MesloLGS NF', Menlo, monospace;
             font-size: 11px;
 
             &[data-deleted] {
-                text-decoration: line-through;
+                & .file-dirname,
+                & .file-separator,
+                & .file-basename {
+                    text-decoration: line-through;
+                }
             }
+        }
+
+        /*
+         * Zero basis with max-content cap gives the folder only the width left over after the
+         * basename, so the folder truncates and vanishes before the basename loses a pixel.
+         */
+        .file-dirname-wrap {
+            display: flex;
+            flex-grow: 1;
+            flex-basis: 0;
+            min-width: 0;
+            max-width: max-content;
+            overflow: hidden;
+            pointer-events: auto;
+        }
+
+        .file-dirname {
+            min-width: 0;
+            overflow: hidden;
+            white-space: nowrap;
+            text-overflow: ellipsis;
+        }
+
+        .file-separator {
+            flex-shrink: 0;
+        }
+
+        .file-basename {
+            min-width: 0;
+            overflow: hidden;
+            white-space: nowrap;
+            text-overflow: ellipsis;
+            pointer-events: auto;
         }
 
         .file-stats {
@@ -170,6 +211,7 @@ export const VirDiffFileHeader = defineAppElement<
                 isDeleted,
             ],
             () => {
+                const pathParts = splitFilePath(inputs.path);
                 const fileIconTemplate = html`
                     <img class="file-icon" src=${toFileIconUrl(inputs.path)} alt="" />
                 `;
@@ -194,8 +236,34 @@ export const VirDiffFileHeader = defineAppElement<
                                       <${openFileIcon} class="open-file-icon"></${ViraIcon}>
                                   </button>
                               `}
-                        <span class="file-path" ?data-deleted=${isDeleted} ${tooltip(inputs.path)}>
-                            ${inputs.path}
+                        <span
+                            class="file-path"
+                            ?data-deleted=${isDeleted}
+                            ${tooltip(inputs.path)}
+                            ${listen('copy', (event) => {
+                                /**
+                                 * The folder, separator, and name are separate flex items, which a selection copies
+                                 * on separate lines.
+                                 */
+                                event.preventDefault();
+                                event.clipboardData?.setData(
+                                    'text/plain',
+                                    (globalThis.getSelection()?.toString() || '').replaceAll(
+                                        '\n',
+                                        '',
+                                    ),
+                                );
+                            })}
+                        >
+                            ${pathParts.folder
+                                ? html`
+                                      <span class="file-dirname-wrap">
+                                          <span class="file-dirname">${pathParts.folder}</span>
+                                          <span class="file-separator">/</span>
+                                      </span>
+                                  `
+                                : nothing}
+                            <span class="file-basename">${pathParts.name}</span>
                         </span>
                     </span>
                 `;
