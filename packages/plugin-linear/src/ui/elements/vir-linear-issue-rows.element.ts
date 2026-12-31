@@ -98,6 +98,7 @@ const chevronIcons = {
 export const VirLinearIssueRows = defineAppElement<{
     context: AppContext;
     linearState: LinearState;
+    accountId: string;
     issues: ReadonlyArray<Readonly<LinearIssueRow>>;
     display: Readonly<LinearDisplay>;
 }>()({
@@ -259,6 +260,7 @@ export const VirLinearIssueRows = defineAppElement<{
             });
             try {
                 const saved = await linearClient.call('updateIssue', {
+                    accountId: inputs.accountId,
                     issueId: issue.id,
                     ...pick.changes,
                 });
@@ -283,6 +285,7 @@ export const VirLinearIssueRows = defineAppElement<{
             return html`
                 <${VirLinearFieldPicker.assign({
                     linearState: inputs.linearState,
+                    accountId: inputs.accountId,
                     field,
                     teamId: issue.team.id,
                     values: toIssueFieldValues(issue),

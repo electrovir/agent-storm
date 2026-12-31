@@ -39,7 +39,7 @@ import {
     renderStateIcon,
 } from '../../util/linear-icons.js';
 import {priorityDetails} from '../../util/linear-priority.js';
-import {ensureTeamOptions, type LinearState} from '../../util/linear-state.js';
+import {ensureTeamOptions, type LinearState, toTeamOptionsKey} from '../../util/linear-state.js';
 
 /** The issue fields a picker edits. */
 export enum LinearField {
@@ -456,6 +456,7 @@ const fieldPickers: Readonly<
  */
 export const VirLinearFieldPicker = defineAppElement<{
     linearState: LinearState;
+    accountId: string;
     field: LinearField;
     teamId: string;
     values: IssueFieldValues;
@@ -531,7 +532,13 @@ export const VirLinearFieldPicker = defineAppElement<{
     render({inputs, state, updateState, dispatch, events}) {
         const picker = fieldPickers[inputs.field];
         /** Undefined until a picker for the team first opens and loads them. */
-        const teamOptions = inputs.linearState.teamOptions.value[inputs.teamId];
+        const teamOptions =
+            inputs.linearState.teamOptions.value[
+                toTeamOptionsKey({
+                    accountId: inputs.accountId,
+                    teamId: inputs.teamId,
+                })
+            ];
         const params: PickerParams = {
             values: inputs.values,
             showsText: !!inputs.showsText,
@@ -573,6 +580,7 @@ export const VirLinearFieldPicker = defineAppElement<{
                     if (event.detail) {
                         await ensureTeamOptions({
                             state: inputs.linearState,
+                            accountId: inputs.accountId,
                             teamId: inputs.teamId,
                         });
                     }

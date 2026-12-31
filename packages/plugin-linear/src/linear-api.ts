@@ -6,6 +6,7 @@ import {
     intersectShape,
     nullableShape,
     optionalShape,
+    partialShape,
     unionShape,
 } from 'object-shape-tester';
 
@@ -207,6 +208,8 @@ const linearCommentShape = defineShape({
     authorId: '',
     authorName: '',
     createdAtMs: 0,
+    /** Only a top-level comment can be resolved, which resolves its whole thread. */
+    isResolved: false,
 });
 
 export type LinearComment = typeof linearCommentShape.runtimeType;
@@ -318,14 +321,45 @@ export enum LinearListKind {
     MyIssues = 'my-issues',
 }
 
-/** What the user chose in the Linear settings, kept by the server part beside the API key. */
-export const linearPreferencesShape = defineShape({
+/** Per-workspace Linear preferences, kept by the server beside the workspace's API key. */
+export const linearAccountPreferencesShape = defineShape({
     /** Views whose issues flag the Build threads that name them as a priority. */
     priorityViewIds: [
         '',
     ],
+    /**
+     * Agent Storm folder path used as the 1-click default when starting a Build thread from an
+     * issue in this workspace. Empty when no default folder is assigned.
+     */
+    defaultFolderPath: '',
+});
+
+export type LinearAccountPreferences = typeof linearAccountPreferencesShape.runtimeType;
+
+/** One connected Linear workspace (organization), without its secret API key. */
+export const linearAccountShape = intersectShape(
+    linearAccountPreferencesShape,
+    defineShape({
+        /** Linear's organization id. */
+        id: '',
+        /** Empty when Linear rejected the saved key. */
+        userName: '',
+        organizationName: '',
+        /** Why Linear rejected the saved key or couldn't be reached. Empty when it answered. */
+        errorMessage: '',
+    }),
+);
+
+export type LinearAccount = typeof linearAccountShape.runtimeType;
+
+/** What the user chose in the Linear settings that applies across all connected workspaces. */
+export const linearPreferencesShape = defineShape({
     /** Lists only the starred views in the Linear tab's sidebar. */
     isFavoritesOnly: false,
+    /** The Linear tab's sidebar teams and sections the user folded, by key. */
+    collapsedSidebarKeys: [
+        '',
+    ],
 });
 
 export type LinearPreferences = typeof linearPreferencesShape.runtimeType;
@@ -333,12 +367,9 @@ export type LinearPreferences = typeof linearPreferencesShape.runtimeType;
 const linearConnectionShape = intersectShape(
     linearPreferencesShape,
     defineShape({
-        /** Empty without a saved API key, or when Linear rejected it. */
-        userName: '',
-        organizationName: '',
-        hasApiKey: false,
-        /** Why Linear rejected the saved key or couldn't be reached. Empty when it answered. */
-        errorMessage: '',
+        accounts: [
+            linearAccountShape,
+        ],
     }),
 );
 
@@ -441,6 +472,16 @@ const loadErrorShape = defineShape({
     loadError: '',
 });
 
+const linearWorkspaceOutcomeShape = defineShape({
+    accountId: '',
+    outcome: unionShape(
+        {
+            data: linearWorkspaceShape,
+        },
+        loadErrorShape,
+    ),
+});
+
 /** Calls between the Linear plugin's browser part and its server part. */
 export const linearApi = definePluginApi({
     pluginId: linearPluginId,
@@ -449,34 +490,50 @@ export const linearApi = definePluginApi({
             requestShape: defineShape({}),
             responseShape: linearConnectionShape,
         },
-        /** Saves the key once Linear accepts it. An empty key disconnects. */
-        writeApiKey: {
+        /** Adds (or updates by organization id) a Linear workspace once Linear accepts its key. */
+        addAccount: {
             isAdminOnly: true,
             requestShape: defineShape({
                 apiKey: '',
             }),
             responseShape: linearConnectionShape,
         },
+        /** Disconnects a saved Linear workspace by its account id. */
+        removeAccount: {
+            isAdminOnly: true,
+            requestShape: defineShape({
+                accountId: '',
+            }),
+            responseShape: linearConnectionShape,
+        },
+        /** Saves only the account preferences sent, keeping the rest. */
+        writeAccountPreferences: {
+            requestShape: intersectShape(
+                defineShape({
+                    accountId: '',
+                }),
+                partialShape(linearAccountPreferencesShape),
+            ),
+            responseShape: linearConnectionShape,
+        },
+        /** Saves only the global preferences sent, keeping the rest. */
         writePreferences: {
-            requestShape: linearPreferencesShape,
+            requestShape: partialShape(linearPreferencesShape),
             responseShape: linearConnectionShape,
         },
         readWorkspace: {
-            requestShape: defineShape({}),
+            requestShape: defineShape({
+                accountId: '',
+            }),
             responseShape: linearWorkspaceShape,
         },
         readWorkspaceAndPriority: {
             requestShape: defineShape({}),
             responseShape: defineShape({
                 connection: linearConnectionShape,
-                workspace: nullableShape(
-                    unionShape(
-                        {
-                            data: linearWorkspaceShape,
-                        },
-                        loadErrorShape,
-                    ),
-                ),
+                workspaces: [
+                    linearWorkspaceOutcomeShape,
+                ],
                 priority: nullableShape(
                     unionShape(
                         {
@@ -494,6 +551,7 @@ export const linearApi = definePluginApi({
          */
         readIssueList: {
             requestShape: defineShape({
+                accountId: '',
                 kind: enumShape(LinearListKind),
                 /** The view's, team's, or project's id. Empty for `MyIssues`. */
                 id: '',
@@ -508,7 +566,9 @@ export const linearApi = definePluginApi({
             }),
         },
         readInbox: {
-            requestShape: defineShape({}),
+            requestShape: defineShape({
+                accountId: '',
+            }),
             responseShape: defineShape({
                 notifications: [
                     linearNotificationShape,
@@ -517,6 +577,7 @@ export const linearApi = definePluginApi({
         },
         markNotificationRead: {
             requestShape: defineShape({
+                accountId: '',
                 id: '',
             }),
             responseShape: defineShape({}),
@@ -528,10 +589,16 @@ export const linearApi = definePluginApi({
         },
         readIssue: {
             requestShape: defineShape({
+                /** When omitted, searches connected workspaces until the issue is found. */
+                accountId: optionalShape('', {
+                    alsoUndefined: true,
+                }),
                 identifier: '',
             }),
             responseShape: defineShape({
-                /** Null when no issue has the identifier, or the key can't see it. */
+                /** The workspace that owns the issue. Empty when no issue matched. */
+                accountId: '',
+                /** Null when no issue has the identifier, or no connected key can see it. */
                 issue: nullableShape(linearIssueShape),
             }),
         },
@@ -541,12 +608,15 @@ export const linearApi = definePluginApi({
                 url: '',
             }),
             responseShape: defineShape({
-                /** Empty when no issue links the pull request, or the key can't see it. */
+                /** The workspace that owns the linked issue. Empty when none matched. */
+                accountId: '',
+                /** Empty when no issue links the pull request, or no connected key can see it. */
                 identifier: '',
             }),
         },
         searchIssues: {
             requestShape: defineShape({
+                accountId: '',
                 term: '',
             }),
             responseShape: defineShape({
@@ -557,6 +627,7 @@ export const linearApi = definePluginApi({
         },
         readTeamOptions: {
             requestShape: defineShape({
+                accountId: '',
                 teamId: '',
             }),
             responseShape: linearTeamOptionsShape,
@@ -565,6 +636,7 @@ export const linearApi = definePluginApi({
         updateIssue: {
             requestShape: intersectShape(
                 defineShape({
+                    accountId: '',
                     issueId: '',
                     title: optionalShape('', {
                         alsoUndefined: true,
@@ -583,6 +655,7 @@ export const linearApi = definePluginApi({
         createIssue: {
             requestShape: intersectShape(
                 defineShape({
+                    accountId: '',
                     teamId: '',
                     title: '',
                     /** Markdown. */
@@ -596,6 +669,7 @@ export const linearApi = definePluginApi({
         },
         createComment: {
             requestShape: defineShape({
+                accountId: '',
                 issueId: '',
                 /** Markdown. */
                 body: '',
@@ -606,6 +680,7 @@ export const linearApi = definePluginApi({
         },
         updateComment: {
             requestShape: defineShape({
+                accountId: '',
                 commentId: '',
                 /** Markdown. */
                 body: '',
@@ -614,13 +689,24 @@ export const linearApi = definePluginApi({
         },
         deleteComment: {
             requestShape: defineShape({
+                accountId: '',
                 commentId: '',
+            }),
+            responseShape: defineShape({}),
+        },
+        /** Resolves or reopens the thread a top-level comment starts. */
+        writeCommentResolved: {
+            requestShape: defineShape({
+                accountId: '',
+                commentId: '',
+                isResolved: false,
             }),
             responseShape: defineShape({}),
         },
         /** Subscribes or unsubscribes the API key's user. */
         writeIssueSubscription: {
             requestShape: defineShape({
+                accountId: '',
                 issueId: '',
                 isSubscribed: false,
             }),

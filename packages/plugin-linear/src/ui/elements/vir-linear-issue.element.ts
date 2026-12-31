@@ -108,6 +108,8 @@ const agentStormIcon = createSizedIcon(AgentStormMarkIcon, 14);
 export const VirLinearIssue = defineAppElement<{
     context: AppContext;
     linearState: LinearState;
+    /** When omitted (such as in a folder's Linear pane), the server finds the owning workspace. */
+    accountId?: string | undefined;
     /** Such as `ENG-123`. */
     identifier: string;
 }>()({
@@ -121,12 +123,13 @@ export const VirLinearIssue = defineAppElement<{
     state() {
         return {
             issue: asyncProp({
-                async updateCallback(identifier: string) {
-                    return (
-                        await linearClient.call('readIssue', {
-                            identifier,
-                        })
-                    ).issue;
+                async updateCallback(
+                    params: Readonly<{
+                        accountId?: string | undefined;
+                        identifier: string;
+                    }>,
+                ) {
+                    return await linearClient.call('readIssue', params);
                 },
             }),
             /** The issue's fields as edited here, until the issue next loads. */
@@ -275,17 +278,15 @@ export const VirLinearIssue = defineAppElement<{
         }
     `,
     render({inputs, state, updateState, dispatch, events}) {
-        state.issue.update(inputs.identifier);
+        const readParams = {
+            accountId: inputs.accountId,
+            identifier: inputs.identifier,
+        };
+        state.issue.update(readParams);
 
         /** Reads the issue again without showing the loading message. */
         async function reloadIssue() {
-            state.issue.setValue(
-                (
-                    await linearClient.call('readIssue', {
-                        identifier: inputs.identifier,
-                    })
-                ).issue,
-            );
+            state.issue.setValue(await linearClient.call('readIssue', readParams));
         }
 
         if (state.issue.isError()) {
@@ -297,12 +298,14 @@ export const VirLinearIssue = defineAppElement<{
                 <span class="empty">Loading ${inputs.identifier}…</span>
             `;
         }
-        const loadedIssue = state.issue.value;
+        const loaded = state.issue.value;
+        const loadedIssue = loaded.issue;
         if (!loadedIssue) {
             return html`
                 <span class="empty">No Linear ticket is ${inputs.identifier}.</span>
             `;
         }
+        const resolvedAccountId = loaded.accountId || inputs.accountId || '';
         const issue: LinearIssue =
             state.editedRow &&
             state.editedRow.id === loadedIssue.id &&
@@ -341,6 +344,7 @@ export const VirLinearIssue = defineAppElement<{
             });
             try {
                 const saved = await linearClient.call('updateIssue', {
+                    accountId: resolvedAccountId,
                     issueId: issue.id,
                     ...changes,
                 });
@@ -361,6 +365,7 @@ export const VirLinearIssue = defineAppElement<{
             return html`
                 <${VirLinearFieldPicker.assign({
                     linearState: inputs.linearState,
+                    accountId: resolvedAccountId,
                     field,
                     teamId: issue.team.id,
                     values: toIssueFieldValues(issue),
@@ -387,6 +392,7 @@ export const VirLinearIssue = defineAppElement<{
                           <${VirLinearIssueRows.assign({
                               context: inputs.context,
                               linearState: inputs.linearState,
+                              accountId: resolvedAccountId,
                               issues,
                               display: flatIssueDisplay,
                           })}
@@ -428,6 +434,7 @@ export const VirLinearIssue = defineAppElement<{
         async function toggleSubscription() {
             try {
                 await linearClient.call('writeIssueSubscription', {
+                    accountId: resolvedAccountId,
                     issueId: issue.id,
                     isSubscribed: !issue.isViewerSubscribed,
                 });
@@ -464,7 +471,7 @@ export const VirLinearIssue = defineAppElement<{
                         label: 'Reload',
                         async onClick() {
                             await clearLinearCache(inputs.linearState);
-                            state.issue.forceUpdate(inputs.identifier);
+                            state.issue.forceUpdate(readParams);
                         },
                     })}
                     ${renderIconButton({
@@ -574,6 +581,7 @@ export const VirLinearIssue = defineAppElement<{
                 <${VirLinearCommands.assign({
                     context: inputs.context,
                     linearState: inputs.linearState,
+                    accountId: resolvedAccountId,
                     issue,
                 })}
                     class="inset-row"
@@ -610,6 +618,7 @@ export const VirLinearIssue = defineAppElement<{
                           allowsEmpty: true,
                           async save(description) {
                               await linearClient.call('updateIssue', {
+                                  accountId: resolvedAccountId,
                                   issueId: issue.id,
                                   description,
                               });
@@ -681,6 +690,7 @@ export const VirLinearIssue = defineAppElement<{
                         <${VirLinearComments.assign({
                             context: inputs.context,
                             linearState: inputs.linearState,
+                            accountId: resolvedAccountId,
                             issueId: issue.id,
                             comments: issue.comments,
                             reloadIssue,

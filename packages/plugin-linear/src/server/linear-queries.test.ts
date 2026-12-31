@@ -18,6 +18,7 @@ function createComment({
         body: `Comment ${id}.`,
         authorId: 'user-1',
         authorName: 'sam',
+        isResolved: false,
     };
 }
 
@@ -82,6 +83,7 @@ describe(toCommentThreads.name, () => {
                 body: 'Comment reply-1.',
                 authorId: 'user-1',
                 authorName: 'sam',
+                isResolved: false,
                 replies: [],
             },
         ]);

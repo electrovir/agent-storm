@@ -5,6 +5,7 @@ import {
     defineAppElement,
     ScreenSize,
 } from '@agent-storm/core/frontend';
+import {extractErrorMessage} from '@augment-vir/common';
 import {classMap, css, html, type HtmlInterpolation, listen, nothing} from 'element-vir';
 import {
     createSizedIcon,
@@ -15,8 +16,10 @@ import {
     LucideLayersIcon,
     LucideRefreshCwIcon,
     LucideSettingsIcon,
+    renderMenuItemEntries,
     ViraIcon,
     type ViraIconSvg,
+    ViraMenuTrigger,
     viraThemeByKeys,
 } from 'vira';
 import {
@@ -25,10 +28,15 @@ import {
     type LinearView,
     type LinearWorkspace,
 } from '../../linear-api.js';
+import {linearClient} from '../../util/linear-client.js';
 import {linearIconStyles, renderColorDot} from '../../util/linear-icons.js';
+import {linearMemory} from '../../util/linear-memory.js';
 import {inboxSegment, toListSegment} from '../../util/linear-routes.js';
 import {
     clearLinearCache,
+    findActiveAccount,
+    findActiveWorkspace,
+    findConnectedAccounts,
     isLinearConnected,
     type LinearState,
     refreshLinear,
@@ -102,12 +110,6 @@ export const VirLinearSidebar = defineAppElement<{
     activeSegment: string | undefined;
 }>()({
     tagName: 'vir-linear-sidebar',
-    state() {
-        return {
-            /** Teams and sections the user folded, by key. */
-            collapsedKeys: [] as ReadonlyArray<string>,
-        };
-    },
     styles: css`
         ${linearIconStyles}
         ${linearMessageStyles}
@@ -142,6 +144,33 @@ export const VirLinearSidebar = defineAppElement<{
             font-weight: 600;
             text-overflow: ellipsis;
             white-space: nowrap;
+        }
+
+        .org-trigger {
+            display: flex;
+            align-items: center;
+            gap: 4px;
+            max-width: 100%;
+            min-width: 0;
+            padding: 3px 6px;
+            margin-left: -6px;
+            border: none;
+            border-radius: 4px;
+            background: none;
+            color: inherit;
+            font: inherit;
+            font-weight: 600;
+            cursor: pointer;
+
+            &:hover {
+                background-color: ${viraThemeByKeys.grey['behind-fg']['small-body'].background
+                    .value};
+            }
+        }
+
+        .org-switcher-wrap {
+            flex-grow: 1;
+            min-width: 0;
         }
 
         .list {
@@ -212,7 +241,7 @@ export const VirLinearSidebar = defineAppElement<{
             padding: 16px 12px;
         }
     `,
-    render({inputs, state, updateState, host}) {
+    render({inputs, host}) {
         if (inputs.context.screenSize === ScreenSize.Mobile) {
             host.setAttribute('data-mobile', '');
         } else {
@@ -220,15 +249,34 @@ export const VirLinearSidebar = defineAppElement<{
         }
         const connection = inputs.linearState.connection.value;
 
-        function toggleCollapsed(key: string) {
-            updateState({
-                collapsedKeys: state.collapsedKeys.includes(key)
-                    ? state.collapsedKeys.filter((collapsedKey) => collapsedKey !== key)
-                    : [
-                          ...state.collapsedKeys,
-                          key,
-                      ],
+        async function toggleCollapsed(key: string) {
+            const currentConnection = inputs.linearState.connection.value;
+            if (!currentConnection) {
+                return;
+            }
+            const collapsedSidebarKeys = currentConnection.collapsedSidebarKeys.includes(key)
+                ? currentConnection.collapsedSidebarKeys.filter(
+                      (collapsedKey) => collapsedKey !== key,
+                  )
+                : [
+                      ...currentConnection.collapsedSidebarKeys,
+                      key,
+                  ];
+            /** Keeps a poll already in flight from undoing this toggle with its older answer. */
+            inputs.linearState.readOrder.preferences++;
+            inputs.linearState.connection.setValue({
+                ...currentConnection,
+                collapsedSidebarKeys,
             });
+            try {
+                inputs.linearState.connection.setValue(
+                    await linearClient.call('writePreferences', {
+                        collapsedSidebarKeys,
+                    }),
+                );
+            } catch (error) {
+                inputs.linearState.loadError.setValue(extractErrorMessage(error));
+            }
         }
 
         function renderItem({
@@ -289,7 +337,7 @@ export const VirLinearSidebar = defineAppElement<{
             nesting?: SidebarNesting | undefined;
             content: () => HtmlInterpolation;
         }>) {
-            const isCollapsed = state.collapsedKeys.includes(key);
+            const isCollapsed = !!connection?.collapsedSidebarKeys.includes(key);
             return html`
                 <button
                     class=${classMap({
@@ -301,8 +349,8 @@ export const VirLinearSidebar = defineAppElement<{
                               }
                             : {}),
                     })}
-                    ${listen('click', () => {
-                        toggleCollapsed(key);
+                    ${listen('click', async () => {
+                        await toggleCollapsed(key);
                     })}
                 >
                     ${title} ${renderIcon(isCollapsed ? icons.collapsed : icons.expanded)}
@@ -452,16 +500,19 @@ export const VirLinearSidebar = defineAppElement<{
         }
 
         function renderList() {
-            const workspace = inputs.linearState.workspace.value;
+            const workspace = findActiveWorkspace(inputs.linearState);
             if (!connection) {
                 return html`
                     <span class="empty">Loading…</span>
                 `;
             } else if (!isLinearConnected(connection)) {
+                const firstError =
+                    connection.accounts.find((account) => !!account.errorMessage)?.errorMessage ||
+                    '';
                 return html`
                     <${VirLinearConnectPrompt.assign({
                         context: inputs.context,
-                        errorMessage: connection.errorMessage,
+                        errorMessage: firstError,
                     })}></${VirLinearConnectPrompt}>
                 `;
             } else if (workspace) {
@@ -475,11 +526,66 @@ export const VirLinearSidebar = defineAppElement<{
             }
         }
 
+        const connectedAccounts = findConnectedAccounts(connection);
+        const activeAccount = findActiveAccount(inputs.linearState);
+
+        const headerTitle =
+            connectedAccounts.length > 1 && activeAccount
+                ? html`
+                      <span class="org-switcher-wrap">
+                          <${ViraMenuTrigger.assign({})}>
+                              <button
+                                  class="org-trigger"
+                                  slot=${ViraMenuTrigger.slotNames['vira-menu-trigger-trigger']}
+                              >
+                                  <span class="name">
+                                      ${activeAccount.organizationName || 'Linear'}
+                                  </span>
+                                  ${renderIcon(icons.expanded)}
+                              </button>
+                              ${renderMenuItemEntries(
+                                  connectedAccounts.map((account) => {
+                                      const unread =
+                                          inputs.linearState.workspaces.value[account.id]
+                                              ?.unreadNotificationCount || 0;
+                                      return {
+                                          selected: account.id === activeAccount.id,
+                                          content: unread
+                                              ? `${account.organizationName || 'Linear'} (${unread})`
+                                              : account.organizationName || 'Linear',
+                                          onClick() {
+                                              if (account.id === activeAccount.id) {
+                                                  return;
+                                              }
+                                              inputs.linearState.activeAccountId.setValue(
+                                                  account.id,
+                                              );
+                                              inputs.context.uiLayout.rememberSelection({
+                                                  memory: linearMemory.selectedAccount,
+                                                  value: account.id,
+                                              });
+                                              inputs.route.navigate([
+                                                  toListSegment({
+                                                      kind: LinearListKind.MyIssues,
+                                                      id: '',
+                                                  }),
+                                              ]);
+                                          },
+                                      };
+                                  }),
+                              )}
+                          </${ViraMenuTrigger}>
+                      </span>
+                  `
+                : html`
+                      <span class="header-title">
+                          ${activeAccount?.organizationName || 'Linear'}
+                      </span>
+                  `;
+
         return html`
             <div class="header">
-                <span class="header-title">
-                    ${isLinearConnected(connection) ? connection?.organizationName : 'Linear'}
-                </span>
+                ${headerTitle}
                 ${renderIconButton({
                     icon: LucideRefreshCwIcon,
                     label: 'Reload from Linear',

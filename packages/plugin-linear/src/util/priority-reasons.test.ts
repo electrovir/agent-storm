@@ -16,11 +16,18 @@ function createContext(issues: ReadonlyArray<LinearPriorityIssue>) {
     const context: SelectFrom<AppContext, {activityStates: true}> = {
         activityStates: {
             [linearPluginId]: {
-                workspace: {
+                workspaces: {
                     value: {
-                        teamKeys: [
-                            'ENG',
-                        ],
+                        'org-1': {
+                            teamKeys: [
+                                'ENG',
+                            ],
+                        },
+                        'org-2': {
+                            teamKeys: [
+                                'FLX',
+                            ],
+                        },
                     },
                 },
                 priority: {
@@ -35,11 +42,12 @@ function createContext(issues: ReadonlyArray<LinearPriorityIssue>) {
 }
 
 describe('linearPriorityReasons', () => {
-    it('describes the views of a ticket the names mention', () => {
+    it('describes the views of a ticket the names mention across workspaces', () => {
         assert.deepEquals(
             linearPriorityReasons.findReasons({
                 names: [
                     'ENG-1-fix-thing',
+                    'FLX-42-other-org',
                 ],
                 context: createContext([
                     {
@@ -49,10 +57,17 @@ describe('linearPriorityReasons', () => {
                             'Mine',
                         ],
                     },
+                    {
+                        identifier: 'FLX-42',
+                        viewNames: [
+                            'Today',
+                        ],
+                    },
                 ]),
             }),
             [
                 'ENG-1 is in the Linear views "Urgent", "Mine".',
+                'FLX-42 is in the Linear view "Today".',
             ],
         );
     });

@@ -5,7 +5,16 @@ import {
 } from '@agent-storm/plugin-build/src/ui/elements/markdown-styles.js';
 import {extractErrorMessage} from '@augment-vir/common';
 import {css, html, listen, nothing} from 'element-vir';
-import {LucidePencilIcon, LucideReplyIcon, LucideTrashIcon, viraThemeByKeys} from 'vira';
+import {
+    LucideCheckIcon,
+    LucideChevronDownIcon,
+    LucideChevronUpIcon,
+    LucidePencilIcon,
+    LucideReplyIcon,
+    LucideTrashIcon,
+    LucideUndo2Icon,
+    viraThemeByKeys,
+} from 'vira';
 import {type LinearComment, type LinearIssue} from '../../linear-api.js';
 import {linearClient} from '../../util/linear-client.js';
 import {type LinearState} from '../../util/linear-state.js';
@@ -13,12 +22,13 @@ import {linearMessageStyles, renderIconButton} from '../linear-ui-shared.js';
 import {VirLinearMarkdownEditor} from './vir-linear-markdown-editor.element.js';
 
 /**
- * An issue's comment threads, with a box for a new comment. The user can reply to any thread, and
- * edit or delete their own comments.
+ * An issue's comment threads, with a box for a new comment. The user can reply to, resolve, or
+ * reopen any thread, and edit or delete their own comments. Resolved threads start folded.
  */
 export const VirLinearComments = defineAppElement<{
     context: AppContext;
     linearState: LinearState;
+    accountId: string;
     issueId: string;
     comments: LinearIssue['comments'];
     /** Reads the issue again, so a change shows. */
@@ -30,6 +40,8 @@ export const VirLinearComments = defineAppElement<{
             /** The thread whose reply box is open. */
             replyingToId: '',
             editingId: '',
+            /** Resolved threads the user unfolded. */
+            unfoldedIds: [] as string[],
             errorMessage: '',
         };
     },
@@ -82,7 +94,7 @@ export const VirLinearComments = defineAppElement<{
         }
     `,
     render({inputs, state, updateState}) {
-        const viewerId = inputs.linearState.workspace.value?.viewerId;
+        const viewerId = inputs.linearState.workspaces.value[inputs.accountId]?.viewerId;
 
         async function deleteComment(comment: Readonly<LinearComment>) {
             if (!globalThis.confirm('Delete this comment?')) {
@@ -90,6 +102,7 @@ export const VirLinearComments = defineAppElement<{
             }
             try {
                 await linearClient.call('deleteComment', {
+                    accountId: inputs.accountId,
                     commentId: comment.id,
                 });
                 await inputs.reloadIssue();
@@ -103,12 +116,97 @@ export const VirLinearComments = defineAppElement<{
             }
         }
 
+        async function writeResolved({
+            commentId,
+            isResolved,
+        }: Readonly<{
+            commentId: string;
+            isResolved: boolean;
+        }>) {
+            try {
+                await linearClient.call('writeCommentResolved', {
+                    accountId: inputs.accountId,
+                    commentId,
+                    isResolved,
+                });
+                await inputs.reloadIssue();
+                updateState({
+                    unfoldedIds: state.unfoldedIds.filter((id) => id !== commentId),
+                    errorMessage: '',
+                });
+            } catch (error) {
+                updateState({
+                    errorMessage: `Couldn't ${isResolved ? 'resolve' : 'reopen'} the thread: ${extractErrorMessage(error)}`,
+                });
+            }
+        }
+
+        function renderThreadActions({
+            thread,
+            isFolded,
+        }: Readonly<{
+            thread: Readonly<LinearComment>;
+            isFolded: boolean;
+        }>) {
+            if (thread.isResolved) {
+                return html`
+                    ${renderIconButton({
+                        icon: isFolded ? LucideChevronDownIcon : LucideChevronUpIcon,
+                        label: isFolded ? 'Show thread' : 'Hide thread',
+                        onClick() {
+                            updateState({
+                                unfoldedIds: isFolded
+                                    ? [
+                                          ...state.unfoldedIds,
+                                          thread.id,
+                                      ]
+                                    : state.unfoldedIds.filter((id) => id !== thread.id),
+                            });
+                        },
+                    })}
+                    ${renderIconButton({
+                        icon: LucideUndo2Icon,
+                        label: 'Reopen thread',
+                        async onClick() {
+                            await writeResolved({
+                                commentId: thread.id,
+                                isResolved: false,
+                            });
+                        },
+                    })}
+                `;
+            }
+            return html`
+                ${renderIconButton({
+                    icon: LucideReplyIcon,
+                    label: 'Reply',
+                    onClick() {
+                        updateState({
+                            replyingToId: thread.id,
+                        });
+                    },
+                })}
+                ${renderIconButton({
+                    icon: LucideCheckIcon,
+                    label: 'Resolve thread',
+                    async onClick() {
+                        await writeResolved({
+                            commentId: thread.id,
+                            isResolved: true,
+                        });
+                    },
+                })}
+            `;
+        }
+
         function renderComment({
             comment,
-            threadId,
+            thread,
+            isFolded,
         }: Readonly<{
             comment: Readonly<LinearComment>;
-            threadId: string;
+            thread: Readonly<LinearComment>;
+            isFolded: boolean;
         }>) {
             const isOwn = !!viewerId && comment.authorId === viewerId;
             return html`
@@ -121,17 +219,13 @@ export const VirLinearComments = defineAppElement<{
                                 dateStyle: 'medium',
                                 timeStyle: 'short',
                             })}
+                            ${comment.isResolved ? ' · Resolved' : ''}
                         </span>
                         <span class="comment-actions">
-                            ${comment.id === threadId
-                                ? renderIconButton({
-                                      icon: LucideReplyIcon,
-                                      label: 'Reply',
-                                      onClick() {
-                                          updateState({
-                                              replyingToId: threadId,
-                                          });
-                                      },
+                            ${comment.id === thread.id
+                                ? renderThreadActions({
+                                      thread,
+                                      isFolded,
                                   })
                                 : nothing}
                             ${isOwn
@@ -165,6 +259,7 @@ export const VirLinearComments = defineAppElement<{
                                   isCancelable: true,
                                   async save(body) {
                                       await linearClient.call('updateComment', {
+                                          accountId: inputs.accountId,
                                           commentId: comment.id,
                                           body,
                                       });
@@ -181,28 +276,35 @@ export const VirLinearComments = defineAppElement<{
                                   })}
                               ></${VirLinearMarkdownEditor}>
                           `
-                        : renderChatMarkdown({
-                              text: comment.body,
-                          })}
+                        : isFolded
+                          ? nothing
+                          : renderChatMarkdown({
+                                text: comment.body,
+                            })}
                 </div>
             `;
         }
 
         return html`
             ${inputs.comments.map((thread) => {
+                const isFolded = thread.isResolved && !state.unfoldedIds.includes(thread.id);
                 return html`
                     <div class="thread">
                         ${renderComment({
                             comment: thread,
-                            threadId: thread.id,
+                            thread,
+                            isFolded,
                         })}
-                        ${thread.replies.map((reply) => {
-                            return renderComment({
-                                comment: reply,
-                                threadId: thread.id,
-                            });
-                        })}
-                        ${state.replyingToId === thread.id
+                        ${isFolded
+                            ? nothing
+                            : thread.replies.map((reply) => {
+                                  return renderComment({
+                                      comment: reply,
+                                      thread,
+                                      isFolded,
+                                  });
+                              })}
+                        ${state.replyingToId === thread.id && !thread.isResolved
                             ? html`
                                   <${VirLinearMarkdownEditor.assign({
                                       placeholder: 'Leave a reply…',
@@ -210,6 +312,7 @@ export const VirLinearComments = defineAppElement<{
                                       isCancelable: true,
                                       async save(body) {
                                           await linearClient.call('createComment', {
+                                              accountId: inputs.accountId,
                                               issueId: inputs.issueId,
                                               body,
                                               parentId: thread.id,
@@ -241,6 +344,7 @@ export const VirLinearComments = defineAppElement<{
                 saveLabel: 'Comment',
                 async save(body) {
                     await linearClient.call('createComment', {
+                        accountId: inputs.accountId,
                         issueId: inputs.issueId,
                         body,
                         parentId: '',

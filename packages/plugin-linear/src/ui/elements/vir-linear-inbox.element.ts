@@ -13,6 +13,7 @@ import {linearMessageStyles} from '../linear-ui-shared.js';
 export const VirLinearInbox = defineAppElement<{
     context: AppContext;
     linearState: LinearState;
+    accountId: string;
 }>()({
     tagName: 'vir-linear-inbox',
     events: {
@@ -22,8 +23,12 @@ export const VirLinearInbox = defineAppElement<{
     state() {
         return {
             notifications: asyncProp({
-                async updateCallback() {
-                    return (await linearClient.call('readInbox', {})).notifications;
+                async updateCallback(accountId: string) {
+                    return (
+                        await linearClient.call('readInbox', {
+                            accountId,
+                        })
+                    ).notifications;
                 },
             }),
             /** Notifications read here since the inbox last loaded. */
@@ -119,7 +124,7 @@ export const VirLinearInbox = defineAppElement<{
         }
     `,
     render({inputs, state, updateState, dispatch, events}) {
-        state.notifications.update(undefined);
+        state.notifications.update(inputs.accountId);
 
         async function open(notification: Readonly<LinearNotification>) {
             if (notification.issue) {
@@ -138,15 +143,19 @@ export const VirLinearInbox = defineAppElement<{
                     notification.id,
                 ],
             });
-            const workspace = inputs.linearState.workspace.value;
+            const workspace = inputs.linearState.workspaces.value[inputs.accountId];
             if (workspace) {
-                inputs.linearState.workspace.setValue({
-                    ...workspace,
-                    unreadNotificationCount: Math.max(workspace.unreadNotificationCount - 1, 0),
+                inputs.linearState.workspaces.setValue({
+                    ...inputs.linearState.workspaces.value,
+                    [inputs.accountId]: {
+                        ...workspace,
+                        unreadNotificationCount: Math.max(workspace.unreadNotificationCount - 1, 0),
+                    },
                 });
             }
             try {
                 await linearClient.call('markNotificationRead', {
+                    accountId: inputs.accountId,
                     id: notification.id,
                 });
             } catch (error) {

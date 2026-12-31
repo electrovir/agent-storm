@@ -13,4 +13,6 @@ export const linearMemory = {
     }),
     /** The first route segment of the last selected list or inbox. */
     selectedPage: defineRememberedSelection('agent-storm:linear:selected-page'),
+    /** The organization id of the last selected Linear workspace. */
+    selectedAccount: defineRememberedSelection('agent-storm:linear:selected-account'),
 };

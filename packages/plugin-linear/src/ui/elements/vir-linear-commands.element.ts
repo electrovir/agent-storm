@@ -9,6 +9,7 @@ import {check} from '@augment-vir/assert';
 import {css, html, listen, nothing} from 'element-vir';
 import {
     createSizedIcon,
+    LucideChevronDownIcon,
     LucideMessageSquareIcon,
     LucidePlusIcon,
     renderMenuItemEntries,
@@ -26,6 +27,7 @@ import {type LinearState} from '../../util/linear-state.js';
 import {createTicketIdMatcher} from '../../util/ticket-ids.js';
 
 const threadIcon = createSizedIcon(LucideMessageSquareIcon, 14);
+const chevronDownIcon = createSizedIcon(LucideChevronDownIcon, 14);
 
 /** What a thread started from the issue begins with: the issue's id, title, link, and description. */
 function toDraftText(issue: Readonly<LinearIssue>) {
@@ -45,6 +47,7 @@ function toDraftText(issue: Readonly<LinearIssue>) {
 export const VirLinearCommands = defineAppElement<{
     context: AppContext;
     linearState: LinearState;
+    accountId: string;
     issue: Readonly<LinearIssue>;
 }>()({
     tagName: 'vir-linear-commands',
@@ -59,7 +62,7 @@ export const VirLinearCommands = defineAppElement<{
         .row {
             display: flex;
             align-items: center;
-            gap: 8px;
+            gap: 4px;
             min-height: 28px;
         }
 
@@ -103,10 +106,11 @@ export const VirLinearCommands = defineAppElement<{
             return nothing;
         }
         const folderInfo = inputs.context.folderData.value.folderInfo;
+        const workspace = inputs.linearState.workspaces.value[inputs.accountId];
         const matchesTicket = createTicketIdMatcher({
             identifier: inputs.issue.identifier,
             teamKeys: [
-                ...(inputs.linearState.workspace.value?.teamKeys || []),
+                ...(workspace?.teamKeys || []),
                 inputs.issue.team.key,
             ],
         });
@@ -125,6 +129,15 @@ export const VirLinearCommands = defineAppElement<{
         const repos = findThreadRepos(inputs.context).filter((repo) => {
             return !hiddenRepoPaths.includes(repo.path);
         });
+        const account = inputs.linearState.connection.value?.accounts.find(
+            (entry) => entry.id === inputs.accountId,
+        );
+        const defaultRepo = account?.defaultFolderPath
+            ? repos.find((repo) => repo.path === account.defaultFolderPath)
+            : undefined;
+        const otherRepos = defaultRepo
+            ? repos.filter((repo) => repo.path !== defaultRepo.path)
+            : repos;
 
         function startThread(repoPath: string) {
             openThreadDraft({
@@ -134,6 +147,76 @@ export const VirLinearCommands = defineAppElement<{
                 title: `${inputs.issue.identifier} ${inputs.issue.title}`,
             });
         }
+
+        const startControl = defaultRepo
+            ? html`
+                  <${ViraButton.assign({
+                      text: `Start thread in ${defaultRepo.name}`,
+                      icon: LucidePlusIcon,
+                      buttonSize: ViraSize.Small,
+                      buttonEmphasis: ViraEmphasis.Subtle,
+                      color: ViraColorVariant.Neutral,
+                  })}
+                      ${tooltip(
+                          `Start a Build thread about ${inputs.issue.identifier} in ${defaultRepo.name}`,
+                      )}
+                      ${listen('click', () => {
+                          startThread(defaultRepo.path);
+                      })}
+                  ></${ViraButton}>
+                  ${otherRepos.length
+                      ? html`
+                            <${ViraMenuTrigger.assign({})}>
+                                <${ViraButton.assign({
+                                    icon: chevronDownIcon,
+                                    buttonSize: ViraSize.Small,
+                                    buttonEmphasis: ViraEmphasis.Subtle,
+                                    color: ViraColorVariant.Neutral,
+                                })}
+                                    slot=${ViraMenuTrigger.slotNames['vira-menu-trigger-trigger']}
+                                    aria-label="Start thread in another folder"
+                                    ${tooltip('Start thread in another folder')}
+                                ></${ViraButton}>
+                                ${renderMenuItemEntries(
+                                    otherRepos.map((repo) => {
+                                        return {
+                                            content: repo.name,
+                                            onClick() {
+                                                startThread(repo.path);
+                                            },
+                                        };
+                                    }),
+                                )}
+                            </${ViraMenuTrigger}>
+                        `
+                      : nothing}
+              `
+            : html`
+                  <${ViraMenuTrigger.assign({})}>
+                      <${ViraButton.assign({
+                          text: 'Start thread in…',
+                          icon: LucidePlusIcon,
+                          buttonSize: ViraSize.Small,
+                          buttonEmphasis: ViraEmphasis.Subtle,
+                          color: ViraColorVariant.Neutral,
+                      })}
+                          slot=${ViraMenuTrigger.slotNames['vira-menu-trigger-trigger']}
+                          ${tooltip(
+                              `Start a Build thread about ${inputs.issue.identifier}, with its description as the first message`,
+                          )}
+                      ></${ViraButton}>
+                      ${renderMenuItemEntries(
+                          repos.map((repo) => {
+                              return {
+                                  content: repo.name,
+                                  onClick() {
+                                      startThread(repo.path);
+                                  },
+                              };
+                          }),
+                      )}
+                  </${ViraMenuTrigger}>
+              `;
 
         return html`
             ${threads.map((thread) => {
@@ -159,32 +242,7 @@ export const VirLinearCommands = defineAppElement<{
                     </div>
                 `;
             })}
-            <div class="row">
-                <${ViraMenuTrigger.assign({})}>
-                    <${ViraButton.assign({
-                        text: 'Start thread in…',
-                        icon: LucidePlusIcon,
-                        buttonSize: ViraSize.Small,
-                        buttonEmphasis: ViraEmphasis.Subtle,
-                        color: ViraColorVariant.Neutral,
-                    })}
-                        slot=${ViraMenuTrigger.slotNames['vira-menu-trigger-trigger']}
-                        ${tooltip(
-                            `Start a Build thread about ${inputs.issue.identifier}, with its description as the first message`,
-                        )}
-                    ></${ViraButton}>
-                    ${renderMenuItemEntries(
-                        repos.map((repo) => {
-                            return {
-                                content: repo.name,
-                                onClick() {
-                                    startThread(repo.path);
-                                },
-                            };
-                        }),
-                    )}
-                </${ViraMenuTrigger}>
-            </div>
+            <div class="row">${startControl}</div>
         `;
     },
 });

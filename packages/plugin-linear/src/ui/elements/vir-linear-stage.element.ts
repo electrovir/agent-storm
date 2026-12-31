@@ -13,6 +13,8 @@ import {
 } from '../../util/linear-routes.js';
 import {
     clearLinearCache,
+    findActiveAccount,
+    findActiveWorkspace,
     isLinearConnected,
     type LinearState,
     refreshWorkspace,
@@ -94,8 +96,14 @@ export const VirLinearStage = defineAppElement<{
     state() {
         return {
             list: asyncProp({
-                async updateCallback(source: LinearListSource) {
-                    return await linearClient.call('readIssueList', source);
+                async updateCallback(
+                    params: Readonly<
+                        LinearListSource & {
+                            accountId: string;
+                        }
+                    >,
+                ) {
+                    return await linearClient.call('readIssueList', params);
                 },
             }),
             isCreatingIssue: false,
@@ -145,13 +153,17 @@ export const VirLinearStage = defineAppElement<{
                 <span class="empty">Loading…</span>
             `;
         } else if (!isLinearConnected(connection)) {
+            const firstError =
+                connection.accounts.find((account) => !!account.errorMessage)?.errorMessage || '';
             return html`
                 <${VirLinearConnectPrompt.assign({
                     context: inputs.context,
-                    errorMessage: connection.errorMessage,
+                    errorMessage: firstError,
                 })}></${VirLinearConnectPrompt}>
             `;
         }
+        const activeAccount = findActiveAccount(inputs.linearState);
+        const activeAccountId = activeAccount?.id || '';
         const [
             segment = '',
             identifier,
@@ -171,7 +183,7 @@ export const VirLinearStage = defineAppElement<{
                 value: segment,
             });
         }
-        const workspace = inputs.linearState.workspace.value;
+        const workspace = findActiveWorkspace(inputs.linearState);
         const pageName = source
             ? findListName({
                   source,
@@ -187,8 +199,11 @@ export const VirLinearStage = defineAppElement<{
         }
 
         function refreshList() {
-            if (source) {
-                state.list.forceUpdate(source);
+            if (source && activeAccountId) {
+                state.list.forceUpdate({
+                    ...source,
+                    accountId: activeAccountId,
+                });
             }
         }
 
@@ -209,6 +224,7 @@ export const VirLinearStage = defineAppElement<{
                 <${VirLinearIssue.assign({
                     context: inputs.context,
                     linearState: inputs.linearState,
+                    accountId: inputs.context.isInActivityTab ? undefined : activeAccountId,
                     identifier,
                 })}
                     ${listen(VirLinearIssue.events.issueSelected, (event) => {
@@ -225,6 +241,7 @@ export const VirLinearStage = defineAppElement<{
                 <${VirLinearInbox.assign({
                     context: inputs.context,
                     linearState: inputs.linearState,
+                    accountId: activeAccountId,
                 })}
                     ${listen(VirLinearInbox.events.issueSelected, (event) => {
                         openIssue(event.detail);
@@ -233,7 +250,10 @@ export const VirLinearStage = defineAppElement<{
             `;
         }
 
-        state.list.update(source);
+        state.list.update({
+            ...source,
+            accountId: activeAccountId,
+        });
         const list =
             state.list.isResolved() && !state.list.isError() ? state.list.value : undefined;
         const newIssueDefaults = workspace
@@ -257,6 +277,7 @@ export const VirLinearStage = defineAppElement<{
                     <${VirLinearIssueRows.assign({
                         context: inputs.context,
                         linearState: inputs.linearState,
+                        accountId: activeAccountId,
                         issues: list.issues,
                         display: list.display,
                     })}
@@ -294,8 +315,11 @@ export const VirLinearStage = defineAppElement<{
                     label: 'Reload',
                     async onClick() {
                         await clearLinearCache(inputs.linearState);
-                        state.list.forceUpdate(source);
-                        await refreshWorkspace(inputs.linearState);
+                        refreshList();
+                        await refreshWorkspace({
+                            state: inputs.linearState,
+                            accountId: activeAccountId,
+                        });
                     },
                 })}
                 ${newIssueDefaults
@@ -315,6 +339,7 @@ export const VirLinearStage = defineAppElement<{
                 ? html`
                       <${VirLinearNewIssue.assign({
                           linearState: inputs.linearState,
+                          accountId: activeAccountId,
                           teamId: newIssueDefaults.teamId,
                           projectId: newIssueDefaults.projectId,
                       })}
@@ -327,7 +352,7 @@ export const VirLinearStage = defineAppElement<{
                               updateState({
                                   isCreatingIssue: false,
                               });
-                              state.list.forceUpdate(source);
+                              refreshList();
                               openIssue(event.detail);
                           })}
                       ></${VirLinearNewIssue}>

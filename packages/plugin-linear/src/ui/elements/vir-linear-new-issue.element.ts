@@ -23,6 +23,7 @@ const emptyFieldValues: IssueFieldValues = {
 /** A form for a new Linear issue, in a modal. */
 export const VirLinearNewIssue = defineAppElement<{
     linearState: LinearState;
+    accountId: string;
     /** The team the form starts on. */
     teamId: string;
     /** The project the form starts on. Empty for none. */
@@ -71,7 +72,7 @@ export const VirLinearNewIssue = defineAppElement<{
     `,
     render({inputs, state, updateState, dispatch, events}) {
         const teamId = state.pickedTeamId || inputs.teamId;
-        const teams = inputs.linearState.workspace.value?.teams || [];
+        const teams = inputs.linearState.workspaces.value[inputs.accountId]?.teams || [];
         const startingProject = state.pickedTeamId
             ? undefined
             : teams
@@ -96,6 +97,7 @@ export const VirLinearNewIssue = defineAppElement<{
             try {
                 const created = await linearClient.call('createIssue', {
                     ...fieldChanges,
+                    accountId: inputs.accountId,
                     teamId,
                     title: state.issueTitle.trim(),
                     description: state.description,
@@ -120,6 +122,7 @@ export const VirLinearNewIssue = defineAppElement<{
             return html`
                 <${VirLinearFieldPicker.assign({
                     linearState: inputs.linearState,
+                    accountId: inputs.accountId,
                     field,
                     teamId,
                     values: fieldValues,

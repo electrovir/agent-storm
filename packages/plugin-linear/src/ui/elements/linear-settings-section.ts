@@ -5,7 +5,7 @@ import {linearPluginId} from '../../linear-api.js';
 import {findLinearState} from '../../util/linear-state.js';
 import {VirLinearSettings} from './vir-linear-settings.element.js';
 
-/** The Linear API key, and the views that list in the Linear tab or flag Build threads. */
+/** The Linear API keys, per-workspace default folders, and priority views. */
 export const linearSettingsSection = defineSettingsSection({
     pluginId: linearPluginId,
     name: 'settings',
@@ -20,12 +20,16 @@ export const linearSettingsSection = defineSettingsSection({
         'issue',
         'priority',
         'views',
+        'workspace',
+        'organization',
+        'folder',
     ],
     render({context}) {
         const linearState = findLinearState(context);
         return linearState
             ? html`
                   <${VirLinearSettings.assign({
+                      context,
                       linearState,
                   })}></${VirLinearSettings}>
               `

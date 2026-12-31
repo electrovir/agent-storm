@@ -51,19 +51,21 @@ const nameCollator = new Intl.Collator(undefined, {
 export async function readViewer(apiKey: string) {
     const data = await queryLinear({
         apiKey,
-        query: 'query { viewer { name } organization { name } }',
+        query: 'query { viewer { name } organization { id name } }',
         variables: {},
         dataShape: defineShape({
             viewer: {
                 name: '',
             },
             organization: {
+                id: '',
                 name: '',
             },
         }),
     });
     return {
         userName: data.viewer.name,
+        organizationId: data.organization.id,
         organizationName: data.organization.name,
     };
 }
@@ -937,7 +939,7 @@ export async function readIssue({
                     childRows: children(first: 25) { nodes { ${issueRowFields} } }
                     relations(first: 25) { nodes { type relatedIssue { ${issueRowFields} } } }
                     inverseRelations(first: 25) { nodes { type issue { ${issueRowFields} } } }
-                    comments(first: 100) { nodes { id body createdAt parent { id } user { id displayName } } }
+                    comments(first: 100) { nodes { id body createdAt resolvedAt parent { id } user { id displayName } } }
                     subscribers(first: 50) { nodes { ${userFields} } }
                     viewerSubscribers: subscribers(first: 1, filter: {isMe: {eq: true}}) { nodes { id } }
                 }
@@ -974,6 +976,7 @@ export async function readIssue({
                                     id: '',
                                     body: '',
                                     createdAt: '',
+                                    resolvedAt: nullableShape(''),
                                     parent: nullableShape({
                                         id: '',
                                     }),
@@ -1036,6 +1039,7 @@ export async function readIssue({
                     authorId: comment.user?.id || '',
                     authorName: comment.user?.displayName || 'Integration',
                     createdAtMs: Date.parse(comment.createdAt),
+                    isResolved: !!comment.resolvedAt,
                     parentId: comment.parent?.id || '',
                 };
             }),
@@ -1375,6 +1379,29 @@ export async function deleteComment({
         mutation: 'commentDelete',
         query: `mutation ($id: String!) {
             commentDelete(id: $id) { success }
+        }`,
+        variables: {
+            id: commentId,
+        },
+    });
+}
+
+// cspell:words unresolve
+export async function writeCommentResolved({
+    apiKey,
+    commentId,
+    isResolved,
+}: Readonly<{
+    apiKey: string;
+    commentId: string;
+    isResolved: boolean;
+}>) {
+    const mutation = isResolved ? 'commentResolve' : 'commentUnresolve';
+    await queryLinearMutation({
+        apiKey,
+        mutation,
+        query: `mutation ($id: String!) {
+            ${mutation}(id: $id) { success }
         }`,
         variables: {
             id: commentId,

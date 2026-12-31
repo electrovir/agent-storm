@@ -2,7 +2,12 @@ import {pluginCallEndpoint} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {parseJsonWithShape} from 'object-shape-tester';
-import {emptyLinearPriority, linearApi, linearWorkspaceShape} from '../linear-api.js';
+import {
+    emptyLinearPriority,
+    linearApi,
+    linearWorkspaceShape,
+    type LinearConnection,
+} from '../linear-api.js';
 
 if (!('addEventListener' in globalThis)) {
     Object.assign(globalThis, {
@@ -14,19 +19,27 @@ const {client} = await import('@agent-storm/core/frontend');
 const {createLinearState, refreshLinear} = await import('./linear-state.js');
 
 describe(refreshLinear.name, () => {
-    it('refreshes a known connection and its workspace together, including disconnects', async () => {
+    it('refreshes known accounts and their workspaces together, including disconnects', async () => {
         const state = createLinearState();
-        const disconnected = {
+        const disconnected: LinearConnection = {
             ...linearApi.calls.readConnection.responseShape.default,
-            priorityViewIds: [],
+            accounts: [],
         };
-        const connected = {
+        const connected: LinearConnection = {
             ...disconnected,
-            userName: 'Fixture user',
-            hasApiKey: true,
+            accounts: [
+                {
+                    id: 'org-1',
+                    userName: 'Fixture user',
+                    organizationName: 'Flax Ai',
+                    priorityViewIds: [],
+                    defaultFolderPath: '/repos/flax',
+                    errorMessage: '',
+                },
+            ],
         };
         state.connection.setValue(connected);
-        const response = {
+        const response: {connection: LinearConnection} = {
             connection: {
                 ...connected,
                 isFavoritesOnly: true,
@@ -40,7 +53,9 @@ describe(refreshLinear.name, () => {
             issues: [
                 {
                     identifier: 'TEAM-1',
-                    viewNames: ['Priority'],
+                    viewNames: [
+                        'Priority',
+                    ],
                 },
             ],
         };
@@ -60,11 +75,18 @@ describe(refreshLinear.name, () => {
                         ? response.connection
                         : {
                               connection: response.connection,
-                              ...(response.connection.hasApiKey
-                                  ? {
-                                        workspace: {
-                                            data: workspace,
+                              workspaces: response.connection.accounts.length
+                                  ? [
+                                        {
+                                            accountId: 'org-1',
+                                            outcome: {
+                                                data: workspace,
+                                            },
                                         },
+                                    ]
+                                  : [],
+                              ...(response.connection.accounts.length
+                                  ? {
                                         priority: {
                                             data: priority,
                                         },
@@ -77,17 +99,23 @@ describe(refreshLinear.name, () => {
             await refreshLinear({
                 state,
             });
-            assert.deepEquals(calls, ['readWorkspaceAndPriority']);
+            assert.deepEquals(calls, [
+                'readWorkspaceAndPriority',
+            ]);
             assert.deepEquals(
                 {
                     connection: state.connection.value,
-                    workspace: state.workspace.value,
+                    workspaces: state.workspaces.value,
                     priority: state.priority.value,
+                    activeAccountId: state.activeAccountId.value,
                 },
                 {
                     connection: response.connection,
-                    workspace,
+                    workspaces: {
+                        'org-1': workspace,
+                    },
                     priority,
+                    activeAccountId: 'org-1',
                 },
             );
 
@@ -99,7 +127,7 @@ describe(refreshLinear.name, () => {
                 {
                     calls,
                     connection: state.connection.value,
-                    workspace: state.workspace.value,
+                    workspaces: state.workspaces.value,
                     priority: state.priority.value,
                 },
                 {
@@ -108,7 +136,7 @@ describe(refreshLinear.name, () => {
                         'readWorkspaceAndPriority',
                     ],
                     connection: disconnected,
-                    workspace: undefined,
+                    workspaces: {},
                     priority: emptyLinearPriority,
                 },
             );
@@ -121,9 +149,9 @@ describe(refreshLinear.name, () => {
         const state = createLinearState();
         const originalFetch = client.fetchOverride;
         const pending = Promise.withResolvers<Response>();
-        const disconnected = {
+        const disconnected: LinearConnection = {
             ...linearApi.calls.readConnection.responseShape.default,
-            priorityViewIds: [],
+            accounts: [],
         };
         let requests = 0;
         client.fetchOverride = (_url, _request, {path}) => {
@@ -143,8 +171,16 @@ describe(refreshLinear.name, () => {
                 Response.json({
                     response: {
                         ...disconnected,
-                        userName: 'Fixture user',
-                        hasApiKey: true,
+                        accounts: [
+                            {
+                                id: 'org-1',
+                                userName: 'Fixture user',
+                                organizationName: 'Flax Ai',
+                                priorityViewIds: [],
+                                defaultFolderPath: '',
+                                errorMessage: '',
+                            },
+                        ],
                     },
                 }),
             );
@@ -159,6 +195,50 @@ describe(refreshLinear.name, () => {
                     requests: 1,
                 },
             );
+        } finally {
+            client.fetchOverride = originalFetch;
+        }
+    });
+
+    it('keeps a section folded while a read was pending', async () => {
+        const state = createLinearState();
+        const originalFetch = client.fetchOverride;
+        const pending = Promise.withResolvers<Response>();
+        const connection: LinearConnection = {
+            ...linearApi.calls.readConnection.responseShape.default,
+            accounts: [
+                {
+                    id: 'org-1',
+                    userName: 'Fixture user',
+                    organizationName: 'Flax Ai',
+                    priorityViewIds: [],
+                    defaultFolderPath: '',
+                    errorMessage: '',
+                },
+            ],
+        };
+        state.connection.setValue(connection);
+        client.fetchOverride = () => pending.promise;
+        try {
+            const refreshing = refreshLinear({
+                state,
+            });
+            state.readOrder.preferences++;
+            state.connection.setValue({
+                ...connection,
+                collapsedSidebarKeys: ['teams'],
+            });
+            pending.resolve(
+                Response.json({
+                    response: {
+                        connection,
+                        workspaces: [],
+                    },
+                }),
+            );
+            await refreshing;
+
+            assert.deepEquals(state.connection.value?.collapsedSidebarKeys, ['teams']);
         } finally {
             client.fetchOverride = originalFetch;
         }

@@ -10,7 +10,7 @@ import {check} from '@augment-vir/assert';
 import {css, html} from 'element-vir';
 import {createSizedIcon, LucideTicketIcon, viraThemeByKeys} from 'vira';
 import {linearPluginId} from '../../linear-api.js';
-import {ensurePullRequestIssue, findLinearState} from '../../util/linear-state.js';
+import {ensurePullRequestIssue, findAllTeamKeys, findLinearState} from '../../util/linear-state.js';
 import {findTicketIds} from '../../util/ticket-ids.js';
 import {findRestoredListSegment, linearActivity} from './linear-activity.js';
 
@@ -22,8 +22,8 @@ import {findRestoredListSegment, linearActivity} from './linear-activity.js';
 function findFolderTicketId({context, folder}: Readonly<{context: AppContext; folder: string}>) {
     const folderInfo = context.folderData.value.folderInfo.get(folder);
     const linearState = findLinearState(context);
-    const teamKeys = linearState?.workspace.value?.teamKeys;
-    if (!folderInfo || !linearState || !teamKeys) {
+    const teamKeys = linearState ? findAllTeamKeys(linearState) : [];
+    if (!folderInfo || !linearState || !teamKeys.length) {
         return undefined;
     }
     const namedTicketId = findTicketIds({
@@ -40,7 +40,7 @@ function findFolderTicketId({context, folder}: Readonly<{context: AppContext; fo
         state: linearState,
         url: folderInfo.prUrl,
     });
-    return linearState.pullRequestIssues.value[folderInfo.prUrl] || undefined;
+    return linearState.pullRequestIssues.value[folderInfo.prUrl]?.identifier || undefined;
 }
 
 /** The Linear activity in a folder's tab, with its own selection, opened at the folder's ticket. */

@@ -9,7 +9,11 @@ import {
     parseListSegment,
     toListSegment,
 } from '../../util/linear-routes.js';
-import {createLinearState, startLinearPolling} from '../../util/linear-state.js';
+import {
+    createLinearState,
+    findActiveWorkspace,
+    startLinearPolling,
+} from '../../util/linear-state.js';
 import {VirLinearSidebar} from './vir-linear-sidebar.element.js';
 import {VirLinearStage} from './vir-linear-stage.element.js';
 
@@ -77,7 +81,7 @@ export const linearActivity = defineActivity({
         return source
             ? findListName({
                   source,
-                  workspace: state.workspace.value,
+                  workspace: findActiveWorkspace(state),
               })
             : undefined;
     },
