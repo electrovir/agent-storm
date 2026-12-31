@@ -2,14 +2,18 @@
 
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
-import {lstat, mkdir, mkdtemp, readlink, rm, symlink, writeFile} from 'node:fs/promises';
+import {execFile} from 'node:child_process';
+import {lstat, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {promisify} from 'node:util';
 import {
     AntigravityLoginKind,
     prepareAntigravityHome,
     removeAntigravityConversation,
 } from './antigravity-home.js';
+
+const execFileAsync = promisify(execFile);
 
 async function withTempDir(callback: (dir: string) => Promise<void>) {
     const dir = await mkdtemp(join(tmpdir(), 'antigravity-home-'));
@@ -30,6 +34,7 @@ async function exists(path: string) {
 describe(prepareAntigravityHome.name, () => {
     async function prepareWithHome(
         callback: (params: {
+            loginHome: string;
             sharedTarget: string;
             linkPath: string;
             prepare: () => Promise<void>;
@@ -45,6 +50,7 @@ describe(prepareAntigravityHome.name, () => {
                     apiKey: undefined,
                 };
                 await callback({
+                    loginHome: login.home,
                     sharedTarget: join(dir, 'user-home', '.gemini', 'antigravity-cli', 'brain'),
                     linkPath: join(login.home, 'antigravity-cli', 'brain'),
                     async prepare() {
@@ -106,6 +112,31 @@ describe(prepareAntigravityHome.name, () => {
             await prepare();
             assert.isFalse((await lstat(linkPath)).isSymbolicLink());
             assert.isTrue(await exists(join(linkPath, 'kept.txt')));
+        });
+    });
+
+    it('installs the agent-storm plugin with ask_user rules and ask_question hook', async () => {
+        await prepareWithHome(async ({loginHome, prepare}) => {
+            await prepare();
+            const pluginDir = join(loginHome, 'config', 'plugins', 'agent-storm');
+            const manifest = JSON.parse(await readFile(join(pluginDir, 'plugin.json'), 'utf8'));
+            assert.deepEquals(manifest, {
+                name: 'agent-storm',
+            });
+
+            const rules = await readFile(join(pluginDir, 'rules', 'AGENTS.md'), 'utf8');
+            assert.isTrue(rules.includes('ask_user'));
+            assert.isTrue(rules.includes('ask_question'));
+
+            const hooks = JSON.parse(await readFile(join(pluginDir, 'hooks.json'), 'utf8'));
+            assert.strictEquals(hooks['agent-storm'].PreToolUse[0].matcher, 'ask_question');
+
+            const {stdout} = await execFileAsync(process.execPath, [
+                join(pluginDir, 'block-ask-question.mjs'),
+            ]);
+            const hookResult = JSON.parse(stdout);
+            assert.strictEquals(hookResult.decision, 'deny');
+            assert.isTrue(String(hookResult.reason).includes('ask_user'));
         });
     });
 });

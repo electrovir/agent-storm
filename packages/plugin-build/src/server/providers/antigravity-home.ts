@@ -6,6 +6,8 @@ import {homedir} from 'node:os';
 import {basename, dirname, join, resolve} from 'node:path';
 import {checkValidShape, defineShape} from 'object-shape-tester';
 import {agentStormSkillsDir} from '../agent-storm-skills.js';
+import {agentToolServerName} from '../agent-tool-server.js';
+import {agentToolInstructions} from '../agent-tools.js';
 import {filterStringEnv} from './provider-session.js';
 
 /**
@@ -266,10 +268,84 @@ async function writeLoginSettings(login: AntigravityLogin) {
     );
 }
 
+const blockAskQuestionScriptName = 'block-ask-question.mjs';
+
+const askUserDirections = `Call Agent Storm's \`ask_user\` MCP tool (\`call_mcp_tool\` with \`ServerName: "${agentToolServerName}"\` and \`ToolName: "ask_user"\`; read \`<appDataDir>/mcp/${agentToolServerName}/ask_user.json\` for its schema), and end your turn immediately after calling it without repeating the questions in your reply.`;
+
+const blockAskQuestionReason = [
+    'Do not use ask_question in Agent Storm.',
+    askUserDirections,
+].join(' ');
+
+const antigravityAgentStormRules = [
+    '# Agent Storm',
+    '',
+    agentToolInstructions,
+    '',
+    `Never call Antigravity's built-in \`ask_question\` tool. Whenever you need the user to answer a question, make a choice, or approve something, use \`ask_user\` instead. ${askUserDirections}`,
+    '',
+].join('\n');
+
 /**
- * Readies `login`'s home before `agy` runs in it: its login settings, links to the shared
- * conversations and the user's own instructions and skills, and Agent Storm's skills. Run before
- * each start, which picks up what changed in `~/.gemini` since.
+ * Installs an Antigravity plugin in `login`'s home so `agy` loads Agent Storm's tool instructions
+ * up front (which `agy` otherwise keeps lazy in `instructions.md`) and blocks Antigravity's
+ * built-in `ask_question` tool in favor of Agent Storm's `ask_user` MCP tool.
+ */
+async function writeAgentStormPlugin(login: AntigravityLogin) {
+    const pluginDir = join(login.home, 'config', 'plugins', agentToolServerName);
+    const rulesDir = join(pluginDir, 'rules');
+    await mkdir(rulesDir, {
+        recursive: true,
+    });
+    const denyPayload = JSON.stringify({
+        decision: 'deny',
+        reason: blockAskQuestionReason,
+    });
+    await Promise.all([
+        writeFile(
+            join(pluginDir, 'plugin.json'),
+            JSON.stringify(
+                {
+                    name: agentToolServerName,
+                },
+                undefined,
+                4,
+            ),
+        ),
+        writeFile(join(rulesDir, 'AGENTS.md'), antigravityAgentStormRules),
+        writeFile(
+            join(pluginDir, blockAskQuestionScriptName),
+            `process.stdout.write(${JSON.stringify(denyPayload + '\n')});\n`,
+        ),
+        writeFile(
+            join(pluginDir, 'hooks.json'),
+            JSON.stringify(
+                {
+                    [agentToolServerName]: {
+                        PreToolUse: [
+                            {
+                                matcher: 'ask_question',
+                                hooks: [
+                                    {
+                                        type: 'command',
+                                        command: `${JSON.stringify(process.execPath)} ./${blockAskQuestionScriptName}`,
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                },
+                undefined,
+                4,
+            ),
+        ),
+    ]);
+}
+
+/**
+ * Readies `login`'s home before `agy` runs in it: its login settings, Agent Storm's plugin, links
+ * to the shared conversations and the user's own instructions and skills, and Agent Storm's skills.
+ * Run before each start, which picks up what changed in `~/.gemini` since.
  */
 export async function prepareAntigravityHome(login: AntigravityLogin) {
     const sharedHome = findSharedAntigravityHome();
@@ -281,6 +357,7 @@ export async function prepareAntigravityHome(login: AntigravityLogin) {
     });
     await Promise.all([
         writeLoginSettings(login),
+        writeAgentStormPlugin(login),
         ...conversationDirNames.map(async (name) => {
             const target = join(sharedHome, antigravityAppDataDirName, name);
             await mkdir(target, {
