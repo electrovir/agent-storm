@@ -46,6 +46,25 @@ export const botAiShape = defineShape({
 export type BotAi = typeof botAiShape.runtimeType;
 
 /**
+ * Runtime check for {@link BotModel}.
+ *
+ * @category Internal
+ */
+export const botModelShape = defineShape({
+    /** Shown beside the model's picker in the Bots tab. The model's name when unset. */
+    label: nullableShape(''),
+    /** The model to use until the user picks another one for it in the Bots tab. */
+    ai: botAiShape,
+});
+
+/**
+ * One of a bot's named models, which the Bots tab lets the user replace and pick a login for.
+ *
+ * @category Main
+ */
+export type BotModel = typeof botModelShape.runtimeType;
+
+/**
  * Same as spreading `override` over `base`, except that an unset or empty field in `override` keeps
  * `base`'s.
  *

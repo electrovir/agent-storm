@@ -38,7 +38,7 @@ import {
  *
  * @category Main
  */
-export type AgentStormClient = Readonly<{
+export type AgentStormClient<ModelName extends string = string> = Readonly<{
     /** False when the bot runs from the bare CLI or a deployment. */
     isInAgentStorm: boolean;
     /**
@@ -58,14 +58,14 @@ export type AgentStormClient = Readonly<{
     ): Promise<string | undefined>;
     /**
      * Starts a thread in Agent Storm's sidebar for the user to pick up, without waiting for it.
-     * Runs on the bot's model unless `ai` is set, and counts toward the bot's `maxSpendPerDayUsd`.
-     * `threadId` is `undefined` outside Agent Storm, and when that limit kept the thread from
-     * starting. Agent Storm keeps `env` in memory and never saves it with the thread, so it can
-     * hold secrets. After Agent Storm restarts, the thread runs without it.
+     * Runs on the bot's model that `modelName` names, else its first, and counts toward the bot's
+     * `maxSpendPerDayUsd`. `threadId` is `undefined` outside Agent Storm, and when that limit kept
+     * the thread from starting. Agent Storm keeps `env` in memory and never saves it with the
+     * thread, so it can hold secrets. After Agent Storm restarts, the thread runs without it.
      */
     startThread(
         params: Readonly<
-            BotExecute &
+            BotExecute<ModelName> &
                 PartialWithUndefined<{
                     title: string;
                     /** Starts the thread in a new worktree of the repo. */
@@ -88,6 +88,26 @@ export type AgentStormClient = Readonly<{
         params: Readonly<{
             threadId: string;
             text: string;
+        }>,
+    ): Promise<void>;
+    /**
+     * Reads a thread this bot started, in this run or an earlier one, such as to archive the ones
+     * nobody has touched in a while. Throws for any other thread. `undefined` once the thread is
+     * archived, and outside Agent Storm.
+     */
+    readThread(
+        params: Readonly<{
+            threadId: string;
+        }>,
+    ): Promise<Readonly<NonNullable<BotCallResponse<'readThread'>['thread']>> | undefined>;
+    /**
+     * Archives a thread this bot started, in this run or an earlier one, the same as archiving it
+     * from the sidebar but leaving its folder. Throws for any other thread. Does nothing for a
+     * thread that is already archived, and outside Agent Storm.
+     */
+    archiveThread(
+        params: Readonly<{
+            threadId: string;
         }>,
     ): Promise<void>;
     /**
@@ -129,6 +149,8 @@ export type BotHost = Omit<AgentStormClient, 'startThread' | 'sendToThread'> &
             params: Parameters<AgentStormClient['startThread']>[0] &
                 Readonly<{
                     ai: BotAi;
+                    /** The name of the bot's model that `ai` is. */
+                    modelName: string;
                     env: Readonly<Record<string, string>>;
                 }>,
         ): ReturnType<AgentStormClient['startThread']>;
@@ -150,6 +172,8 @@ export type BotHost = Omit<AgentStormClient, 'startThread' | 'sendToThread'> &
             params: Readonly<{
                 execute: BotExecute;
                 ai: BotAi;
+                /** The name of the bot's model that `ai` is. */
+                modelName: string;
                 env: Readonly<Record<string, string>>;
             }>,
         ): Promise<EndedBotAiRunStatus>;
@@ -290,6 +314,7 @@ export function createConnectedHost({
                     provider: execute.ai.provider,
                 }),
                 ai: execute.ai,
+                modelName: execute.modelName,
                 title,
                 isInWorktree: !!isInWorktree,
                 cwd: execute.cwd,
@@ -306,6 +331,20 @@ export function createConnectedHost({
             await callAgentStorm('sendToThread', {
                 threadId,
                 text,
+            });
+        },
+        async readThread({threadId}) {
+            return (
+                (
+                    await callAgentStorm('readThread', {
+                        threadId,
+                    })
+                ).thread || undefined
+            );
+        },
+        async archiveThread({threadId}) {
+            await callAgentStorm('archiveThread', {
+                threadId,
             });
         },
         async reportDefinition(entry) {
@@ -338,7 +377,7 @@ export function createConnectedHost({
                 line,
             });
         },
-        async runAi({execute, ai, env}) {
+        async runAi({execute, ai, modelName, env}) {
             const {threadId} = await callAgentStorm('startAi', {
                 text: createAiText({
                     execute,
@@ -347,6 +386,7 @@ export function createConnectedHost({
                 lane: execute.lane,
                 threadKey: execute.threadKey,
                 ai,
+                modelName,
                 env: {
                     ...env,
                 },
@@ -531,7 +571,13 @@ export function createStandaloneHost({
     const threadStarters: Readonly<
         Record<
             StandaloneThread,
-            (execute: Parameters<BotHost['startThread']>[0]) => MaybePromise<{
+            (
+                execute: BotExecute &
+                    Readonly<{
+                        ai: BotAi;
+                        env: Readonly<Record<string, string>>;
+                    }>,
+            ) => MaybePromise<{
                 threadId: undefined;
             }>
         >
@@ -573,6 +619,12 @@ export function createStandaloneHost({
                 ai,
                 env,
             });
+        },
+        readThread() {
+            return Promise.resolve(undefined);
+        },
+        archiveThread() {
+            return Promise.resolve();
         },
         async createWorktree({name}) {
             assert.matches(

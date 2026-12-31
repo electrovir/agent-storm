@@ -338,10 +338,14 @@ export default defineBot({
     interval: {
         minutes: 5,
     },
-    ai: {
-        provider: BotAiProvider.Codex,
-        model: 'gpt-6.2-sol',
-        effort: BotAiEffort.Max,
+    models: {
+        main: {
+            ai: {
+                provider: BotAiProvider.Codex,
+                model: 'gpt-6.2-sol',
+                effort: BotAiEffort.Max,
+            },
+        },
     },
     isAvailable({agentStormCheckoutPath}) {
         return !!agentStormCheckoutPath;

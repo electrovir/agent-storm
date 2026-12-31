@@ -1,5 +1,6 @@
 import {BotAiProvider} from '@agent-storm/bot/src/bot-ai.js';
 import {
+    botCalls,
     botRunFileShape,
     BotRunResult,
     type BotCallName,
@@ -18,6 +19,10 @@ import {
     type PluginServerExportsKey,
 } from '@agent-storm/common';
 import {type PluginServerHost} from '@agent-storm/core/server';
+import {
+    usageExportsKey,
+    type UsageServerExports,
+} from '@agent-storm/plugin-usage/src/usage-exports.js';
 import {assert, assertWrap} from '@augment-vir/assert';
 import {
     awaitedBlockingMap,
@@ -25,6 +30,7 @@ import {
     createArray,
     DeferredPromise,
     HttpStatus,
+    selectFrom,
     wrapPromiseInTimeout,
     type PartialWithUndefined,
 } from '@augment-vir/common';
@@ -34,9 +40,10 @@ import {mkdtempSync, rmSync} from 'node:fs';
 import {chmod, mkdir, readFile, realpath, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
-import {parseJsonWithShape} from 'object-shape-tester';
+import {assertWrapValidShape, parseJsonWithShape} from 'object-shape-tester';
 import {BotInstallAction, BotRunStatus, BotState, BotUpdateStep} from '../bots-api.js';
 import {BotsNotificationName, botsNotificationTypes} from '../notification-types.js';
+import {spendBreachMessages} from '../util/bot-reports.js';
 
 /** The data folder is read when the modules load, so it's set before they're imported. */
 const testDir = mkdtempSync(join(tmpdir(), 'agent-storm-bots-server-'));
@@ -107,6 +114,21 @@ async function createBotRepo(folder: string) {
             return {
                 name,
                 description: '',
+                models:
+                    name === aiBot
+                        ? [
+                              'replies',
+                              'worktrees',
+                          ].map((modelName) => {
+                              return {
+                                  name: modelName,
+                                  ai: {
+                                      provider: BotAiProvider.Claude,
+                                      model: modelName,
+                                  },
+                              };
+                          })
+                        : undefined,
             };
         }),
     });
@@ -154,10 +176,13 @@ async function startTestServer(
     {
         buildReady = Promise.resolve(),
         storedBots,
+        costUsd,
     }: PartialWithUndefined<{
         buildReady: Promise<void>;
         /** The `bots.json` the server starts with. */
         storedBots: unknown;
+        /** What the fake Usage plugin reports for any bot's 24-hour thread cost. */
+        costUsd: number;
     }> = {},
 ) {
     const dir = join(testDir, name);
@@ -175,6 +200,8 @@ async function startTestServer(
     const typedCommands: string[] = [];
     const shells: FolderSessions[PaneKind.Shell] = [];
     const threadStatuses = new Map<string, ThreadStatus>();
+    const threadOwners = new Map<string, string>();
+    const startedThreads: Parameters<BuildServerExports['startPluginThread']>[0][] = [];
     const buildOwner = {
         isRegistered: false,
     };
@@ -248,10 +275,13 @@ async function startTestServer(
                 buildOwner.isRegistered = false;
             };
         },
-        startPluginThread({origin, threadId}) {
+        startPluginThread(params) {
             assert.isTrue(buildOwner.isRegistered);
+            const {origin, threadId, ownerId} = params;
             const id = assertWrap.isDefined(threadId);
+            startedThreads.push(params);
             threadStatuses.set(id, ThreadStatus.Running);
+            threadOwners.set(id, ownerId);
             return Promise.resolve({
                 id,
                 status: ThreadStatus.Running,
@@ -278,12 +308,43 @@ async function startTestServer(
             events.push(`archived ${threadId}`);
             return Promise.resolve();
         },
+        readOwnedPluginThread({threadId, ownerId}) {
+            assert.strictEquals(threadOwners.get(threadId), ownerId);
+            const status = threadStatuses.get(threadId);
+            return Promise.resolve(
+                status && {
+                    id: threadId,
+                    status,
+                    origin: ThreadOrigin.User,
+                    updatedAt: 5,
+                    worktreeBranch: 'fix-login',
+                },
+            );
+        },
+        archiveOwnedPluginThread({threadId, ownerId}) {
+            assert.strictEquals(threadOwners.get(threadId), ownerId);
+            threadStatuses.delete(threadId);
+            events.push(`archived ${threadId}`);
+            return Promise.resolve();
+        },
         renamePluginThreadOwner({pluginId, from, to}) {
             assert.isFalse(buildOwner.isRegistered);
             events.push(`renamed ${pluginId} owner ${from} to ${to}`);
             return Promise.resolve();
         },
     } satisfies Partial<BuildServerExports> as Partial<BuildServerExports> as BuildServerExports;
+
+    const usage =
+        costUsd == undefined
+            ? undefined
+            : ({
+                  readThreadsCost() {
+                      return Promise.resolve({
+                          costUsd,
+                          hasUnpricedTokens: false,
+                      });
+                  },
+              } satisfies Partial<UsageServerExports> as Partial<UsageServerExports> as UsageServerExports);
 
     const server = await botsServer.start({
         emit() {},
@@ -294,8 +355,11 @@ async function startTestServer(
             if (key.pluginId === buildExportsKey.pluginId) {
                 await buildReady;
                 return build satisfies BuildServerExports as unknown as Exports;
+            } else if (key.pluginId === usageExportsKey.pluginId && usage) {
+                return usage satisfies UsageServerExports as unknown as Exports;
+            } else {
+                return undefined;
             }
-            return undefined;
         },
         setStartupStatus() {},
     });
@@ -325,9 +389,17 @@ async function startTestServer(
         dataDir,
         events,
         threadStatuses,
+        startedThreads,
         notifications,
         typedCommands,
         readRepo,
+        async readBot(botName: string) {
+            const botId = createBotId({
+                repoKey: repoPath,
+                name: botName,
+            });
+            return assertWrap.isDefined((await readRepo()).bots.find((bot) => bot.botId === botId));
+        },
         async readUpdatedVersion() {
             return await readFile(join((await readRepo()).checkout, 'version.txt'), 'utf8');
         },
@@ -984,6 +1056,312 @@ describe('failing bots', () => {
 
             await turnOn();
             assert.isTrue(await finishRun(BotRunResult.Failed));
+        } finally {
+            await test.server.stop?.();
+        }
+    });
+});
+
+describe('spend limit bypass', () => {
+    it('reports 24-hour spend and allows AI runs while bypassed until expiry', async () => {
+        const test = await startTestServer('spend-bypass', {
+            costUsd: 513.46,
+        });
+        const botId = test.toBotId(aiBot);
+        try {
+            await test.server.calls.updateBotSettings({
+                botId,
+                settings: {
+                    ...(await test.readBot(aiBot)).settings,
+                    limits: {
+                        maxSpendPerDayUsd: 500,
+                        maxAiRunDuration: undefined,
+                    },
+                },
+                env: undefined,
+            });
+            assert.strictEquals(
+                (await test.readBot(aiBot)).spendBreach,
+                spendBreachMessages.overLimit({
+                    costUsd: 513.46,
+                    maxSpendPerDayUsd: 500,
+                }),
+            );
+
+            const callAgentStorm = await test.startRun(aiBot);
+            const blockedResponse = await callAgentStorm('startAi', {
+                ai: {
+                    provider: BotAiProvider.Claude,
+                    model: '',
+                },
+                text: 'First try',
+                env: {},
+            });
+            assert.isUndefined(
+                assertWrapValidShape(await blockedResponse.json(), botCalls.startAi.responseShape)
+                    .threadId,
+            );
+
+            await test.server.calls.updateBotSettings({
+                botId,
+                settings: {
+                    ...(await test.readBot(aiBot)).settings,
+                    spendLimitBypassUntil: Date.now() + 60_000,
+                },
+                env: undefined,
+            });
+            const bypassedResponse = await callAgentStorm('startAi', {
+                ai: {
+                    provider: BotAiProvider.Claude,
+                    model: '',
+                },
+                text: 'Bypassed try',
+                env: {},
+            });
+            assert.isDefined(
+                assertWrapValidShape(await bypassedResponse.json(), botCalls.startAi.responseShape)
+                    .threadId,
+            );
+
+            await test.server.calls.updateBotSettings({
+                botId,
+                settings: {
+                    ...(await test.readBot(aiBot)).settings,
+                    spendLimitBypassUntil: Date.now() - 1,
+                },
+                env: undefined,
+            });
+            const expiredResponse = await callAgentStorm('startAi', {
+                ai: {
+                    provider: BotAiProvider.Claude,
+                    model: '',
+                },
+                text: 'Expired bypass try',
+                env: {},
+            });
+            assert.isUndefined(
+                assertWrapValidShape(await expiredResponse.json(), botCalls.startAi.responseShape)
+                    .threadId,
+            );
+        } finally {
+            await test.server.stop?.();
+        }
+    });
+});
+
+describe('bot threads', () => {
+    it('reads and archives only the threads the bot started', async () => {
+        const test = await startTestServer('owned-threads');
+        async function startThread(callAgentStorm: Awaited<ReturnType<typeof test.startRun>>) {
+            const response = await callAgentStorm('startThread', {
+                text: 'Fix the login page.',
+                ai: {
+                    provider: BotAiProvider.Claude,
+                    model: '',
+                },
+                isInWorktree: false,
+            });
+            return assertWrap.isDefined(
+                assertWrapValidShape(await response.json(), botCalls.startThread.responseShape)
+                    .threadId,
+            );
+        }
+        try {
+            const callAiBot = await test.startRun(aiBot);
+            const ownThreadId = await startThread(callAiBot);
+            const otherThreadId = await startThread(await test.startRun(otherBot));
+
+            const ownThread = await callAiBot('readThread', {
+                threadId: ownThreadId,
+            });
+            assert.deepEquals(await ownThread.json(), {
+                thread: {
+                    latestActivityAt: 5,
+                    isTurnGoing: true,
+                    hasOwnWorktree: true,
+                },
+            });
+            assert.deepEquals(
+                [
+                    await callAiBot('readThread', {
+                        threadId: otherThreadId,
+                    }),
+                    await callAiBot('archiveThread', {
+                        threadId: otherThreadId,
+                    }),
+                ].map(({ok}) => ok),
+                [
+                    false,
+                    false,
+                ],
+            );
+
+            assert.isTrue(
+                (
+                    await callAiBot('archiveThread', {
+                        threadId: ownThreadId,
+                    })
+                ).ok,
+            );
+            assert.deepEquals(test.events, [
+                `archived ${ownThreadId}`,
+            ]);
+        } finally {
+            await test.server.stop?.();
+        }
+    });
+});
+
+describe('bot models', () => {
+    it("moves saved settings into the first model and starts each thread on its model's settings", async () => {
+        const test = await startTestServer('bot-models');
+        const botId = test.toBotId(aiBot);
+        const repliesAi = {
+            provider: BotAiProvider.Claude,
+            model: 'saved-model',
+        };
+        try {
+            await test.server.calls.updateBotSettings({
+                botId,
+                settings: {
+                    ...(await test.readBot(aiBot)).settings,
+                    ai: repliesAi,
+                    authMethodId: 'replies-auth',
+                },
+                env: undefined,
+            });
+            await test.server.calls.refresh({});
+            const migrated = (await test.readBot(aiBot)).settings;
+            assert.deepEquals(
+                selectFrom(migrated, {
+                    ai: true,
+                    authMethodId: true,
+                    models: true,
+                }),
+                {
+                    models: {
+                        replies: {
+                            ai: repliesAi,
+                            authMethodId: 'replies-auth',
+                        },
+                    },
+                },
+            );
+            await test.server.calls.updateBotSettings({
+                botId,
+                settings: {
+                    ...migrated,
+                    models: {
+                        ...migrated.models,
+                        worktrees: {
+                            authMethodId: 'worktrees-auth',
+                        },
+                    },
+                },
+                env: undefined,
+            });
+
+            const callAgentStorm = await test.startRun(aiBot);
+            const runFilePath = assertWrap.isDefined(
+                test.typedCommands.at(-1)?.match(/--agent-storm-run '?([^' ]+)/)?.[1],
+            );
+            assert.deepEquals(
+                selectFrom(
+                    parseJsonWithShape(await readFile(runFilePath, 'utf8'), botRunFileShape),
+                    {
+                        ai: true,
+                        models: true,
+                    },
+                ),
+                {
+                    ai: repliesAi,
+                    models: {
+                        replies: repliesAi,
+                    },
+                },
+            );
+            await awaitedForEach(
+                [
+                    'worktrees',
+                    undefined,
+                ],
+                async (modelName) => {
+                    await callAgentStorm('startThread', {
+                        text: 'Fix the login page.',
+                        ai: repliesAi,
+                        modelName,
+                        isInWorktree: false,
+                    });
+                },
+            );
+            assert.deepEquals(
+                test.startedThreads.map(({authMethodId}) => authMethodId),
+                [
+                    'worktrees-auth',
+                    'replies-auth',
+                ],
+            );
+        } finally {
+            await test.server.stop?.();
+        }
+    });
+    it('starts a new lane thread when the model has another login', async () => {
+        const test = await startTestServer('bot-model-lane-logins');
+        try {
+            await test.server.calls.updateBotSettings({
+                botId: test.toBotId(aiBot),
+                settings: {
+                    ...(await test.readBot(aiBot)).settings,
+                    models: {
+                        replies: {
+                            authMethodId: 'replies-auth',
+                        },
+                        worktrees: {
+                            authMethodId: 'worktrees-auth',
+                        },
+                    },
+                },
+                env: undefined,
+            });
+            const callAgentStorm = await test.startRun(aiBot);
+            const threadIds = await awaitedBlockingMap(
+                [
+                    'replies',
+                    'worktrees',
+                ],
+                async (modelName) => {
+                    const response = await callAgentStorm('startAi', {
+                        text: 'scan',
+                        ai: {
+                            provider: BotAiProvider.Claude,
+                            model: 'model',
+                        },
+                        env: {},
+                        lane: 'scan',
+                        modelName,
+                    });
+                    const threadId = assertWrap.isString(
+                        assertWrapValidShape(await response.json(), botCalls.startAi.responseShape)
+                            .threadId,
+                    );
+                    test.threadStatuses.set(threadId, ThreadStatus.Idle);
+                    return threadId;
+                },
+            );
+
+            assert.deepEquals(
+                {
+                    threadCount: new Set(threadIds).size,
+                    authMethodIds: test.startedThreads.map(({authMethodId}) => authMethodId),
+                },
+                {
+                    threadCount: 2,
+                    authMethodIds: [
+                        'replies-auth',
+                        'worktrees-auth',
+                    ],
+                },
+            );
         } finally {
             await test.server.stop?.();
         }

@@ -1,4 +1,4 @@
-import {BotAiProvider, mergeBotAi} from '@agent-storm/bot/src/bot-ai.js';
+import {mergeBotAi} from '@agent-storm/bot/src/bot-ai.js';
 import {AiProvider, ThreadOrigin} from '@agent-storm/common';
 import {
     createSettingsTarget,
@@ -37,6 +37,7 @@ import {
 import {
     BotState,
     type BotInfo,
+    type BotModelSettings,
     type BotQuestion,
     type BotRepo,
     type BotRun,
@@ -45,6 +46,11 @@ import {
 import {botEfforts, botProviders, buildEfforts, buildProviders} from '../../util/bot-ai-build.js';
 import {findMissingBotArgs, setBotArgValue} from '../../util/bot-args.js';
 import {dedupeSpendLimitReports} from '../../util/bot-reports.js';
+import {
+    findEndOfDayTimestamp,
+    isSpendLimitBypassed,
+    readMaxSpendPerDayUsd,
+} from '../../util/bot-spend-limit.js';
 import {botsClient} from '../../util/bots-client.js';
 import {createBusyAction} from '../../util/busy-action.js';
 import {createBotArgFields} from './bot-settings-fields.js';
@@ -127,13 +133,15 @@ export const VirBotsBotView = defineAppElement<{
         }
 
         .question,
+        .spend-limit,
         .run {
             display: flex;
             flex-direction: column;
             gap: 6px;
         }
 
-        .question {
+        .question,
+        .spend-limit {
             padding: 8px;
             border-radius: 4px;
             background-color: ${viraThemeByKeys.yellow['behind-fg']['small-body'].background.value};
@@ -230,31 +238,6 @@ export const VirBotsBotView = defineAppElement<{
             updateState,
         });
 
-        /** The bot's own model when its settings don't override it. */
-        const ai = mergeBotAi(
-            inputs.bot.defaultAi || {
-                provider: BotAiProvider.Claude,
-                model: '',
-                effort: undefined,
-            },
-            inputs.bot.settings.ai || undefined,
-        );
-        const provider = buildProviders[ai.provider];
-        const authCandidateIds = mapEnumToObject(AiProvider, (candidateProvider) => {
-            return listAuthMethodCandidates({
-                defaults: readAuthDefaults(
-                    (
-                        inputs.context.folderData.value.live ||
-                        inputs.context.folderData.value.snapshot
-                    )?.settings,
-                ),
-                folder: inputs.repo.repoPath,
-                provider: candidateProvider,
-                threadAuthMethodId: inputs.bot.settings.authMethodId || undefined,
-                origin: ThreadOrigin.Bot,
-            });
-        });
-
         const missingArgs = findMissingBotArgs({
             args: inputs.bot.args,
             argValues: inputs.bot.settings.argValues,
@@ -275,6 +258,28 @@ export const VirBotsBotView = defineAppElement<{
             inputs.bot.state === BotState.Running ||
             !!missingArgs.length;
 
+        const maxSpendPerDayUsd = readMaxSpendPerDayUsd({
+            overrides: inputs.bot.settings.limits,
+            defaults: inputs.bot.defaultLimits,
+        });
+        const spendLimitBypassUntil = inputs.bot.settings.spendLimitBypassUntil ?? undefined;
+        const isSpendBypassActive =
+            maxSpendPerDayUsd != undefined &&
+            isSpendLimitBypassed({
+                bypassUntil: spendLimitBypassUntil,
+                now: Date.now(),
+            });
+
+        function formatTimestamp(timestamp: number) {
+            return formatLocalTime(timestamp, {
+                month: 'short',
+                day: 'numeric',
+                hour: 'numeric',
+                minute: '2-digit',
+                hourCycle: inputs.context.hourCycle,
+            });
+        }
+
         async function saveSettings(change: Readonly<Partial<BotSettings>>) {
             await act(async () => {
                 await botsClient.call('updateBotSettings', {
@@ -292,6 +297,141 @@ export const VirBotsBotView = defineAppElement<{
                 }
             });
         }
+
+        async function saveModelSettings(
+            modelName: string,
+            change: Readonly<Partial<BotModelSettings>>,
+        ) {
+            const models = host.instanceInputs.bot.settings.models;
+            await saveSettings({
+                models: {
+                    ...models,
+                    [modelName]: {
+                        ...models?.[modelName],
+                        ...change,
+                    },
+                },
+            });
+        }
+
+        function renderModel(model: Readonly<BotInfo['models'][number]>) {
+            const modelSettings = inputs.bot.settings.models?.[model.name];
+            /** The bot's own model when its settings don't override it. */
+            const ai = mergeBotAi(model.ai, modelSettings?.ai || undefined);
+            const provider = buildProviders[ai.provider];
+            const authCandidateIds = mapEnumToObject(AiProvider, (candidateProvider) => {
+                return listAuthMethodCandidates({
+                    defaults: readAuthDefaults(
+                        (
+                            inputs.context.folderData.value.live ||
+                            inputs.context.folderData.value.snapshot
+                        )?.settings,
+                    ),
+                    folder: inputs.repo.repoPath,
+                    provider: candidateProvider,
+                    threadAuthMethodId: modelSettings?.authMethodId || undefined,
+                    origin: ThreadOrigin.Bot,
+                });
+            });
+            return html`
+                ${inputs.bot.models.length > 1
+                    ? html`
+                          <span class="faint">${model.label || model.name}</span>
+                      `
+                    : nothing}
+                <${VirAiChatModelPicker.assign({
+                    provider,
+                    customProviderId: undefined,
+                    model: ai.model,
+                    effort: ai.effort ? buildEfforts[ai.effort] : undefined,
+                    speedTier: modelSettings?.speedTier || undefined,
+                    isUltracodeEnabled: !!modelSettings?.isUltracodeEnabled,
+                    authCandidateIds,
+                    authScope: AuthScope.Bots,
+                    checksSpeedTier: true,
+                    threadId: inputs.bot.aiThreadIds[0],
+                    isDisabled: state.isBusy,
+                })}
+                    ${listen(VirAiChatModelPicker.events.modelChange, async (event) => {
+                        await saveModelSettings(model.name, {
+                            ai: {
+                                provider: botProviders[event.detail.provider],
+                                model: event.detail.model,
+                                effort: event.detail.effort
+                                    ? botEfforts[event.detail.effort]
+                                    : undefined,
+                            },
+                            speedTier: event.detail.speedTier,
+                            isUltracodeEnabled: event.detail.isUltracodeEnabled,
+                        });
+                    })}
+                ></${VirAiChatModelPicker}>
+                ${modelSettings?.ai
+                    ? html`
+                          <${ViraButton.assign({
+                              icon: LucideRotateCcwIcon,
+                              buttonSize: ViraSize.Small,
+                              buttonEmphasis: ViraEmphasis.Subtle,
+                              color: ViraColorVariant.Neutral,
+                              isDisabled: state.isBusy,
+                          })}
+                              ${tooltip("Use the bot's own model")}
+                              ${listen('click', async () => {
+                                  if (host.instanceState.isBusy) {
+                                      return;
+                                  }
+                                  await saveModelSettings(model.name, {
+                                      ai: undefined,
+                                      speedTier: undefined,
+                                      isUltracodeEnabled: false,
+                                  });
+                              })}
+                          ></${ViraButton}>
+                      `
+                    : nothing}
+                <${VirAiChatAuthPicker.assign({
+                    provider,
+                    customProviderId: undefined,
+                    candidateIds: authCandidateIds[provider],
+                    authScope: AuthScope.Bots,
+                    isDisabled: state.isBusy,
+                    showsPlanUsage: true,
+                    hourCycle: inputs.context.hourCycle,
+                    unsetLabel: 'Use default',
+                })}
+                    ${listen(VirAiChatAuthPicker.events.authMethodChange, async (event) => {
+                        await saveModelSettings(model.name, {
+                            authMethodId: event.detail,
+                        });
+                    })}
+                    ${listen(VirAiChatAuthPicker.events.authMethodUnset, async () => {
+                        await saveModelSettings(model.name, {
+                            authMethodId: undefined,
+                        });
+                    })}
+                ></${VirAiChatAuthPicker}>
+            `;
+        }
+
+        const settingsButton = html`
+            <${ViraButton.assign({
+                icon: settingsIcon,
+                buttonEmphasis: ViraEmphasis.Subtle,
+                color: ViraColorVariant.Neutral,
+            })}
+                ${tooltip('Settings')}
+                ${listen('click', () => {
+                    inputs.context.openSettings(
+                        createSettingsTarget({
+                            section: botsSettingsSection,
+                            details: {
+                                botId: inputs.bot.botId,
+                            },
+                        }),
+                    );
+                })}
+            ></${ViraButton}>
+        `;
 
         async function answer(questionId: string, answerText: string | undefined) {
             await act(async () => {
@@ -413,96 +553,17 @@ export const VirBotsBotView = defineAppElement<{
                         })}
                     ></${ViraButton}>
                 </div>
-                <div class="ai">
-                    <${VirAiChatModelPicker.assign({
-                        provider,
-                        customProviderId: undefined,
-                        model: ai.model,
-                        effort: ai.effort ? buildEfforts[ai.effort] : undefined,
-                        speedTier: inputs.bot.settings.speedTier || undefined,
-                        isUltracodeEnabled: !!inputs.bot.settings.isUltracodeEnabled,
-                        authCandidateIds,
-                        authScope: AuthScope.Bots,
-                        checksSpeedTier: true,
-                        threadId: inputs.bot.aiThreadIds[0],
-                        isDisabled: state.isBusy,
-                    })}
-                        ${listen(VirAiChatModelPicker.events.modelChange, async (event) => {
-                            await saveSettings({
-                                ai: {
-                                    provider: botProviders[event.detail.provider],
-                                    model: event.detail.model,
-                                    effort: event.detail.effort
-                                        ? botEfforts[event.detail.effort]
-                                        : undefined,
-                                },
-                                speedTier: event.detail.speedTier,
-                                isUltracodeEnabled: event.detail.isUltracodeEnabled,
-                            });
-                        })}
-                    ></${VirAiChatModelPicker}>
-                    ${inputs.bot.settings.ai
-                        ? html`
-                              <${ViraButton.assign({
-                                  icon: LucideRotateCcwIcon,
-                                  buttonSize: ViraSize.Small,
-                                  buttonEmphasis: ViraEmphasis.Subtle,
-                                  color: ViraColorVariant.Neutral,
-                                  isDisabled: state.isBusy,
-                              })}
-                                  ${tooltip("Use the bot's own model")}
-                                  ${listen('click', async () => {
-                                      if (host.instanceState.isBusy) {
-                                          return;
-                                      }
-                                      await saveSettings({
-                                          ai: undefined,
-                                          speedTier: undefined,
-                                          isUltracodeEnabled: false,
-                                      });
-                                  })}
-                              ></${ViraButton}>
-                          `
-                        : nothing}
-                    <${VirAiChatAuthPicker.assign({
-                        provider,
-                        customProviderId: undefined,
-                        candidateIds: authCandidateIds[provider],
-                        authScope: AuthScope.Bots,
-                        isDisabled: state.isBusy,
-                        showsPlanUsage: true,
-                        hourCycle: inputs.context.hourCycle,
-                        unsetLabel: 'Use default',
-                    })}
-                        ${listen(VirAiChatAuthPicker.events.authMethodChange, async (event) => {
-                            await saveSettings({
-                                authMethodId: event.detail,
-                            });
-                        })}
-                        ${listen(VirAiChatAuthPicker.events.authMethodUnset, async () => {
-                            await saveSettings({
-                                authMethodId: undefined,
-                            });
-                        })}
-                    ></${VirAiChatAuthPicker}>
-                    <${ViraButton.assign({
-                        icon: settingsIcon,
-                        buttonEmphasis: ViraEmphasis.Subtle,
-                        color: ViraColorVariant.Neutral,
-                    })}
-                        ${tooltip('Settings')}
-                        ${listen('click', () => {
-                            inputs.context.openSettings(
-                                createSettingsTarget({
-                                    section: botsSettingsSection,
-                                    details: {
-                                        botId: inputs.bot.botId,
-                                    },
-                                }),
-                            );
-                        })}
-                    ></${ViraButton}>
-                </div>
+                ${inputs.bot.models.length
+                    ? inputs.bot.models.map((model, index) => {
+                          return html`
+                              <div class="ai">
+                                  ${renderModel(model)} ${index ? nothing : settingsButton}
+                              </div>
+                          `;
+                      })
+                    : html`
+                          <div class="ai">${settingsButton}</div>
+                      `}
                 ${state.error
                     ? html`
                           <div class="error">${state.error}</div>
@@ -575,6 +636,55 @@ export const VirBotsBotView = defineAppElement<{
                         </div>
                     `;
                 })}
+                ${isSpendBypassActive && spendLimitBypassUntil != undefined
+                    ? html`
+                          <div class="spend-limit">
+                              <div>
+                                  Daily spend limit bypassed until
+                                  ${formatTimestamp(spendLimitBypassUntil)}.
+                              </div>
+                              <div class="actions">
+                                  <${ViraButton.assign({
+                                      text: 'Restore spend limit',
+                                      buttonSize: ViraSize.Small,
+                                      buttonEmphasis: ViraEmphasis.Subtle,
+                                      isDisabled: state.isBusy,
+                                  })}
+                                      ${listen('click', async () => {
+                                          if (host.instanceState.isBusy) {
+                                              return;
+                                          }
+                                          await saveSettings({
+                                              spendLimitBypassUntil: undefined,
+                                          });
+                                      })}
+                                  ></${ViraButton}>
+                              </div>
+                          </div>
+                      `
+                    : inputs.bot.spendBreach
+                      ? html`
+                            <div class="spend-limit">
+                                <div>${inputs.bot.spendBreach}</div>
+                                <div class="actions">
+                                    <${ViraButton.assign({
+                                        text: 'Bypass spend limit for today',
+                                        buttonSize: ViraSize.Small,
+                                        isDisabled: state.isBusy,
+                                    })}
+                                        ${listen('click', async () => {
+                                            if (host.instanceState.isBusy) {
+                                                return;
+                                            }
+                                            await saveSettings({
+                                                spendLimitBypassUntil: findEndOfDayTimestamp(),
+                                            });
+                                        })}
+                                    ></${ViraButton}>
+                                </div>
+                            </div>
+                        `
+                      : nothing}
                 <h3>Runs</h3>
                 <div class="runs">
                     ${state.runs.length
@@ -589,13 +699,7 @@ export const VirBotsBotView = defineAppElement<{
                                                 `
                                               : nothing}
                                           <span class="faint">
-                                              ${formatLocalTime(run.startedAt, {
-                                                  month: 'short',
-                                                  day: 'numeric',
-                                                  hour: 'numeric',
-                                                  minute: '2-digit',
-                                                  hourCycle: inputs.context.hourCycle,
-                                              })}
+                                              ${formatTimestamp(run.startedAt)}
                                           </span>
                                       </div>
                                       ${run.error

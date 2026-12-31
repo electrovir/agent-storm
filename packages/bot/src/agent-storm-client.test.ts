@@ -54,6 +54,7 @@ describe(createStandaloneHost.name, () => {
             host.startThread({
                 prompt: 'Do it.',
                 ai,
+                modelName: 'main',
                 env: {},
             }),
         );

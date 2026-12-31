@@ -20,7 +20,10 @@ import {
     type BuildServerExports,
 } from '@agent-storm/common';
 import {definePluginServer, type PluginCallHandlers} from '@agent-storm/core/server';
-import {usageExportsKey} from '@agent-storm/plugin-usage/src/usage-exports.js';
+import {
+    usageExportsKey,
+    type UsageServerExports,
+} from '@agent-storm/plugin-usage/src/usage-exports.js';
 import {assertWrap, check} from '@augment-vir/assert';
 import {
     awaitedForEach,
@@ -31,6 +34,7 @@ import {
     getObjectTypedKeys,
     getOrSetFromMap,
     log,
+    mapObject,
     omitObjectKeys,
     PromiseQueue,
     removeDuplicates,
@@ -62,6 +66,7 @@ import {BotsNotificationName, botsNotificationTypes} from '../notification-types
 import {buildEfforts, buildProviders} from '../util/bot-ai-build.js';
 import {findMissingBotArgs, toBotArgv} from '../util/bot-args.js';
 import {dedupeSpendLimitReports} from '../util/bot-reports.js';
+import {isSpendLimitBypassed} from '../util/bot-spend-limit.js';
 import {
     findLaneThread,
     listBotAiThreadIds,
@@ -85,6 +90,7 @@ import {
     isAiRunTimedOut,
     readBotLimits,
 } from './bot-limits-check.js';
+import {migrateModelSettings, readEntryModels} from './bot-model-settings.js';
 import {
     createBotsStorage,
     type BotInstallation,
@@ -405,6 +411,20 @@ export default definePluginServer({
             return settingsById.get(botId) || defaultBotSettings;
         }
 
+        /** The Bots tab's settings for the bot's model named `modelName`, else its first model. */
+        function readModelSettings({
+            botId,
+            entry,
+            modelName,
+        }: Readonly<{
+            botId: string;
+            entry: KnownBot['entry'];
+            modelName: string | undefined;
+        }>) {
+            const name = modelName || readEntryModels(entry)[0]?.name;
+            return name ? readSettings(botId).models?.[name] : undefined;
+        }
+
         function readLimits(run: Readonly<ActiveRun>) {
             return readBotLimits({
                 overrides: readSettings(run.botId).limits,
@@ -412,22 +432,20 @@ export default definePluginServer({
             });
         }
 
-        /** Why the bot's spend limit keeps it from running more AI, if it does. */
-        async function findSpendLimitBreach(run: Readonly<ActiveRun>) {
-            const maxSpendPerDayUsd = readLimits(run).maxSpendPerDayUsd;
-            if (maxSpendPerDayUsd == undefined) {
-                return undefined;
-            }
-            const usage = await waitForPlugin(usageExportsKey);
-            const cost = await usage?.readThreadsCost({
+        async function readBotCostLast24h({
+            botId,
+            usage,
+        }: Readonly<{
+            botId: string;
+            usage: UsageServerExports | undefined;
+        }>) {
+            return await usage?.readThreadsCost({
                 threadIds: [
                     ...listBotAiThreadIds({
                         threads: state.aiThreads,
-                        botId: run.botId,
+                        botId,
                     }),
-                    ...(state.runs.get(run.botId) || []).flatMap(
-                        (stored) => stored.startedThreadIds,
-                    ),
+                    ...(state.runs.get(botId) || []).flatMap((stored) => stored.startedThreadIds),
                 ],
                 since:
                     Date.now() -
@@ -440,10 +458,32 @@ export default definePluginServer({
                         },
                     ).milliseconds,
             });
-            return findSpendBreach({
+        }
+
+        /** Why the bot's spend limit keeps it from running more AI, if it does. */
+        async function findSpendLimitBreach(run: Readonly<ActiveRun>) {
+            const maxSpendPerDayUsd = readLimits(run).maxSpendPerDayUsd;
+            if (
+                maxSpendPerDayUsd == undefined ||
+                isSpendLimitBypassed({
+                    bypassUntil: readSettings(run.botId).spendLimitBypassUntil,
+                    now: Date.now(),
+                })
+            ) {
+                return undefined;
+            }
+            const cost = await readBotCostLast24h({
+                botId: run.botId,
+                usage: await waitForPlugin(usageExportsKey),
+            });
+            const breach = findSpendBreach({
                 maxSpendPerDayUsd,
                 cost,
             });
+            if (breach) {
+                emitStateChanged();
+            }
+            return breach;
         }
 
         const botEnvsBySnapshot = new WeakMap<
@@ -645,17 +685,40 @@ export default definePluginServer({
             }
         }
 
-        function toBotInfo({repo, bot}: Readonly<{repo: KnownRepo; bot: KnownBot}>) {
+        async function toBotInfo({
+            repo,
+            bot,
+            usage,
+        }: Readonly<{
+            repo: KnownRepo;
+            bot: KnownBot;
+            usage: UsageServerExports | undefined;
+        }>) {
+            const settings = readSettings(bot.botId);
+            const maxSpendPerDayUsd = readBotLimits({
+                overrides: settings.limits,
+                defaults: bot.entry.limits,
+            }).maxSpendPerDayUsd;
+            const spendBreach =
+                maxSpendPerDayUsd == undefined
+                    ? undefined
+                    : findSpendBreach({
+                          maxSpendPerDayUsd,
+                          cost: await readBotCostLast24h({
+                              botId: bot.botId,
+                              usage,
+                          }),
+                      });
             return {
                 botId: bot.botId,
                 name: bot.entry.name,
                 description: bot.entry.description,
                 defaultInterval: bot.entry.interval || undefined,
-                defaultAi: bot.entry.ai || undefined,
+                models: readEntryModels(bot.entry),
                 defaultLimits: bot.entry.limits || undefined,
                 loadError: bot.entry.error || undefined,
                 args: bot.entry.args,
-                settings: readSettings(bot.botId),
+                settings,
                 env: readBotEnv(bot.botId),
                 state: findBotState(bot),
                 nextRunAt: findNextRunAt({
@@ -668,6 +731,7 @@ export default definePluginServer({
                     threads: state.aiThreads,
                     botId: bot.botId,
                 }),
+                spendBreach,
             };
         }
 
@@ -884,6 +948,42 @@ export default definePluginServer({
                 emitStateChanged();
             }
             await pruneLeftovers();
+            await migrateStoredModelSettings();
+        }
+
+        /** Moves each listed bot's settings from before bots had several models into its models. */
+        async function migrateStoredModelSettings() {
+            const entriesById = new Map(
+                state.repos.flatMap((repo) => {
+                    return repo.bots.map((bot) => {
+                        return [
+                            bot.botId,
+                            bot.entry,
+                        ] as const;
+                    });
+                }),
+            );
+            const bots = state.stored.bots.map((stored) => {
+                const entry = entriesById.get(stored.botId);
+                const settings =
+                    entry &&
+                    migrateModelSettings({
+                        settings: stored.settings,
+                        modelNames: readEntryModels(entry).map(({name}) => name),
+                    });
+                return settings && settings !== stored.settings
+                    ? {
+                          ...stored,
+                          settings,
+                      }
+                    : stored;
+            });
+            if (bots.some((stored, index) => stored !== state.stored.bots[index])) {
+                await saveStoredBots({
+                    ...state.stored,
+                    bots,
+                });
+            }
         }
 
         /**
@@ -1306,7 +1406,19 @@ export default definePluginServer({
                         url: callServer.url,
                         token: activeRun.token,
                         runId,
-                        ai: readSettings(botId).ai,
+                        ai: readModelSettings({
+                            botId,
+                            entry: bot.entry,
+                            modelName: undefined,
+                        })?.ai,
+                        models: mapObject(readSettings(botId).models || {}, (modelName, model) => {
+                            return model.ai
+                                ? {
+                                      key: modelName,
+                                      value: model.ai,
+                                  }
+                                : undefined;
+                        }),
                         env: {
                             ...readBotEnv(botId),
                             [agentStormCheckoutEnvVar]: host.readAgentStormCheckoutPath() || '',
@@ -1405,6 +1517,7 @@ export default definePluginServer({
         async function startRunThread({
             run,
             ai,
+            modelName,
             threadEnv,
             workingDirectory,
             ...params
@@ -1423,10 +1536,17 @@ export default definePluginServer({
             > & {
                 run: Readonly<ActiveRun>;
                 ai: Readonly<BotAi>;
+                /** Unset from a bot CLI too old to send it, which means the bot's first model. */
+                modelName: string | undefined;
                 threadEnv: ReturnType<typeof splitRunEnv>['threadEnv'];
             }
         >) {
             const runSettings = readSettings(run.botId);
+            const modelSettings = readModelSettings({
+                botId: run.botId,
+                entry: run.entry,
+                modelName,
+            });
             const location = await resolveThreadLocation({
                 repoPath: run.repoPath,
                 workingDirectory,
@@ -1445,9 +1565,9 @@ export default definePluginServer({
                 provider: buildProviders[ai.provider],
                 model: ai.model,
                 effort: ai.effort ? buildEfforts[ai.effort] : undefined,
-                speedTier: runSettings.speedTier || undefined,
-                isUltracodeEnabled: runSettings.isUltracodeEnabled,
-                authMethodId: runSettings.authMethodId || undefined,
+                speedTier: modelSettings?.speedTier || undefined,
+                isUltracodeEnabled: modelSettings?.isUltracodeEnabled,
+                authMethodId: modelSettings?.authMethodId || undefined,
                 runtimeMode: runSettings.runtimeMode,
                 pluginId: botsPluginId,
                 ownerId: run.botId,
@@ -1772,10 +1892,20 @@ export default definePluginServer({
                     };
                 }
                 const build = await requireBuild();
+                const modelSettings = readModelSettings({
+                    botId: run.botId,
+                    entry: run.entry,
+                    modelName: request.modelName || undefined,
+                });
                 const launchKey = createHash('sha256')
                     .update(
                         JSON.stringify({
                             provider: request.ai.provider,
+                            /**
+                             * A thread on a Claude API key ignores a later login, so a model with
+                             * another login needs its own thread.
+                             */
+                            authMethodId: modelSettings?.authMethodId || undefined,
                             cwd: request.cwd || run.checkout,
                             /**
                              * Left out when unset, so bots that don't use it keep the key, and the
@@ -1816,15 +1946,16 @@ export default definePluginServer({
                             text: request.text,
                             model: request.ai.model,
                             effort: request.ai.effort ? buildEfforts[request.ai.effort] : undefined,
-                            speedTier: runSettings.speedTier || undefined,
-                            isUltracodeEnabled: runSettings.isUltracodeEnabled,
-                            authMethodId: runSettings.authMethodId || undefined,
+                            speedTier: modelSettings?.speedTier || undefined,
+                            isUltracodeEnabled: modelSettings?.isUltracodeEnabled,
+                            authMethodId: modelSettings?.authMethodId || undefined,
                             runtimeMode: runSettings.runtimeMode,
                             isUnattended: !!request.isUnattended,
                         }))) ||
                     (await startRunThread({
                         run,
                         ai: request.ai,
+                        modelName: request.modelName || undefined,
                         origin: ThreadOrigin.Bot,
                         text: request.text,
                         isInWorktree: false,
@@ -1978,6 +2109,7 @@ export default definePluginServer({
                 const thread = await startRunThread({
                     run,
                     ai: request.ai,
+                    modelName: request.modelName || undefined,
                     origin: ThreadOrigin.User,
                     text: labelBotMessage({
                         run,
@@ -2018,6 +2150,32 @@ export default definePluginServer({
                         run,
                         text: request.text,
                     }),
+                    pluginId: botsPluginId,
+                    ownerId: run.botId,
+                });
+                return {};
+            },
+            async readThread({run, request}) {
+                const thread = await (
+                    await requireBuild()
+                ).readOwnedPluginThread({
+                    threadId: request.threadId,
+                    pluginId: botsPluginId,
+                    ownerId: run.botId,
+                });
+                return {
+                    thread: thread && {
+                        latestActivityAt: thread.updatedAt,
+                        isTurnGoing: isThreadTurnGoing[thread.status],
+                        hasOwnWorktree: !!thread.worktreeBranch,
+                    },
+                };
+            },
+            async archiveThread({run, request}) {
+                await (
+                    await requireBuild()
+                ).archiveOwnedPluginThread({
+                    threadId: request.threadId,
                     pluginId: botsPluginId,
                     ownerId: run.botId,
                 });
@@ -2089,34 +2247,40 @@ export default definePluginServer({
         }
 
         const calls: PluginCallHandlers<typeof botsApi> = {
-            readState() {
-                const repos = visibleRepos().map((repo) => {
-                    const installation = installationFor(repo);
-                    const {installedBots, pendingBots} = readRepoBotLists({
-                        repo,
-                        installed: installation.installed,
-                    });
-                    return {
-                        repoId: repo.repoId,
-                        repoPath: repo.repoPath,
-                        name: repo.name,
-                        configPath: repo.configPath,
-                        checkout: repo.checkout,
-                        isInstalled: !!installation.lastAttemptAt,
-                        isAutoUpdateEnabled: installation.isAutoUpdateEnabled,
-                        updateStep: updating.get(repo.repoPath),
-                        dismissed: installation.dismissed,
-                        needsInstall: !installation.lastAttemptAt && !pendingBots.length,
-                        pendingBots,
-                        listError: repo.listError,
-                        bots: installedBots.map((bot) => {
-                            return toBotInfo({
-                                repo,
-                                bot,
-                            });
-                        }),
-                    };
-                });
+            async readState() {
+                const usage = await waitForPlugin(usageExportsKey);
+                const repos = await Promise.all(
+                    visibleRepos().map(async (repo) => {
+                        const installation = installationFor(repo);
+                        const {installedBots, pendingBots} = readRepoBotLists({
+                            repo,
+                            installed: installation.installed,
+                        });
+                        return {
+                            repoId: repo.repoId,
+                            repoPath: repo.repoPath,
+                            name: repo.name,
+                            configPath: repo.configPath,
+                            checkout: repo.checkout,
+                            isInstalled: !!installation.lastAttemptAt,
+                            isAutoUpdateEnabled: installation.isAutoUpdateEnabled,
+                            updateStep: updating.get(repo.repoPath),
+                            dismissed: installation.dismissed,
+                            needsInstall: !installation.lastAttemptAt && !pendingBots.length,
+                            pendingBots,
+                            listError: repo.listError,
+                            bots: await Promise.all(
+                                installedBots.map(async (bot) => {
+                                    return await toBotInfo({
+                                        repo,
+                                        bot,
+                                        usage,
+                                    });
+                                }),
+                            ),
+                        };
+                    }),
+                );
                 const visibleBotIds = state.questions.length
                     ? new Set(repos.flatMap(({bots}) => bots.map(({botId}) => botId)))
                     : undefined;

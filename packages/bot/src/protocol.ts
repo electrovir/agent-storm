@@ -1,7 +1,13 @@
 import {ArgValueType} from 'cli-vir';
 import {anyDurationShape} from 'date-vir';
-import {defineShape, enumShape, nullableShape, recordShape} from 'object-shape-tester';
-import {botAiShape} from './bot-ai.js';
+import {
+    defineShape,
+    enumShape,
+    intersectShape,
+    nullableShape,
+    recordShape,
+} from 'object-shape-tester';
+import {botAiShape, botModelShape} from './bot-ai.js';
 import {botLimitsShape} from './bot-limits.js';
 
 /**
@@ -91,8 +97,18 @@ export const botRunFileShape = defineShape({
     /** Sent as a bearer token. Only valid for this run. */
     token: '',
     runId: '',
-    /** The Bots tab's model setting, which wins over the bot's own. */
+    /**
+     * The Bots tab's model for the bot's first model, for an `agent-storm-bot` too old to read
+     * `models`.
+     */
     ai: nullableShape(botAiShape),
+    /** The Bots tab's model for each of the bot's models it replaces, by the model's name. */
+    models: nullableShape(
+        recordShape({
+            keys: '',
+            values: botAiShape,
+        }),
+    ),
     /** The Bots tab's environment variables, set on the CLI's process before the bot loads. */
     env: nullableShape(environmentShape),
     /**
@@ -139,6 +155,15 @@ export const botArgShape = defineShape({
 export type BotArg = typeof botArgShape.runtimeType;
 
 /**
+ * One of a bot's models, with its name.
+ *
+ * @category Internal
+ */
+export const botListModelShape = intersectShape(botModelShape, {
+    name: '',
+});
+
+/**
  * One bot in {@link botListShape}.
  *
  * @category Internal
@@ -148,7 +173,12 @@ export const botListEntryShape = defineShape({
     description: '',
     /** Unset for a bot that only runs when started. */
     interval: nullableShape(anyDurationShape),
+    /** The bot's first model, for an Agent Storm too old to read `models`. */
     ai: nullableShape(botAiShape),
+    /** The bot's models, in order. Unset from a bot CLI too old to send them. */
+    models: nullableShape([
+        botListModelShape,
+    ]),
     limits: nullableShape(botLimitsShape),
     /** Unset from a bot CLI too old to send them. */
     args: nullableShape([
@@ -205,6 +235,11 @@ export const botCalls = {
             /** A value other than the lane's thread started with starts a new thread. */
             threadKey: nullableShape(''),
             ai: botAiShape,
+            /**
+             * Which of the bot's models `ai` is, for that model's Bots tab settings. Unset from a
+             * bot CLI too old to send it, which means the bot's first model.
+             */
+            modelName: nullableShape(''),
             env: environmentShape,
             /** The repo root when unset. */
             cwd: nullableShape(''),
@@ -272,6 +307,8 @@ export const botCalls = {
         requestShape: defineShape({
             text: '',
             ai: botAiShape,
+            /** Same as `startAi`'s. */
+            modelName: nullableShape(''),
             title: nullableShape(''),
             isInWorktree: false,
             /** The repo root when unset. */
@@ -290,6 +327,33 @@ export const botCalls = {
         requestShape: defineShape({
             threadId: '',
             text: '',
+        }),
+        responseShape: defineShape({}),
+    },
+    /** Reads a thread the bot started, in any of its runs. Throws for any other thread. */
+    readThread: {
+        requestShape: defineShape({
+            threadId: '',
+        }),
+        responseShape: defineShape({
+            /** Unset once the thread is archived. */
+            thread: nullableShape({
+                /** Epoch milliseconds of the thread's latest activity. */
+                latestActivityAt: 0,
+                /** Whether the thread's agent is working, or waiting on the user's answer. */
+                isTurnGoing: false,
+                /**
+                 * Whether the thread moved into a worktree of its own, such as through
+                 * `isInWorktree` or its agent's `move_to_worktree`.
+                 */
+                hasOwnWorktree: false,
+            }),
+        }),
+    },
+    /** Archives a thread the bot started, in any of its runs, leaving its folder. */
+    archiveThread: {
+        requestShape: defineShape({
+            threadId: '',
         }),
         responseShape: defineShape({}),
     },

@@ -11,10 +11,11 @@ import {
     checkValidShape,
     defineShape,
     optionalShape,
+    recordShape,
     unknownShape,
 } from 'object-shape-tester';
 import {type AgentStormClient} from './agent-storm-client.js';
-import {type BotAi, botAiShape} from './bot-ai.js';
+import {type BotModel, botModelShape} from './bot-ai.js';
 import {type BotLimits, botLimitsShape} from './bot-limits.js';
 import {type EndedBotAiRunStatus} from './protocol.js';
 import {type StandalonePolicy, standalonePolicyShape} from './standalone-policy.js';
@@ -24,14 +25,14 @@ import {type StandalonePolicy, standalonePolicyShape} from './standalone-policy.
  *
  * @category Main
  */
-export type BotExecute = RequireExactlyOne<{
+export type BotExecute<ModelName extends string = string> = RequireExactlyOne<{
     prompt: string;
     /** A skill name, followed by its arguments, without Claude's `/` or Codex's `$`. */
     skill: string;
 }> &
     PartialWithUndefined<{
-        /** Overrides the bot's {@link BotDefinition.ai} for this one run. */
-        ai: BotAi;
+        /** Which of the bot's {@link BotDefinition.models} the run uses. The first one when unset. */
+        modelName: ModelName;
         /**
          * AI runs in different lanes run at the same time. A lane runs one AI run at a time, so a setup
          * that returns a run for a lane in `busyLanes` has it skipped. Inside Agent Storm, each lane
@@ -142,25 +143,33 @@ export type BotRun = Readonly<{
  *
  * @category Main
  */
-export type BotSetup<Args extends ArgDefinitions> = (
+export type BotSetup<Args extends ArgDefinitions, ModelName extends string = string> = (
     params: Readonly<{
         args: ParsedArgs<Args>;
-        agentStorm: AgentStormClient;
+        agentStorm: AgentStormClient<ModelName>;
         run: BotRun;
     }>,
-) => MaybePromise<BotExecute | ReadonlyArray<BotExecute> | undefined>;
+) => MaybePromise<BotExecute<ModelName> | ReadonlyArray<BotExecute<ModelName>> | undefined>;
 
 /**
  * A bot: a script that runs on an interval and calls AI only when needed.
  *
  * @category Main
  */
-export type BotDefinition<Args extends ArgDefinitions = ArgDefinitions> = {
+export type BotDefinition<
+    Args extends ArgDefinitions = ArgDefinitions,
+    ModelName extends string = string,
+> = {
     /** Shown in Agent Storm's Bots tab. */
     description: string;
-    /** The model the bot's AI work runs on. The Bots tab can override it. */
-    ai: BotAi;
-    execute: BotExecute | BotSetup<Args>;
+    /**
+     * The models the bot's AI work can run on, by name, such as a cheap one for quick replies and a
+     * strong one for code changes. Each AI run and thread picks one by name, else runs on the
+     * first. The Bots tab shows a model and login picker for each, which replaces the model set
+     * here.
+     */
+    models: Readonly<Record<ModelName, BotModel>>;
+    execute: BotExecute<NoInfer<ModelName>> | BotSetup<Args, NoInfer<ModelName>>;
 } & PartialWithUndefined<{
     /**
      * How long from the start of one run to the next. While a run's AI runs outlast it, the setup
@@ -223,7 +232,10 @@ const botDefinitionShape = defineShape({
     interval: optionalShape(anyDurationShape, {
         alsoUndefined: true,
     }),
-    ai: botAiShape,
+    models: recordShape({
+        keys: '',
+        values: botModelShape,
+    }),
     memoryCleanupInterval: optionalShape(anyDurationShape, {
         alsoUndefined: true,
     }),
@@ -247,6 +259,7 @@ const executeObjectShape = defineShape({
 export function assertBotDefinition(bot: unknown): asserts bot is AnyBotDefinition {
     assertValidShape(bot, botDefinitionShape);
     assert.isObject(bot);
+    assert.isNotEmpty(bot.models, 'A bot needs at least one model in `models`.');
     if (check.hasKey(bot, 'standalone') && bot.standalone != undefined) {
         assertValidShape(bot.standalone, standalonePolicyShape);
     }
@@ -281,8 +294,9 @@ export function assertBotDefinition(bot: unknown): asserts bot is AnyBotDefiniti
  *
  * @category Main
  */
-export function defineBot<const Args extends ArgDefinitions = Record<string, never>>(
-    bot: BotDefinition<Args>,
-) {
+export function defineBot<
+    const Args extends ArgDefinitions = Record<string, never>,
+    const ModelName extends string = string,
+>(bot: BotDefinition<Args, ModelName>) {
     return bot;
 }

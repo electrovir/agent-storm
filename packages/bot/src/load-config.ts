@@ -191,7 +191,18 @@ export function toBotListEntry({name, bot}: Readonly<{name: string; bot: AnyBotD
         name,
         description: bot.description,
         interval: bot.interval && removeUndefinedValues(bot.interval),
-        ai: bot.ai,
+        ai: getObjectTypedValues(bot.models)[0]?.ai,
+        models: getObjectTypedEntries(bot.models).map(
+            ([
+                modelName,
+                model,
+            ]) => {
+                return {
+                    ...model,
+                    name: modelName,
+                };
+            },
+        ),
         limits: bot.limits,
         args: toBotArgs(bot.args || {}),
         error: undefined,

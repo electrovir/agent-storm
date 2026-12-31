@@ -25,10 +25,14 @@ export default defineAgentStormConfig({
             interval: {
                 minutes: 5,
             },
-            ai: {
-                provider: BotAiProvider.Codex,
-                model: 'gpt-6-luna',
-                effort: BotAiEffort.High,
+            models: {
+                triage: {
+                    ai: {
+                        provider: BotAiProvider.Codex,
+                        model: 'gpt-6-luna',
+                        effort: BotAiEffort.High,
+                    },
+                },
             },
             async execute({agentStorm, run}) {
                 const alerts = await readNewAlerts();
@@ -51,6 +55,8 @@ export default defineAgentStormConfig({
 });
 ```
 
+`models` names each model the bot runs on, and the Bots tab gives each one its own picker, so a bot can answer chat on a cheap model and do real work on a strong one. An AI run or thread picks one by its name in `modelName`, else gets the first.
+
 `execute` is either a fixed `{prompt}` or `{skill}` that runs every time, or a setup function that does the scripted part and returns one only when the AI is needed. After an AI run, the setup function runs again so it can act on what the AI left behind, such as a result file the prompt told it to write. A run that doesn't report anything, run AI, or ask something of Agent Storm (a question, thread, worktree, or notification) shows up in the Bots tab's history as "Nothing to do".
 
 A setup function can also return an array of AI runs, each with its own `lane`. Runs in different lanes go at the same time, and inside Agent Storm each lane gets its own thread. A lane runs one AI run at a time: `run.busyLanes` lists the lanes still going, and a run returned for one of them is skipped. Each lane gets a few AI runs per run at most, so a setup that keeps asking can't hold the run forever. While AI runs outlast the bot's interval, the setup runs again each interval, so a long AI run in one lane doesn't hold up the others.
@@ -63,7 +69,7 @@ A bot with `enableMemory` gives its AI runs long-term memory they can search, ke
 
 ### Talking to Agent Storm
 
-The `agentStorm` client handed to `execute` can ask the user a question, start a sidebar thread for the user to pick up, send a later message to a thread it started, make a worktree, send a notification, or read when the user last used Agent Storm. `agentStorm.isInAgentStorm` says which world the bot is in.
+The `agentStorm` client handed to `execute` can ask the user a question, start a sidebar thread for the user to pick up, send a later message to a thread it started, read when a thread it started was last active, whether a turn is going in it, and whether it moved into its own worktree, archive a thread it started, make a worktree, send a notification, or read when the user last used Agent Storm. `agentStorm.isInAgentStorm` says which world the bot is in.
 
 Outside Agent Storm there's nobody to answer, so the config's `standalone` policy (or a bot's own, which wins) decides what those calls do instead of letting them crash:
 
@@ -72,13 +78,13 @@ Outside Agent Storm there's nobody to answer, so the config's `standalone` polic
 | `askQuestion`                 | `Ignore` (answers `undefined`), `FirstOption`, `Terminal` (prompts when a terminal is attached), `Fail` | `Ignore` |
 | `startThread`, `sendToThread` | `Ignore`, `RunHeadless` (runs the prompt or message once through the agent CLI and waits), `Fail`       | `Ignore` |
 
-`createWorktree` still makes the worktree, with `git worktree add` beside the checkout, and `notify` just logs.
+`readThread` answers `undefined` and `archiveThread` does nothing. `createWorktree` still makes the worktree, with `git worktree add` beside the checkout, and `notify` just logs.
 
 ### Running in Agent Storm
 
 Open Bots to install individual bots discovered in trusted repos, including their worktrees. The first installation trusts a separate, single-branch clone of the repo’s default branch and runs the worktree setup command there. If the bot names require running a config, choose **Set up to list bots** first. Dismissed bots are available in Settings → Bots → Bot installations.
 
-Each bot starts disabled. **Update now** and the optional daily update pull the default branch and rerun setup for every bot sharing the clone. Each bot gets an on/off switch, an interval, a model override, a setting for each of its flag `args` (a bot with a required one unset doesn't run), environment variables for its command and AI threads (such as API keys or `AWS_PROFILE`), a "Run now" button, its own shell tab where its runs print, its own AI Chat tab that every AI run is sent to, and a run history. A bot that keeps failing run after run gets turned off, with a notification saying why, until you turn it back on.
+Each bot starts disabled. **Update now** and the optional daily update pull the default branch and rerun setup for every bot sharing the clone. Each bot gets an on/off switch, an interval, a model override for each of its models, a setting for each of its flag `args` (a bot with a required one unset doesn't run), environment variables for its command and AI threads (such as API keys or `AWS_PROFILE`), a "Run now" button, its own shell tab where its runs print, its own AI Chat tab that every AI run is sent to, and a run history. A bot that keeps failing run after run gets turned off, with a notification saying why, until you turn it back on.
 
 A bot's `isAvailable` can keep it out of the Bots tab. It gets `agentStormCheckoutPath`: the git checkout Agent Storm runs from, or `undefined` when Agent Storm runs from a release.
 
@@ -96,7 +102,7 @@ npx -- agent-storm-bot --once --provider claude --model claude-opus-5-5 triage-a
 
 -   The `--` keeps npm from claiming the flags.
 -   This command's own flags go before the bot's name. Everything after the name goes to the bot's `args`.
--   `--provider`, `--model`, and `--effort` override the bot's `ai`.
+-   `--provider`, `--model`, and `--effort` override every one of the bot's `models`.
 -   `--memory-dir <path>` keeps the bot's memory in that folder instead. To keep a deployed bot's memory in S3 or elsewhere, wrap the command: download the folder before it starts, and upload it while it runs and after it exits.
 -   `--list` prints every bot in the config as JSON.
 -   `--max-failed-runs <count>` ends a looping bot with code 1 after that many failed runs in a row, so its deployment can restart it.

@@ -6,10 +6,11 @@ import {
     saveMemoryCleanedUpAt,
     startBotMemory,
 } from '@agent-storm/bot-memory';
-import {check} from '@augment-vir/assert';
+import {assertWrap, check} from '@augment-vir/assert';
 import {
     ensureArray,
     extractErrorMessage,
+    getObjectTypedKeys,
     log,
     type PartialWithUndefined,
 } from '@augment-vir/common';
@@ -78,7 +79,7 @@ export async function runBotOnce({
     bot,
     args,
     host,
-    aiOverride,
+    modelOverrides,
     interval,
     memoryStorage,
 }: Readonly<
@@ -88,8 +89,11 @@ export async function runBotOnce({
         args: ParsedArgs<any>;
         host: BotHost;
     } & PartialWithUndefined<{
-        /** Wins over the bot's and the setup's model, such as the Bots tab's setting. */
-        aiOverride: Readonly<PartialWithUndefined<BotAi>>;
+        /**
+         * Replaces each of the bot's models it has an entry for, by the model's name, such as the Bots
+         * tab's settings.
+         */
+        modelOverrides: Readonly<Record<string, Readonly<PartialWithUndefined<BotAi>>>>;
         /** How often the setup runs again while AI runs are going. */
         interval: AnyDuration;
         /** Where the bot keeps its memory, used only when the bot enables memory. */
@@ -111,6 +115,19 @@ export async function runBotOnce({
           }).milliseconds
         : undefined;
 
+    /** Throws for a name the bot has no model for, such as a typo in a static `execute`. */
+    function resolveModel(name: string | undefined) {
+        const modelName = name || assertWrap.isDefined(getObjectTypedKeys(bot.models)[0]);
+        const model = bot.models[modelName];
+        if (!model) {
+            throw new Error(`Bot '${botName}' has no model named '${modelName}'.`);
+        }
+        return {
+            modelName,
+            ai: mergeBotAi(model.ai, modelOverrides?.[modelName]),
+        };
+    }
+
     const agentStorm: AgentStormClient = {
         isInAgentStorm: host.isInAgentStorm,
         async askQuestion(params) {
@@ -121,7 +138,7 @@ export async function runBotOnce({
             counts.actions++;
             return await host.startThread({
                 ...params,
-                ai: mergeBotAi(params.ai || bot.ai, aiOverride),
+                ...resolveModel(params.modelName),
                 env: {
                     ...bot.env,
                     ...params.env,
@@ -132,11 +149,18 @@ export async function runBotOnce({
             counts.actions++;
             await host.sendToThread({
                 ...params,
-                ai: mergeBotAi(bot.ai, aiOverride),
+                ai: resolveModel(undefined).ai,
                 env: {
                     ...bot.env,
                 },
             });
+        },
+        async readThread(params) {
+            return await host.readThread(params);
+        },
+        async archiveThread(params) {
+            counts.actions++;
+            await host.archiveThread(params);
         },
         async createWorktree(params) {
             counts.actions++;
@@ -287,7 +311,7 @@ export async function runBotOnce({
                       }
                     : {}),
             },
-            ai: mergeBotAi(execute.ai || bot.ai, aiOverride),
+            ...resolveModel(execute.modelName),
             env: {
                 ...bot.env,
                 ...execute.env,

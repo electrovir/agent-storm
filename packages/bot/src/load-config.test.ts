@@ -1,4 +1,5 @@
 import {assert} from '@augment-vir/assert';
+import {selectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {ArgValueType, FlagRequirement} from 'cli-vir';
 import {mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
@@ -11,7 +12,7 @@ import {listBots, loadAgentStormConfig, loadBot, toBotListEntry} from './load-co
 const botModule = `export default {
     description: 'Says hi.',
     interval: {minutes: 5},
-    ai: {provider: 'claude', model: 'claude-haiku-5'},
+    models: {main: {ai: {provider: 'claude', model: 'claude-haiku-5'}}},
     execute: {prompt: 'Say hi.'},
 };
 `;
@@ -183,12 +184,23 @@ describe(loadAgentStormConfig.name, () => {
 });
 
 describe(toBotListEntry.name, () => {
-    it("lists a bot's flag args and leaves out positional ones", () => {
+    it("lists a bot's models, and its flag args without positional ones", () => {
         const bot = defineBot({
             description: 'Answers questions.',
-            ai: {
-                provider: BotAiProvider.Claude,
-                model: 'claude-haiku-5',
+            models: {
+                replies: {
+                    label: 'Slack replies',
+                    ai: {
+                        provider: BotAiProvider.Claude,
+                        model: 'claude-haiku-5',
+                    },
+                },
+                worktrees: {
+                    ai: {
+                        provider: BotAiProvider.Claude,
+                        model: 'claude-opus-5-5',
+                    },
+                },
             },
             args: {
                 folder: {
@@ -226,6 +238,41 @@ describe(toBotListEntry.name, () => {
                 prompt: 'Answer.',
             },
         });
+        assert.deepEquals(
+            selectFrom(
+                toBotListEntry({
+                    name: 'questions',
+                    bot,
+                }),
+                {
+                    ai: true,
+                    models: true,
+                },
+            ),
+            {
+                ai: {
+                    provider: BotAiProvider.Claude,
+                    model: 'claude-haiku-5',
+                },
+                models: [
+                    {
+                        name: 'replies',
+                        label: 'Slack replies',
+                        ai: {
+                            provider: BotAiProvider.Claude,
+                            model: 'claude-haiku-5',
+                        },
+                    },
+                    {
+                        name: 'worktrees',
+                        ai: {
+                            provider: BotAiProvider.Claude,
+                            model: 'claude-opus-5-5',
+                        },
+                    },
+                ],
+            },
+        );
         assert.deepEquals(
             toBotListEntry({
                 name: 'questions',

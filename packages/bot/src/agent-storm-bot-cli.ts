@@ -1,5 +1,5 @@
 import {createFolderMemoryStorage} from '@agent-storm/bot-memory';
-import {extractErrorMessage, log, wait} from '@augment-vir/common';
+import {extractErrorMessage, log, mapObjectValues, wait} from '@augment-vir/common';
 import {ArgValueType, FlagRequirement, parseArgs, parseStrippedArgs} from 'cli-vir';
 import {convertDuration, getNowInIsoString, type AnyDuration} from 'date-vir';
 import {createHash} from 'node:crypto';
@@ -105,20 +105,21 @@ async function runCli(importMeta: ImportMeta) {
                     valueRequirement: FlagRequirement.Required,
                 },
                 type: BotAiProvider,
-                description: "Overrides the bot's AI provider. Pass --model with it.",
+                description:
+                    "Overrides the provider of each of the bot's models. Pass --model with it.",
             },
             model: {
                 flag: {
                     valueRequirement: FlagRequirement.Required,
                 },
-                description: "Overrides the bot's AI model.",
+                description: "Overrides each of the bot's models.",
             },
             effort: {
                 flag: {
                     valueRequirement: FlagRequirement.Required,
                 },
                 type: BotAiEffort,
-                description: "Overrides the bot's AI effort.",
+                description: "Overrides the effort of each of the bot's models.",
             },
             memoryDir: {
                 flag: {
@@ -179,7 +180,10 @@ async function runCli(importMeta: ImportMeta) {
             return await runBotOnce({
                 ...cliBot,
                 host,
-                aiOverride: runFile.ai || undefined,
+                modelOverrides:
+                    runFile.models ||
+                    /** An Agent Storm older than this package sends only `ai`, for the whole bot. */
+                    mapObjectValues(cliBot.bot.models, () => runFile.ai || {}),
                 /** An Agent Storm older than this package doesn't send the interval. */
                 interval: runFile.interval || cliBot.bot.interval,
                 memoryStorage: createCliMemoryStorage({
@@ -230,11 +234,13 @@ async function runCli(importMeta: ImportMeta) {
             memoryDir: cliArgs.memoryDir || undefined,
             botName,
         }),
-        aiOverride: {
-            provider: cliArgs.provider || undefined,
-            model: cliArgs.model || undefined,
-            effort: cliArgs.effort || undefined,
-        },
+        modelOverrides: mapObjectValues(bot.models, () => {
+            return {
+                provider: cliArgs.provider || undefined,
+                model: cliArgs.model || undefined,
+                effort: cliArgs.effort || undefined,
+            };
+        }),
     };
 
     if (cliArgs.once || !bot.interval) {

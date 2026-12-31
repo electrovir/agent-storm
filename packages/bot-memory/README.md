@@ -24,9 +24,13 @@ export default defineAgentStormConfig({
     bots: {
         'triage-alerts': defineBot({
             description: 'Triages new Sentry alerts posted in Slack.',
-            ai: {
-                provider: BotAiProvider.Claude,
-                model: 'claude-opus-5-5',
+            models: {
+                main: {
+                    ai: {
+                        provider: BotAiProvider.Claude,
+                        model: 'claude-opus-5-5',
+                    },
+                },
             },
             enableMemory: true,
             execute: {

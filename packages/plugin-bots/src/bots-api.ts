@@ -1,6 +1,6 @@
 import {botAiShape} from '@agent-storm/bot/src/bot-ai.js';
 import {botLimitsShape} from '@agent-storm/bot/src/bot-limits.js';
-import {botArgShape, environmentShape} from '@agent-storm/bot/src/protocol.js';
+import {botArgShape, botListModelShape, environmentShape} from '@agent-storm/bot/src/protocol.js';
 import {botsPluginId, definePluginApi} from '@agent-storm/common';
 import {RuntimeMode} from '@agent-storm/plugin-build/src/build-api.js';
 import {anyDurationShape} from 'date-vir';
@@ -87,24 +87,52 @@ export enum BotState {
     NeedsSetup = 'needsSetup',
 }
 
+/** The Bots tab's settings for one of a bot's models. */
+export const botModelSettingsShape = defineShape({
+    /** Overrides the model's own. */
+    ai: nullableShape(botAiShape),
+    /** The faster service tier of the model `ai` picks, when it has one. */
+    speedTier: nullableShape(''),
+    /** Whether the model's AI runs and threads use ultracode, when it supports it. */
+    isUltracodeEnabled: optionalShape(false, {
+        alsoUndefined: true,
+    }),
+    /**
+     * What the model's AI runs and threads log in with. Unset for the folder's default, then the
+     * global default.
+     */
+    authMethodId: nullableShape(''),
+});
+
+export type BotModelSettings = typeof botModelSettingsShape.runtimeType;
+
 export const botSettingsShape = defineShape({
     isEnabled: false,
     /** Overrides the bot's own interval. */
     interval: nullableShape(anyDurationShape),
-    /** Overrides the bot's own model, and any model one of its runs asks for. */
+    /** By the model's name. */
+    models: nullableShape(
+        recordShape({
+            keys: '',
+            values: botModelSettingsShape,
+        }),
+    ),
+    /**
+     * These four are settings saved before bots had several models. They move into `models` for the
+     * bot's first model once its definition loads.
+     */
     ai: nullableShape(botAiShape),
-    /** The faster service tier of the model `ai` picks, when it has one. */
     speedTier: nullableShape(''),
-    /** Whether the bot's AI runs use ultracode, when the model of `ai` supports it. */
     isUltracodeEnabled: optionalShape(false, {
         alsoUndefined: true,
     }),
-    /** What the bot's AI runs log in with. Unset for the folder's default, then the global default. */
     authMethodId: nullableShape(''),
     /** How much the bot's AI runs may do without asking. */
     runtimeMode: enumShape(RuntimeMode),
     /** Each limit set here overrides the bot's own. */
     limits: nullableShape(botLimitsShape),
+    /** Epoch milliseconds until which the bot's daily spend limit is bypassed. */
+    spendLimitBypassUntil: nullableShape(0),
     /** The values of the bot's args, by arg name, passed to it on every run. */
     argValues: nullableShape(
         recordShape({
@@ -151,8 +179,10 @@ export const botInfoShape = defineShape({
      * when started.
      */
     defaultInterval: nullableShape(anyDurationShape),
-    /** The bot's own model, which `settings.ai` overrides. */
-    defaultAi: nullableShape(botAiShape),
+    /** The bot's models, in order, which `settings.models` overrides by name. */
+    models: [
+        botListModelShape,
+    ],
     /** The bot's own limits, which `settings.limits` overrides. */
     defaultLimits: nullableShape(botLimitsShape),
     /** Why the bot's definition failed to load. The bot can't run until it's fixed. */
@@ -172,6 +202,11 @@ export const botInfoShape = defineShape({
     aiThreadIds: [
         '',
     ],
+    /**
+     * Why the bot's spend limit blocks its AI runs, even while a bypass lifts the block. Unset when
+     * the bot has no spend limit or is under it.
+     */
+    spendBreach: nullableShape(''),
 });
 
 export type BotInfo = typeof botInfoShape.runtimeType;

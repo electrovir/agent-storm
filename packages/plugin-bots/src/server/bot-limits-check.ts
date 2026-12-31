@@ -2,6 +2,7 @@ import {type BotLimits} from '@agent-storm/bot/src/bot-limits.js';
 import {BotAiRunStatus, type EndedBotAiRunStatus} from '@agent-storm/bot/src/protocol.js';
 import {type AnyDuration, convertDuration} from 'date-vir';
 import {spendBreachMessages} from '../util/bot-reports.js';
+import {readMaxSpendPerDayUsd} from '../util/bot-spend-limit.js';
 
 /** Each of the bot's own limits, unless its settings override it. A spend override of 0 wins. */
 export function readBotLimits({
@@ -12,7 +13,10 @@ export function readBotLimits({
     defaults: Readonly<BotLimits> | null | undefined;
 }>) {
     return {
-        maxSpendPerDayUsd: overrides?.maxSpendPerDayUsd ?? defaults?.maxSpendPerDayUsd,
+        maxSpendPerDayUsd: readMaxSpendPerDayUsd({
+            overrides,
+            defaults,
+        }),
         maxAiRunDuration: overrides?.maxAiRunDuration || defaults?.maxAiRunDuration,
     };
 }

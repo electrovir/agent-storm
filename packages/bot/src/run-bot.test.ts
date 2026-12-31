@@ -19,14 +19,26 @@ function createStubHost() {
         askQuestion() {
             return Promise.resolve(undefined);
         },
-        startThread({prompt, ai, env}) {
-            calls.push(`thread ${ai.model} ${JSON.stringify(env)}: ${prompt}`);
+        startThread({prompt, ai, modelName, env}) {
+            calls.push(`thread ${modelName} ${ai.model} ${JSON.stringify(env)}: ${prompt}`);
             return Promise.resolve({
                 threadId: undefined,
             });
         },
         sendToThread({threadId, text, ai, env}) {
             calls.push(`send ${threadId} ${ai.model} ${JSON.stringify(env)}: ${text}`);
+            return Promise.resolve();
+        },
+        readThread({threadId}) {
+            calls.push(`read ${threadId}`);
+            return Promise.resolve({
+                latestActivityAt: 5,
+                isTurnGoing: false,
+                hasOwnWorktree: true,
+            });
+        },
+        archiveThread({threadId}) {
+            calls.push(`archive ${threadId}`);
             return Promise.resolve();
         },
         createWorktree() {
@@ -44,8 +56,8 @@ function createStubHost() {
             calls.push(`report: ${line}`);
             return Promise.resolve();
         },
-        runAi({execute, ai}) {
-            calls.push(`ai ${ai.model}: ${execute.prompt}`);
+        runAi({execute, ai, modelName}) {
+            calls.push(`ai ${modelName} ${ai.model}: ${execute.prompt}`);
             return Promise.resolve(BotAiRunStatus.Finished);
         },
         finishRun({result}) {
@@ -86,9 +98,19 @@ const baseBot: AnyBotDefinition = {
     interval: {
         minutes: 1,
     },
-    ai: {
-        provider: BotAiProvider.Claude,
-        model: 'base-model',
+    models: {
+        main: {
+            ai: {
+                provider: BotAiProvider.Claude,
+                model: 'base-model',
+            },
+        },
+        worktrees: {
+            ai: {
+                provider: BotAiProvider.Claude,
+                model: 'worktree-model',
+            },
+        },
     },
     execute: {
         prompt: 'static',
@@ -111,8 +133,10 @@ describe(runBotOnce.name, () => {
             },
             args: {},
             host,
-            aiOverride: {
-                model: 'override-model',
+            modelOverrides: {
+                main: {
+                    model: 'override-model',
+                },
             },
         });
         assert.deepEquals(
@@ -124,11 +148,11 @@ describe(runBotOnce.name, () => {
                 result: BotRunResult.Succeeded,
                 calls: [
                     'report: pass 0 after undefined',
-                    'ai override-model: prompt 0',
+                    'ai main override-model: prompt 0',
                     `report: pass 1 after ${BotAiRunStatus.Finished}`,
-                    'ai override-model: prompt 1',
+                    'ai main override-model: prompt 1',
                     `report: pass 2 after ${BotAiRunStatus.Finished}`,
-                    'ai override-model: prompt 2',
+                    'ai main override-model: prompt 2',
                     `report: pass 3 after ${BotAiRunStatus.Finished}`,
                     `finish: ${BotRunResult.Succeeded}`,
                 ],
@@ -320,13 +344,19 @@ describe(runBotOnce.name, () => {
                             shared: 'thread',
                         },
                     });
+                    await agentStorm.startThread({
+                        prompt: 'Fix it.',
+                        modelName: 'worktrees',
+                    });
                     return undefined;
                 },
             },
             args: {},
             host,
-            aiOverride: {
-                model: 'override-model',
+            modelOverrides: {
+                main: {
+                    model: 'override-model',
+                },
             },
         });
         assert.deepEquals(
@@ -337,7 +367,8 @@ describe(runBotOnce.name, () => {
             {
                 result: BotRunResult.Succeeded,
                 calls: [
-                    'thread override-model {"shared":"thread","botOnly":"bot"}: Pick this up.',
+                    'thread main override-model {"shared":"thread","botOnly":"bot"}: Pick this up.',
+                    'thread worktrees worktree-model {"shared":"bot","botOnly":"bot"}: Fix it.',
                     `finish: ${BotRunResult.Succeeded}`,
                 ],
             },
@@ -362,8 +393,10 @@ describe(runBotOnce.name, () => {
             },
             args: {},
             host,
-            aiOverride: {
-                model: 'override-model',
+            modelOverrides: {
+                main: {
+                    model: 'override-model',
+                },
             },
         });
         assert.deepEquals(
@@ -375,6 +408,94 @@ describe(runBotOnce.name, () => {
                 result: BotRunResult.Succeeded,
                 calls: [
                     'send thread-1 override-model {"botOnly":"bot"}: One more thing.',
+                    `finish: ${BotRunResult.Succeeded}`,
+                ],
+            },
+        );
+    });
+    it('fails a run that names a model the bot lacks', async () => {
+        const {host, calls} = createStubHost();
+        const result = await runBotOnce({
+            botName: 'typo',
+            bot: {
+                ...baseBot,
+                execute: {
+                    prompt: 'static',
+                    modelName: 'missing',
+                },
+            },
+            args: {},
+            host,
+        });
+        assert.deepEquals(
+            {
+                result,
+                calls,
+            },
+            {
+                result: BotRunResult.Failed,
+                calls: [
+                    "report: The AI run couldn't start: Bot 'typo' has no model named 'missing'.",
+                    'report: The AI run failed.',
+                    `finish: ${BotRunResult.Failed}`,
+                ],
+            },
+        );
+    });
+    it('reads threads without counting it as something done, and archives them', async () => {
+        const {host, calls} = createStubHost();
+        const threads: unknown[] = [];
+        const readOnlyResult = await runBotOnce({
+            botName: 'reader',
+            bot: {
+                ...baseBot,
+                async execute({agentStorm}) {
+                    threads.push(
+                        await agentStorm.readThread({
+                            threadId: 'thread-1',
+                        }),
+                    );
+                    return undefined;
+                },
+            },
+            args: {},
+            host,
+        });
+        const archiveResult = await runBotOnce({
+            botName: 'archiver',
+            bot: {
+                ...baseBot,
+                async execute({agentStorm}) {
+                    await agentStorm.archiveThread({
+                        threadId: 'thread-1',
+                    });
+                    return undefined;
+                },
+            },
+            args: {},
+            host,
+        });
+        assert.deepEquals(
+            {
+                readOnlyResult,
+                archiveResult,
+                threads,
+                calls,
+            },
+            {
+                readOnlyResult: BotRunResult.NothingToDo,
+                archiveResult: BotRunResult.Succeeded,
+                threads: [
+                    {
+                        latestActivityAt: 5,
+                        isTurnGoing: false,
+                        hasOwnWorktree: true,
+                    },
+                ],
+                calls: [
+                    'read thread-1',
+                    `finish: ${BotRunResult.NothingToDo}`,
+                    'archive thread-1',
                     `finish: ${BotRunResult.Succeeded}`,
                 ],
             },
@@ -785,7 +906,7 @@ describe(runBotOnce.name, () => {
                     "report: The AI run couldn't start: Storage is down.",
                     'report: The AI run failed.',
                     `finish: ${BotRunResult.Failed}`,
-                    'ai base-model: static',
+                    'ai main base-model: static',
                     `finish: ${BotRunResult.Succeeded}`,
                     "report: The AI run couldn't start: Bot 'memory-test-bot' enables memory, but its runner gave it nowhere to keep it.",
                     'report: The AI run failed.',

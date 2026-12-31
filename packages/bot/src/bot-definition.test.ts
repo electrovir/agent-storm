@@ -8,9 +8,13 @@ const baseBot = {
     interval: {
         minutes: 5,
     },
-    ai: {
-        provider: BotAiProvider.Claude,
-        model: 'claude-haiku-5',
+    models: {
+        main: {
+            ai: {
+                provider: BotAiProvider.Claude,
+                model: 'claude-haiku-5',
+            },
+        },
     },
     execute: {
         prompt: 'Say hi.',
@@ -67,6 +71,14 @@ describe(assertBotDefinition.name, () => {
                 memoryCleanupInterval: {
                     days: 1,
                 },
+            });
+        });
+    });
+    it('rejects a bot without models', () => {
+        assert.throws(() => {
+            assertBotDefinition({
+                ...baseBot,
+                models: {},
             });
         });
     });
