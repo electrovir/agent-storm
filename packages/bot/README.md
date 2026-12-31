@@ -57,19 +57,19 @@ export default defineAgentStormConfig({
 
 `models` names each model the bot runs on, and the Bots tab gives each one its own picker, so a bot can answer chat on a cheap model and do real work on a strong one. An AI run or thread picks one by its name in `modelName`, else gets the first.
 
-`execute` is either a fixed `{prompt}` or `{skill}` that runs every time, or a setup function that does the scripted part and returns one only when the AI is needed. After an AI run, the setup function runs again so it can act on what the AI left behind, such as a result file the prompt told it to write. A run that doesn't report anything, run AI, or ask something of Agent Storm (a question, thread, worktree, or notification) shows up in the Bots tab's history as "Nothing to do".
+`execute` is either a fixed `{prompt}` or `{skill}` that runs every time, or a setup function that does the scripted part and returns one only when the AI is needed. After an AI run, the setup function runs again so it can act on what the AI left behind, such as a result file the prompt told it to write. A run that doesn't report anything, run AI, or ask something of Agent Storm (a question, thread, worktree, notification, or file to show) shows up in the Bots tab's history as "Nothing to do".
 
 A setup function can also return an array of AI runs, each with its own `lane`. Runs in different lanes go at the same time, and inside Agent Storm each lane gets its own thread. A lane runs one AI run at a time: `run.busyLanes` lists the lanes still going, and a run returned for one of them is skipped. Each lane gets a few AI runs per run at most, so a setup that keeps asking can't hold the run forever. While AI runs outlast the bot's interval, the setup runs again each interval, so a long AI run in one lane doesn't hold up the others.
 
 A bot without an `interval` only runs when started: `agent-storm-bot` runs it once, and Agent Storm only through "Run now".
 
-Each follow-up pass gets `run.aiStatus` and `run.aiLane`: how the AI run that just ended ended, and its lane. Besides finishing or failing, Agent Storm may have stopped it at one of the bot's `limits`: `maxAiRunDuration` caps each AI run, and `maxSpendPerDayUsd` caps what the bot's AI runs and the threads it starts cost over any 24 hours (which needs the Usage plugin). The Bots tab can override either. An AI run's `cwd` points it at a folder other than the repo root, and `isUnattended` declines every approval and question it raises instead of waiting on the user.
+Each follow-up pass gets `run.aiStatus` and `run.aiLane`: how the AI run that just ended ended, and its lane. Besides finishing or failing, Agent Storm may have stopped it at one of the bot's `limits`: `maxAiRunDuration` caps each AI run, and `maxSpendPerDayUsd` caps what the bot's AI runs and the threads it starts cost in a calendar day (which needs the Usage plugin). The Bots tab can override either. An AI run's `cwd` points it at a folder other than the repo root, and `isUnattended` declines every approval and question it raises instead of waiting on the user.
 
 A bot with `enableMemory` gives its AI runs long-term memory they can search, kept as Markdown files (see [`@agent-storm/bot-memory`](https://www.npmjs.com/package/@agent-storm/bot-memory)). Agent Storm keeps each bot's memory in its own data folder. On its own, a bot keeps it in `~/.agent-storm/bot-memory`, in a folder per repo and bot. With `memoryCleanupInterval` set too, a run whose AI used memory ends with an extra AI run in the `memory-cleanup` lane once that long has passed since the last cleanup. That run merges duplicate memories and fixes or deletes wrong ones, and may only read the repo.
 
 ### Talking to Agent Storm
 
-The `agentStorm` client handed to `execute` can ask the user a question, start a sidebar thread for the user to pick up, send a later message to a thread it started, read when a thread it started was last active, whether a turn is going in it, and whether it moved into its own worktree, archive a thread it started, make a worktree, send a notification, or read when the user last used Agent Storm. `agentStorm.isInAgentStorm` says which world the bot is in.
+The `agentStorm` client handed to `execute` can ask the user a question, start a sidebar thread for the user to pick up, send a later message to a thread it started, read when a thread it started was last active, whether a turn is going in it, and whether it moved into its own worktree, archive a thread it started, make a worktree, send a notification, show a file in a Viewer tab, or read when the user last used Agent Storm. `agentStorm.isInAgentStorm` says which world the bot is in.
 
 Outside Agent Storm there's nobody to answer, so the config's `standalone` policy (or a bot's own, which wins) decides what those calls do instead of letting them crash:
 
@@ -78,7 +78,7 @@ Outside Agent Storm there's nobody to answer, so the config's `standalone` polic
 | `askQuestion`                 | `Ignore` (answers `undefined`), `FirstOption`, `Terminal` (prompts when a terminal is attached), `Fail` | `Ignore` |
 | `startThread`, `sendToThread` | `Ignore`, `RunHeadless` (runs the prompt or message once through the agent CLI and waits), `Fail`       | `Ignore` |
 
-`readThread` answers `undefined` and `archiveThread` does nothing. `createWorktree` still makes the worktree, with `git worktree add` beside the checkout, and `notify` just logs.
+`readThread` answers `undefined`, and `archiveThread` and `showFile` do nothing. `createWorktree` still makes the worktree, with `git worktree add` beside the checkout, and `notify` just logs.
 
 ### Running in Agent Storm
 

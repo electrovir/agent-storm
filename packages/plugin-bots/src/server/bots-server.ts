@@ -1020,6 +1020,9 @@ export default definePluginServer({
                     ...knownBots.filter((known) => !goneBotIdSet.has(known.botId)),
                     ...newBots,
                 ],
+                notifiedQuestions: state.stored.notifiedQuestions?.filter(
+                    (entry) => !goneBotIdSet.has(entry.botId),
+                ),
             });
             if (!goneBotIds.length) {
                 return;
@@ -1221,6 +1224,18 @@ export default definePluginServer({
             await storage.writeBots(stored);
         }
 
+        async function clearNotifiedQuestion(botId: string) {
+            const existing = state.stored.notifiedQuestions || [];
+            if (!existing.some((entry) => entry.botId === botId)) {
+                return false;
+            }
+            await saveStoredBots({
+                ...state.stored,
+                notifiedQuestions: existing.filter((entry) => entry.botId !== botId),
+            });
+            return true;
+        }
+
         async function lookUpBotShell(botId: string) {
             const {repo} = requireBot(botId);
             const scope = toBotScope(botId);
@@ -1285,6 +1300,9 @@ export default definePluginServer({
             await rm(toRunFilePath(activeRun.runId), {
                 force: true,
             });
+            if (status === BotRunStatus.Succeeded || status === BotRunStatus.NothingToDo) {
+                await clearNotifiedQuestion(activeRun.botId);
+            }
             if (isFailedRunStatus[status]) {
                 const failureCount = countFailuresInARow(state.runs.get(activeRun.botId) || []);
                 /**
@@ -2042,6 +2060,9 @@ export default definePluginServer({
             },
             async askQuestion({run, request}) {
                 const questionId = randomUUID();
+                const alreadyNotified = (state.stored.notifiedQuestions || []).some((entry) => {
+                    return entry.botId === run.botId && entry.question === request.question;
+                });
                 state.questions = [
                     ...state.questions,
                     {
@@ -2052,18 +2073,33 @@ export default definePluginServer({
                         askedAt: Date.now(),
                     },
                 ];
-                emitStateChanged();
-                await host.notify({
-                    type: botsNotificationTypes[BotsNotificationName.Question],
-                    title: `The ${run.entry.name} bot asks`,
-                    body: request.question,
-                    paths: [
-                        botsPluginId,
-                        run.botId,
-                        botPaneId,
-                    ],
-                    folder: run.repoPath,
-                });
+                if (alreadyNotified) {
+                    emitStateChanged();
+                } else {
+                    await saveStoredBots({
+                        ...state.stored,
+                        notifiedQuestions: [
+                            ...(state.stored.notifiedQuestions || []).filter(
+                                (entry) => entry.botId !== run.botId,
+                            ),
+                            {
+                                botId: run.botId,
+                                question: request.question,
+                            },
+                        ],
+                    });
+                    await host.notify({
+                        type: botsNotificationTypes[BotsNotificationName.Question],
+                        title: `The ${run.entry.name} bot asks`,
+                        body: request.question,
+                        paths: [
+                            botsPluginId,
+                            run.botId,
+                            botPaneId,
+                        ],
+                        folder: run.repoPath,
+                    });
+                }
                 return {
                     questionId,
                 };
@@ -2195,6 +2231,23 @@ export default definePluginServer({
                     ],
                     folder: run.repoPath,
                 });
+                return {};
+            },
+            showFile({run, request}) {
+                emit(
+                    'showViewerFile',
+                    {
+                        botId: run.botId,
+                        repoPath: run.repoPath,
+                        path: request.path,
+                        closePaths: [
+                            ...(request.closePaths || []),
+                        ],
+                    },
+                    {
+                        repoPath: run.repoPath,
+                    },
+                );
                 return {};
             },
         };
@@ -2435,7 +2488,7 @@ export default definePluginServer({
                     runs: state.runs.get(botId) || [],
                 };
             },
-            answerQuestion({questionId, answer}) {
+            async answerQuestion({questionId, answer}) {
                 const question = assertWrap.isDefined(
                     state.questions.find((pending) => pending.questionId === questionId),
                     'That question was already answered or its run ended.',
@@ -2450,7 +2503,9 @@ export default definePluginServer({
                         answer: answer || undefined,
                     },
                 ];
-                emitStateChanged();
+                if (!(await clearNotifiedQuestion(question.botId))) {
+                    emitStateChanged();
+                }
                 return {};
             },
             async ensureBotShell({botId}) {

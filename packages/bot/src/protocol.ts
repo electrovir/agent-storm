@@ -1,4 +1,8 @@
-import {ArgValueType} from 'cli-vir';
+/**
+ * The `cli-vir` entry point also loads its parser, which imports `node:fs`, and browser code
+ * imports this file.
+ */
+import {ArgValueType} from 'cli-vir/dist/arg-definition.js';
 import {anyDurationShape} from 'date-vir';
 import {
     defineShape,
@@ -369,6 +373,19 @@ export const botCalls = {
         requestShape: defineShape({
             title: '',
             body: '',
+        }),
+        responseShape: defineShape({}),
+    },
+    /**
+     * Opens `path` in a Viewer tab in the bot's pane group, closing any Viewer tabs in
+     * `closePaths`.
+     */
+    showFile: {
+        requestShape: defineShape({
+            path: '',
+            closePaths: nullableShape([
+                '',
+            ]),
         }),
         responseShape: defineShape({}),
     },

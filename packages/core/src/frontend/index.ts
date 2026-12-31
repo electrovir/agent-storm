@@ -49,3 +49,4 @@ export * from './util/tab-layout.js';
 export * from './util/theme-mode.js';
 export * from './util/typography.js';
 export * from './util/ui-layout.js';
+export * from './util/viewer-tab.js';

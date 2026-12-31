@@ -49,6 +49,10 @@ function createStubHost() {
         notify() {
             return Promise.resolve();
         },
+        showFile({path}) {
+            calls.push(`showFile ${path}`);
+            return Promise.resolve();
+        },
         readLastUserInputAt() {
             return Promise.resolve(undefined);
         },
@@ -388,6 +392,11 @@ describe(runBotOnce.name, () => {
                         threadId: 'thread-1',
                         text: 'One more thing.',
                     });
+                    await agentStorm.sendToThread({
+                        threadId: 'thread-2',
+                        text: 'On the worktree model.',
+                        modelName: 'worktrees',
+                    });
                     return undefined;
                 },
             },
@@ -408,6 +417,7 @@ describe(runBotOnce.name, () => {
                 result: BotRunResult.Succeeded,
                 calls: [
                     'send thread-1 override-model {"botOnly":"bot"}: One more thing.',
+                    'send thread-2 worktree-model {"botOnly":"bot"}: On the worktree model.',
                     `finish: ${BotRunResult.Succeeded}`,
                 ],
             },

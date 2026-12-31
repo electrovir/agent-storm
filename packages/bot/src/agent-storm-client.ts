@@ -82,13 +82,22 @@ export type AgentStormClient<ModelName extends string = string> = Readonly<{
      * earlier one, as if the user typed it, starting the thread's agent if it isn't running. The
      * thread keeps its own model and settings. Throws for any other thread, and when the bot's
      * `maxSpendPerDayUsd` is spent. Outside Agent Storm, follows the same `standalone` policy as
-     * `startThread`.
+     * `startThread`, running on the bot's model that `modelName` names, else its first.
      */
     sendToThread(
-        params: Readonly<{
-            threadId: string;
-            text: string;
-        }>,
+        params: Readonly<
+            {
+                threadId: string;
+                text: string;
+            } & PartialWithUndefined<{
+                /**
+                 * Which of the bot's `models` to run on when `sendToThread` runs headless outside Agent
+                 * Storm; defaults to the first. Ignored inside Agent Storm, where the thread keeps its own
+                 * model.
+                 */
+                modelName: ModelName;
+            }>
+        >,
     ): Promise<void>;
     /**
      * Reads a thread this bot started, in this run or an earlier one, such as to archive the ones
@@ -129,6 +138,19 @@ export type AgentStormClient<ModelName extends string = string> = Readonly<{
             title: string;
             body: string;
         }>,
+    ): Promise<void>;
+    /**
+     * Opens `path` in a Viewer tab inside the bot's pane group. Any Viewer tabs showing a path in
+     * `closePaths` are closed so stale reports don't pile up. Does nothing outside Agent Storm.
+     */
+    showFile(
+        params: Readonly<
+            {
+                path: string;
+            } & PartialWithUndefined<{
+                closePaths: ReadonlyArray<string>;
+            }>
+        >,
     ): Promise<void>;
     /**
      * Epoch milliseconds of the user's last input in Agent Storm, such as for a bot that only works
@@ -367,6 +389,16 @@ export function createConnectedHost({
         },
         async notify(params) {
             await callAgentStorm('notify', params);
+        },
+        async showFile({path, closePaths}) {
+            await callAgentStorm('showFile', {
+                path,
+                closePaths: closePaths
+                    ? [
+                          ...closePaths,
+                      ]
+                    : undefined,
+            });
         },
         async readLastUserInputAt() {
             return (await callAgentStorm('readLastUserInput', {})).lastUserInputAt ?? undefined;
@@ -669,6 +701,9 @@ export function createStandaloneHost({
                     .filter(Boolean)
                     .join(': '),
             );
+            return Promise.resolve();
+        },
+        showFile() {
             return Promise.resolve();
         },
         readLastUserInputAt() {

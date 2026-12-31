@@ -2,8 +2,8 @@ import {type AppContext, type AppServices} from '@agent-storm/core/frontend';
 import {assertWrap} from '@augment-vir/assert';
 import {extractErrorMessage, type SelectFrom} from '@augment-vir/common';
 import {Observable} from 'element-vir';
-import {botsPluginId, type BotsState} from '../bots-api.js';
-import {showBotThread} from './bot-tabs.js';
+import {type botsApi, botsPluginId, type BotsState} from '../bots-api.js';
+import {showBotThread, showBotViewerFile} from './bot-tabs.js';
 import {botsClient} from './bots-client.js';
 
 /** The Bots plugin's server state, as this window last read it. */
@@ -140,10 +140,45 @@ export function startBotsState({
             });
     }
 
+    /**
+     * Viewer files requested for bots whose pane group had no saved layout yet, applied once that
+     * layout appears.
+     */
+    const pendingViewerFiles = new Map<
+        string,
+        Readonly<typeof botsApi.events.showViewerFile.runtimeType>
+    >();
+
+    function applyPendingViewerFiles() {
+        pendingViewerFiles.forEach((request, botId) => {
+            if (
+                showBotViewerFile({
+                    ...request,
+                    uiLayout: services.uiLayout,
+                })
+            ) {
+                pendingViewerFiles.delete(botId);
+            }
+        });
+    }
+
     const removers = [
         botsClient.listen('stateChanged', loadSnapshot),
+        botsClient.listen('showViewerFile', (request) => {
+            if (
+                showBotViewerFile({
+                    ...request,
+                    uiLayout: services.uiLayout,
+                })
+            ) {
+                pendingViewerFiles.delete(request.botId);
+            } else {
+                pendingViewerFiles.set(request.botId, request);
+            }
+        }),
         botsClient.listenToReconnect(loadSnapshot),
         state.snapshot.listen(false, addBotTabs),
+        services.uiLayout.listen(false, applyPendingViewerFiles),
     ];
     void loadSnapshot();
 

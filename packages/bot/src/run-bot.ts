@@ -149,7 +149,7 @@ export async function runBotOnce({
             counts.actions++;
             await host.sendToThread({
                 ...params,
-                ai: resolveModel(undefined).ai,
+                ai: resolveModel(params.modelName).ai,
                 env: {
                     ...bot.env,
                 },
@@ -169,6 +169,10 @@ export async function runBotOnce({
         async notify(params) {
             counts.actions++;
             await host.notify(params);
+        },
+        async showFile(params) {
+            counts.actions++;
+            await host.showFile(params);
         },
         async readLastUserInputAt() {
             return await host.readLastUserInputAt();

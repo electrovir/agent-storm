@@ -349,8 +349,13 @@ async function startTestServer(
                   },
               } satisfies Partial<UsageServerExports> as Partial<UsageServerExports> as UsageServerExports);
 
+    const emittedViewerFiles: unknown[] = [];
     const server = await botsServer.start({
-        emit() {},
+        emit(eventName, payload) {
+            if (eventName === 'showViewerFile') {
+                emittedViewerFiles.push(payload);
+            }
+        },
         dataDir,
         tempDir,
         host,
@@ -391,10 +396,12 @@ async function startTestServer(
         repoPath,
         dataDir,
         events,
+        emittedViewerFiles,
         threadStatuses,
         startedThreads,
         notifications,
         typedCommands,
+        readCostSinceValues,
         readRepo,
         async readBot(botName: string) {
             const botId = createBotId({
@@ -1214,6 +1221,27 @@ describe('bot threads', () => {
             assert.deepEquals(test.events, [
                 `archived ${ownThreadId}`,
             ]);
+
+            assert.isTrue(
+                (
+                    await callAiBot('showFile', {
+                        path: '/tmp/reports/2026-12-30.md',
+                        closePaths: [
+                            '/tmp/reports/2026-12-29.md',
+                        ],
+                    })
+                ).ok,
+            );
+            assert.deepEquals(test.emittedViewerFiles, [
+                {
+                    botId: test.toBotId(aiBot),
+                    repoPath: test.repoPath,
+                    path: '/tmp/reports/2026-12-30.md',
+                    closePaths: [
+                        '/tmp/reports/2026-12-29.md',
+                    ],
+                },
+            ]);
         } finally {
             await test.server.stop?.();
         }
@@ -1370,6 +1398,94 @@ describe('bot models', () => {
                     ],
                 },
             );
+        } finally {
+            await test.server.stop?.();
+        }
+    });
+    it('notifies only once when an interrupted bot asks the same unanswered question again', async () => {
+        const test = await startTestServer('deduplicate-question-notifications');
+        try {
+            const questionText = 'AWS SSO session has expired. Sign in, then answer here.';
+            function questionNotifications() {
+                return test.notifications.filter((notification) => {
+                    return (
+                        notification.type.id ===
+                        botsNotificationTypes[BotsNotificationName.Question].id
+                    );
+                });
+            }
+            async function ask(
+                callAgentStorm: Awaited<ReturnType<typeof test.startRun>>,
+                question: string,
+            ) {
+                const response = await callAgentStorm('askQuestion', {
+                    question,
+                    options: [
+                        'Signed in',
+                    ],
+                    isFreeTextAllowed: false,
+                });
+                return assertWrapValidShape(
+                    await response.json(),
+                    botCalls.askQuestion.responseShape,
+                ).questionId;
+            }
+
+            const firstRun = await test.startRun(aiBot);
+            await ask(firstRun, questionText);
+            assert.strictEquals(questionNotifications().length, 1);
+            assert.deepEquals(
+                parseJsonWithShape(
+                    await readFile(join(test.dataDir, 'bots.json'), 'utf8'),
+                    storedBotsShape,
+                ).notifiedQuestions,
+                [
+                    {
+                        botId: test.toBotId(aiBot),
+                        question: questionText,
+                    },
+                ],
+            );
+
+            /**
+             * Ending the run without an answer (as on an interruption or failure) drops the pending
+             * question.
+             */
+            await firstRun('finishRun', {
+                result: BotRunResult.Failed,
+            });
+            const secondRun = await test.startRun(aiBot);
+            const secondQuestionId = await ask(secondRun, questionText);
+            assert.strictEquals(questionNotifications().length, 1);
+            assert.strictEquals((await test.server.calls.readState({})).questions.length, 1);
+
+            /** Answering clears the suppression so a later ask notifies again. */
+            await test.server.calls.answerQuestion({
+                questionId: secondQuestionId,
+                answer: 'Signed in',
+            });
+            await secondRun('finishRun', {
+                result: BotRunResult.NothingToDo,
+            });
+            const thirdRun = await test.startRun(aiBot);
+            await ask(thirdRun, questionText);
+            assert.strictEquals(questionNotifications().length, 2);
+
+            /** A different question from the same bot notifies right away. */
+            await thirdRun('finishRun', {
+                result: BotRunResult.Failed,
+            });
+            const fourthRun = await test.startRun(aiBot);
+            await ask(fourthRun, 'Different question');
+            assert.strictEquals(questionNotifications().length, 3);
+
+            /** A clean run clears the suppression so asking the same question later notifies again. */
+            await fourthRun('finishRun', {
+                result: BotRunResult.Succeeded,
+            });
+            const fifthRun = await test.startRun(aiBot);
+            await ask(fifthRun, 'Different question');
+            assert.strictEquals(questionNotifications().length, 4);
         } finally {
             await test.server.stop?.();
         }

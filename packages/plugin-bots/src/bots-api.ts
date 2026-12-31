@@ -364,5 +364,14 @@ export const botsApi = definePluginApi({
         runsChanged: defineShape({
             botId: '',
         }),
+        /** Opens `path` in a Viewer tab inside the bot's pane group, closing `closePaths` tabs. */
+        showViewerFile: defineShape({
+            botId: '',
+            repoPath: '',
+            path: '',
+            closePaths: [
+                '',
+            ],
+        }),
     },
 });
