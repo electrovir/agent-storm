@@ -5,7 +5,12 @@ import {
     type DiffSelection,
     type DiffTabState,
 } from '@agent-storm/common';
-import {defineAppElement, type ScreenSize} from '@agent-storm/core/frontend';
+import {
+    defineAppElement,
+    spinAnimationCss,
+    spinKeyframesCss,
+    type ScreenSize,
+} from '@agent-storm/core/frontend';
 import {
     ManualReviewAction,
     canPostVerdict,
@@ -21,9 +26,20 @@ import {
     nothing,
     type HtmlInterpolation,
 } from 'element-vir';
-import {ViraButton, ViraColorVariant, ViraSize} from 'vira';
+import {
+    LucideLoaderIcon,
+    ViraButton,
+    ViraColorVariant,
+    ViraIcon,
+    ViraSize,
+    createSizedIcon,
+    viraThemeByKeys,
+} from 'vira';
 import {type RenderDiffCodeView} from '../../util/diff-code-view.js';
 import {VirDiffPane} from './vir-diff-pane.element.js';
+import {diffPlaceholderStyles} from './vir-diff-whole-file.element.js';
+
+const loaderIcon = createSizedIcon(LucideLoaderIcon, 24);
 
 /**
  * A pane group's Diff tab: the folder's own diff and, for a Build folder, its manual review copy's
@@ -81,13 +97,29 @@ export const VirPaneDiff = defineAppElement<{
             pointer-events: none;
         }
 
-        .starting-message {
+        .starting-pane {
+            flex-direction: column;
+            font-size: 13px;
+
+            & .placeholder ${ViraIcon} {
+                ${spinAnimationCss}
+            }
+        }
+
+        .starting-toolbar {
             display: flex;
             align-items: center;
-            gap: 8px;
-            padding: 16px;
-            font-size: 12px;
+            justify-content: flex-end;
+            flex-grow: 0;
+            flex-shrink: 0;
+            padding: 6px 8px;
+            border-bottom: 1px solid
+                ${viraThemeByKeys.grey['behind-bg'].decoration.background.value};
         }
+
+        ${spinKeyframesCss}
+
+        ${diffPlaceholderStyles}
     `,
     render({inputs, dispatch, events}) {
         const isVerdictAllowed = canPostVerdict(inputs.paneReview.value);
@@ -246,9 +278,18 @@ export const VirPaneDiff = defineAppElement<{
                 : nothing}
             ${(isSourceChosen && !isSourceShown) || (isManualReviewChosen && !isReviewCopyShown)
                 ? html`
-                      <div class="starting-message">
-                          ${inputs.sourcePicker}
-                          <span>Starting the manual review…</span>
+                      <div class="diff-pane starting-pane">
+                          ${inputs.sourcePicker
+                              ? html`
+                                    <div class="starting-toolbar">${inputs.sourcePicker}</div>
+                                `
+                              : nothing}
+                          <div class="placeholder">
+                              <${ViraIcon.assign({
+                                  icon: loaderIcon,
+                              })}></${ViraIcon}>
+                              <span>Starting the manual review…</span>
+                          </div>
                       </div>
                   `
                 : nothing}
