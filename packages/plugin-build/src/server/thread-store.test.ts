@@ -24,6 +24,7 @@ import {
     type buildApi,
 } from '../build-api.js';
 import {PrismaClient} from './generated/client.js';
+import {serializePluginLaunch} from './plugin-launch.js';
 import {createThreadStore} from './thread-store.js';
 
 const testThread = {
@@ -901,6 +902,101 @@ describe(createThreadStore.name, () => {
             });
             await store.archiveThread(thread.id);
             assert.isUndefined(await store.readPluginThread(thread.id));
+        });
+    });
+
+    it('reads only the threads a plugin started for the owner', async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return undefined;
+                },
+                emit() {},
+            });
+            function toLaunch(ownerId: string) {
+                return serializePluginLaunch({
+                    pluginId: 'bots',
+                    ownerId,
+                    isUnattended: false,
+                });
+            }
+            const baseThread = {
+                ...testThread,
+                cwd: testThread.repoPath,
+                status: ThreadStatus.Idle,
+            };
+            await prismaClient.thread.createMany({
+                data: [
+                    {
+                        ...baseThread,
+                        id: 'owned',
+                        updatedAt: '1970-01-01T00:00:00.005Z',
+                        worktreeBranch: 'fix-login',
+                        pluginLaunch: toLaunch('bot-1'),
+                    },
+                    {
+                        ...baseThread,
+                        id: 'archived',
+                        deactivatedAt: '1970-01-01T00:00:00.002Z',
+                        pluginLaunch: toLaunch('bot-1'),
+                    },
+                    {
+                        ...baseThread,
+                        id: 'other-owner',
+                        pluginLaunch: toLaunch('bot-2'),
+                    },
+                    {
+                        ...baseThread,
+                        id: 'user-thread',
+                    },
+                ],
+            });
+            const owner = {
+                pluginId: 'bots',
+                ownerId: 'bot-1',
+            };
+
+            assert.deepEquals(
+                {
+                    owned: await store.readOwnedPluginThread({
+                        ...owner,
+                        threadId: 'owned',
+                    }),
+                    archived: await store.readOwnedPluginThread({
+                        ...owner,
+                        threadId: 'archived',
+                    }),
+                },
+                {
+                    owned: {
+                        id: 'owned',
+                        status: ThreadStatus.Idle,
+                        origin: ThreadOrigin.User,
+                        updatedAt: 5,
+                        worktreeBranch: 'fix-login',
+                    },
+                    archived: undefined,
+                },
+            );
+            await awaitedForEach(
+                [
+                    'other-owner',
+                    'user-thread',
+                    'missing',
+                ],
+                async (threadId) => {
+                    await assert.throws(
+                        store.readOwnedPluginThread({
+                            ...owner,
+                            threadId,
+                        }),
+                        {
+                            matchMessage: `Thread ${threadId} wasn't started by 'bot-1'.`,
+                        },
+                    );
+                },
+            );
         });
     });
 

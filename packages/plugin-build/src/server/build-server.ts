@@ -3593,6 +3593,14 @@ export default definePluginServer({
                     threadId,
                 });
             },
+            readOwnedPluginThread: store.readOwnedPluginThread,
+            async archiveOwnedPluginThread(params) {
+                if (await store.readOwnedPluginThread(params)) {
+                    await calls.archiveThread({
+                        threadId: params.threadId,
+                    });
+                }
+            },
             registerThreadOwner({pluginId, readEnv}) {
                 envReaders.set(pluginId, readEnv);
                 return () => {

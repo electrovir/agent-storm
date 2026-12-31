@@ -7,6 +7,7 @@ import {
     isSidebarThreadOrigin,
     sidebarThreadOrigins,
     toOwnerAudience,
+    type OwnedPluginThreadParams,
     type PluginCallRequest,
     type PluginThread,
     type PluginThreadReference,
@@ -67,7 +68,12 @@ import {
     type PrismaClient,
     type ThreadOrigin as StoredThreadOrigin,
 } from './generated/client.js';
-import {parsePluginLaunch, serializePluginLaunch, type PluginLaunch} from './plugin-launch.js';
+import {
+    assertPluginLaunchOwner,
+    parsePluginLaunch,
+    serializePluginLaunch,
+    type PluginLaunch,
+} from './plugin-launch.js';
 import {type ProviderRequestId} from './providers/provider-session.js';
 import {type NotifierThread} from './thread-notifications.js';
 
@@ -121,6 +127,22 @@ const threadSummaryRowsShape = defineShape([
         kind: nullableShape(enumShape(ApprovalKind)),
     },
 ]);
+
+function toPluginThread({
+    id,
+    status,
+    origin,
+}: Readonly<{
+    id: string;
+    status: string;
+    origin: string;
+}>) {
+    return {
+        id,
+        status: assertWrap.isEnumValue(status, ThreadStatus),
+        origin: assertWrap.isEnumValue(origin, ThreadOrigin),
+    };
+}
 
 function selectThreadIds(threads: ReadonlyArray<Readonly<SelectFrom<Thread, {id: true}>>>) {
     if (check.isLengthExactly(threads, 1)) {
@@ -1019,13 +1041,41 @@ export function createThreadStore({
                     origin: true,
                 },
             });
-            if (!thread) {
+            return thread ? toPluginThread(thread) : undefined;
+        },
+        async readOwnedPluginThread(
+            this: void,
+            {threadId, pluginId, ownerId}: OwnedPluginThreadParams,
+        ) {
+            const thread = await prismaClient.thread.findUnique({
+                where: {
+                    id: threadId,
+                },
+                select: {
+                    id: true,
+                    updatedAt: true,
+                    deactivatedAt: true,
+                    status: true,
+                    origin: true,
+                    worktreeBranch: true,
+                    pluginLaunch: true,
+                },
+            });
+            assertPluginLaunchOwner({
+                threadId,
+                pluginLaunch: thread?.pluginLaunch
+                    ? parsePluginLaunch(thread.pluginLaunch)
+                    : undefined,
+                pluginId,
+                ownerId,
+            });
+            if (!thread || thread.deactivatedAt) {
                 return undefined;
             }
             return {
-                ...thread,
-                status: assertWrap.isEnumValue(thread.status, ThreadStatus),
-                origin: assertWrap.isEnumValue(thread.origin, ThreadOrigin),
+                ...toPluginThread(thread),
+                updatedAt: thread.updatedAt.getTime(),
+                worktreeBranch: thread.worktreeBranch || undefined,
             };
         },
         async readThreadStatus(threadId: string) {

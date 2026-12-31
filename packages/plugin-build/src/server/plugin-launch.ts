@@ -1,4 +1,4 @@
-import {pluginThreadToolsShape} from '@agent-storm/common';
+import {pluginThreadToolsShape, type OwnedPluginThreadParams} from '@agent-storm/common';
 import {mapObjectValues} from '@augment-vir/common';
 import {
     assertWrapValidShape,
@@ -75,12 +75,10 @@ export function assertPluginLaunchOwner({
     pluginLaunch,
     pluginId,
     ownerId,
-}: Readonly<{
-    threadId: string;
-    pluginLaunch: PluginLaunch | undefined;
-    pluginId: string;
-    ownerId: string;
-}>) {
+}: OwnedPluginThreadParams &
+    Readonly<{
+        pluginLaunch: PluginLaunch | undefined;
+    }>) {
     if (pluginLaunch?.pluginId !== pluginId || pluginLaunch.ownerId !== ownerId) {
         throw new Error(`Thread ${threadId} wasn't started by '${ownerId}'.`);
     }

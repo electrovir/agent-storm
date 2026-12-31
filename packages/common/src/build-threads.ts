@@ -221,6 +221,13 @@ export type PluginThread = Readonly<{
     origin: ThreadOrigin;
 }>;
 
+/** A thread that a plugin started for one of its owners, such as a bot. */
+export type OwnedPluginThreadParams = Readonly<{
+    threadId: string;
+    pluginId: string;
+    ownerId: string;
+}>;
+
 export type PluginThreadReference = SelectFrom<
     PluginThread,
     {
@@ -372,15 +379,27 @@ export type BuildServerExports = Readonly<{
      * for a thread that `pluginId` didn't start for `ownerId`, and for one that never existed.
      */
     sendToOwnedPluginThread(
-        params: Readonly<{
-            threadId: string;
-            text: string;
-            pluginId: string;
-            ownerId: string;
-        }>,
+        params: OwnedPluginThreadParams &
+            Readonly<{
+                text: string;
+            }>,
     ): Promise<void>;
     /** Undefined for a thread that is archived or never existed. */
     readPluginThread(threadId: string): Promise<PluginThread | undefined>;
+    /**
+     * Same as `readPluginThread` plus the thread's activity and worktree, but throws for a thread
+     * that `pluginId` didn't start for `ownerId`, archived or not, and for one that never existed.
+     */
+    readOwnedPluginThread(params: OwnedPluginThreadParams): Promise<
+        | (PluginThread &
+              Readonly<{
+                  /** Epoch milliseconds of the thread's latest activity. */
+                  updatedAt: number;
+                  /** Set once the thread moved into a worktree of its own. */
+                  worktreeBranch: string | undefined;
+              }>)
+        | undefined
+    >;
     /**
      * Moves every thread `pluginId` started for `from` to `to`, archived threads included, for a
      * plugin whose owner ids changed.
@@ -396,6 +415,11 @@ export type BuildServerExports = Readonly<{
     interruptPluginThread(threadId: string): Promise<void>;
     /** Same as archiving it from the sidebar, but leaves its worktree. */
     archivePluginThread(threadId: string): Promise<void>;
+    /**
+     * Same as `archivePluginThread`, but throws for a thread that `pluginId` didn't start for
+     * `ownerId`. Does nothing for an owned thread that is already archived.
+     */
+    archiveOwnedPluginThread(params: OwnedPluginThreadParams): Promise<void>;
     /**
      * Has `readEnv` give the variables of each thread `pluginId` started, each time that thread's
      * provider starts. Build never saves them, so they can hold secrets. `env` is set on the
