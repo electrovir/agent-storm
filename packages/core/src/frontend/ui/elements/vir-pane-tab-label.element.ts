@@ -1,7 +1,7 @@
 import {PaneStatus} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
 import {mapObjectValues} from '@augment-vir/common';
-import {css, guard, html, nothing, type HtmlInterpolation} from 'element-vir';
+import {css, guard, html, type HtmlInterpolation} from 'element-vir';
 import {
     createSizedIcon,
     LucideHourglassIcon,
@@ -14,7 +14,7 @@ import {
 import {defineAppElement} from '../define-app-element.js';
 import {spinAnimationCss, spinKeyframesCss} from './spin-styles.js';
 
-/** The status shown by a label that reserves space for an activity indicator. */
+/** The status a label shows an activity indicator for. */
 export function toPaneTabLabelStatus(status: PaneStatus | undefined) {
     return !status || status === PaneStatus.Idle || status === PaneStatus.Exited
         ? PaneStatus.None
@@ -25,11 +25,11 @@ const activityIndicators = mapObjectValues(
     {
         [PaneStatus.None]: undefined,
         [PaneStatus.Busy]: {
-            icon: createSizedIcon(LucideLoaderIcon, 12),
+            icon: createSizedIcon(LucideLoaderIcon, 14),
             title: 'Working',
         },
         [PaneStatus.Stalled]: {
-            icon: createSizedIcon(LucideHourglassIcon, 12),
+            icon: createSizedIcon(LucideHourglassIcon, 14),
             title: 'Unfinished work, but no sign of activity for a while. It may be stuck.',
         },
     } satisfies Record<
@@ -37,22 +37,19 @@ const activityIndicators = mapObjectValues(
         Readonly<{icon: ViraIconSvg; title: string}> | undefined
     >,
     (status, indicator) => {
-        const isBusy = status === PaneStatus.Busy;
-        const isStalled = status === PaneStatus.Stalled;
+        if (!indicator) {
+            return undefined;
+        }
         const template = html`
             <span
                 class="activity"
-                ${indicator ? tooltip(indicator.title) : nothing}
-                ?data-busy=${isBusy}
-                ?data-stalled=${isStalled}
+                ${tooltip(indicator.title)}
+                ?data-busy=${status === PaneStatus.Busy}
+                ?data-stalled=${status === PaneStatus.Stalled}
             >
-                ${indicator
-                    ? html`
-                          <${ViraIcon.assign({
-                              icon: indicator.icon,
-                          })}></${ViraIcon}>
-                      `
-                    : nothing}
+                <${ViraIcon.assign({
+                    icon: indicator.icon,
+                })}></${ViraIcon}>
             </span>
         `;
         return guard([status], () => template);
@@ -88,7 +85,7 @@ export const VirPaneTabLabel = defineAppElement<{
     iconContent?: HtmlInterpolation | undefined;
     /** Shown instead of `label`. */
     labelContent?: HtmlInterpolation | undefined;
-    /** When set, the label keeps room for the activity icon so tabs don't shift when it appears. */
+    /** An active status shows its activity indicator instead of the icon. */
     status?: PaneStatus | undefined;
 }>()({
     tagName: 'vir-pane-tab-label',
@@ -107,7 +104,6 @@ export const VirPaneTabLabel = defineAppElement<{
 
         .activity {
             display: inline-flex;
-            width: 12px;
             color: ${viraThemeByKeys.pink.foreground.header.foreground.value};
         }
 
@@ -124,14 +120,13 @@ export const VirPaneTabLabel = defineAppElement<{
     render({inputs}) {
         const iconContent = inputs.iconContent;
         const icon = iconContent == undefined ? inputs.icon : undefined;
-        const status = inputs.status;
         return html`
-            ${iconContent ??
-            (check.isDefined(icon)
-                ? (defaultIconBindings.get(icon) ?? createDefaultIconBinding(icon))
-                : missingIconBinding)}
+            ${activityIndicators[toPaneTabLabelStatus(inputs.status)] ||
+            (iconContent ??
+                (check.isDefined(icon)
+                    ? (defaultIconBindings.get(icon) ?? createDefaultIconBinding(icon))
+                    : missingIconBinding))}
             <span>${inputs.labelContent ?? inputs.label}</span>
-            ${status ? activityIndicators[toPaneTabLabelStatus(status)] : nothing}
         `;
     },
 });
