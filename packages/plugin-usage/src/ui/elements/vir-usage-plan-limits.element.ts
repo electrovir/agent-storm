@@ -81,13 +81,8 @@ export const usageCardStyles = css`
         align-items: center;
         gap: 8px;
 
-        & ${ViraIcon}, & .logo {
+        & ${ViraIcon} {
             flex-shrink: 0;
-        }
-
-        & .logo {
-            width: 16px;
-            height: 16px;
         }
 
         & h3 {
@@ -123,6 +118,42 @@ export const usageCardStyles = css`
     }
 `;
 
+/** The auth method's provider logo, or its custom provider's logo when it has one. */
+export function renderProviderLogo({
+    provider,
+    logoDataUrl,
+}: Readonly<{
+    provider: UsageProvider;
+    logoDataUrl: string | null | undefined;
+}>) {
+    return logoDataUrl
+        ? html`
+              <img
+                  src=${logoDataUrl}
+                  alt=""
+                  style=${css`
+                      flex-shrink: 0;
+                      width: 16px;
+                      height: 16px;
+                  `}
+              />
+          `
+        : html`
+              <${ViraIcon.assign({
+                  icon: providerLogos[provider],
+              })}></${ViraIcon}>
+          `;
+}
+
+/** The inline style that colors text in the auth method's color. Unset leaves the text color. */
+export function toAuthMethodColorStyle(color: AuthMethodColor | null | undefined) {
+    return color
+        ? css`
+              color: ${viraColorPalette[`vira-${color}-500`].value};
+          `
+        : nothing;
+}
+
 /** A card's provider logo and name, in the auth method's color, with `details` under the name. */
 export function renderUsageCardHeader({
     provider,
@@ -141,25 +172,12 @@ export function renderUsageCardHeader({
 }>) {
     return html`
         <div class="provider-header">
-            ${logoDataUrl
-                ? html`
-                      <img class="logo" src=${logoDataUrl} alt="" />
-                  `
-                : html`
-                      <${ViraIcon.assign({
-                          icon: providerLogos[provider],
-                      })}></${ViraIcon}>
-                  `}
+            ${renderProviderLogo({
+                provider,
+                logoDataUrl,
+            })}
             <div>
-                <h3
-                    style=${color
-                        ? css`
-                              color: ${viraColorPalette[`vira-${color}-500`].value};
-                          `
-                        : nothing}
-                >
-                    ${name}
-                </h3>
+                <h3 style=${toAuthMethodColorStyle(color)}>${name}</h3>
                 <div class="provider-details">${details}</div>
             </div>
         </div>

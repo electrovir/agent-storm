@@ -64,7 +64,11 @@ import {usageClient} from '../../util/usage-client.js';
 import {VirUsageApiKeys} from './vir-usage-api-keys.element.js';
 import {VirUsageBarChart} from './vir-usage-bar-chart.element.js';
 import {renderCost, toGroupBreakdownRow, VirUsageBreakdown} from './vir-usage-breakdown.element.js';
-import {VirUsagePlanLimits} from './vir-usage-plan-limits.element.js';
+import {
+    renderProviderLogo,
+    toAuthMethodColorStyle,
+    VirUsagePlanLimits,
+} from './vir-usage-plan-limits.element.js';
 
 const measureFormatters: Readonly<Record<UsageMeasure, (value: number) => string>> = {
     [UsageMeasure.Cost]: formatUsd,
@@ -957,6 +961,28 @@ export const VirUsageView = defineAppElement<{
                                       return {
                                           value: authMethod.key,
                                           label: authMethod.label,
+                                          labelTemplate: html`
+                                              <span
+                                                  style=${css`
+                                                      display: inline-flex;
+                                                      align-items: center;
+                                                      gap: 8px;
+                                                  `}
+                                              >
+                                                  ${renderProviderLogo({
+                                                      provider: authMethod.provider,
+                                                      logoDataUrl:
+                                                          authMethod.customProviderLogoDataUrl,
+                                                  })}
+                                                  <span
+                                                      style=${toAuthMethodColorStyle(
+                                                          authMethod.color,
+                                                      )}
+                                                  >
+                                                      ${authMethod.label}
+                                                  </span>
+                                              </span>
+                                          `,
                                       };
                                   }),
                                   selected: visibleAuthMethods.map(({key}) => key),
