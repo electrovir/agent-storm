@@ -54,6 +54,16 @@ export const storedBotsShape = defineShape({
             to: '',
         },
     ]),
+    /**
+     * Each bot's last unanswered question that already sent a notification, so an interrupted run
+     * or restart asking the same question again doesn't re-notify the user.
+     */
+    notifiedQuestions: nullableShape([
+        {
+            botId: '',
+            question: '',
+        },
+    ]),
 });
 
 export type StoredBots = typeof storedBotsShape.runtimeType;
