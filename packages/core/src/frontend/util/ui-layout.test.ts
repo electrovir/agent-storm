@@ -305,6 +305,75 @@ describe(createUiLayout.name, () => {
         });
     });
 
+    it('saves a write that a listener makes after the write it heard', async () => {
+        const originalFetch = client.fetchOverride;
+        const folder = '/fixture';
+        const {shared} = splitTabLayout(createTabLayout([]));
+        const initial = {
+            ...newestLayout,
+            tabLayouts: {
+                [folder]: shared,
+            },
+        };
+        const layoutLoaded = new DeferredPromise<undefined>();
+        const bothSaved = new DeferredPromise<undefined>();
+        const savedNodeIds: number[] = [];
+        client.fetchOverride = (_url, request, {path}) => {
+            if (path === uiLayoutEndpoint.path) {
+                return Response.json(initial);
+            }
+            assert.strictEquals(path, tabLayoutSaveEndpoint.path);
+            assert.isString(request.body);
+            savedNodeIds.push(JSON.parse(request.body).layout.nextNodeId);
+            if (savedNodeIds.length === 2) {
+                bothSaved.resolve(undefined);
+            }
+            return Response.json(initial);
+        };
+        const folderData = new Observable<FolderData>({
+            equalityCheck: undefined,
+            defaultValue: folderDataWithLayoutRevision(1),
+        });
+        const layout = createUiLayout(folderData);
+        function addNode() {
+            layout.updateTabLayout({
+                folder,
+                update(current) {
+                    const existing = assertWrap.isDefined(current);
+                    return {
+                        ...existing,
+                        nextNodeId: existing.nextNodeId + 1,
+                    };
+                },
+            });
+        }
+        const stopLoading = layout.listen(false, () => {
+            layoutLoaded.resolve(undefined);
+        });
+        try {
+            await layoutLoaded.promise;
+            stopLoading();
+            let hasWritten = false;
+            layout.listen(false, () => {
+                if (!hasWritten) {
+                    hasWritten = true;
+                    addNode();
+                }
+            });
+            addNode();
+            await bothSaved.promise;
+
+            assert.deepEquals(savedNodeIds, [
+                shared.nextNodeId + 1,
+                shared.nextNodeId + 2,
+            ]);
+        } finally {
+            layout.destroy();
+            folderData.destroy();
+            client.fetchOverride = originalFetch;
+        }
+    });
+
     it('saves the activity bar values applied before a queued write starts', async () => {
         const originalFetch = client.fetchOverride;
         const layoutLoaded = new DeferredPromise<undefined>();

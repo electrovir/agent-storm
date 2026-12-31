@@ -325,6 +325,16 @@ export function createUiLayout(
                 value: selection,
             });
         }
+        /** Queued first, so a write that a listener makes is saved after this one. */
+        void save(() => {
+            return fetchApi(tabLayoutSaveEndpoint, HttpMethod.Put, {
+                requestData: {
+                    ...parsePaneGroupKey(folder),
+                    layout: isSharedChanged ? shared : undefined,
+                    selection: isSelectionChanged ? selection : undefined,
+                },
+            });
+        });
         observable.setValue({
             layout: {
                 ...current,
@@ -359,15 +369,6 @@ export function createUiLayout(
                 sharedRootId: observable.value.layout?.tabLayouts[folder]?.rootId,
             });
         }
-        void save(() => {
-            return fetchApi(tabLayoutSaveEndpoint, HttpMethod.Put, {
-                requestData: {
-                    ...parsePaneGroupKey(folder),
-                    layout: isSharedChanged ? shared : undefined,
-                    selection: isSelectionChanged ? selection : undefined,
-                },
-            });
-        });
     }
 
     function* readRememberedValues({window, browser, key}: Readonly<RememberedSelection>) {
