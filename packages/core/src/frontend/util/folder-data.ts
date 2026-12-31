@@ -113,15 +113,39 @@ export type FolderData = PartialWithUndefined<{
     folderInfo: ReadonlyMap<string, FolderInfo>;
 };
 
+function readFrontendBuildId(
+    page: Readonly<
+        SelectFrom<
+            Document,
+            {
+                querySelector: true;
+            }
+        >
+    >,
+) {
+    return page.querySelector('script[type="module"][src]')?.getAttribute('src') || undefined;
+}
+
 /**
- * The entry script this page loaded, which the server reports as `frontendBuildId` for the build it
- * now serves. Undefined outside a built page, such as in tests.
+ * Whether the server serves a different build than the page that loaded `ownBuildId`. Reads
+ * `index.html` itself rather than the listing's `frontendBuildId`, because an outdated page can
+ * fail its shape check on every listing and so never see that field. False when `index.html` can't
+ * be read.
  */
-function readOwnFrontendBuildId() {
-    return (
-        globalThis.document.querySelector('script[type="module"][src]')?.getAttribute('src') ||
-        undefined
+export async function isServedBuildOutdated(ownBuildId: string | undefined) {
+    if (!ownBuildId) {
+        return false;
+    }
+    const response = await globalThis.fetch('/', {
+        cache: 'no-store',
+    });
+    if (!response.ok) {
+        return false;
+    }
+    const servedBuildId = readFrontendBuildId(
+        new DOMParser().parseFromString(await response.text(), 'text/html'),
     );
+    return !!servedBuildId && servedBuildId !== ownBuildId;
 }
 
 export type FolderDataObservable = ReturnType<typeof createFolderData>;
@@ -154,6 +178,13 @@ export function createFolderData() {
     });
     const destroyObservable = observable.destroy.bind(observable);
     const ownFrontendBuild: {id?: string | undefined} = {};
+    /**
+     * The entry script this page loaded, which the server reports as `frontendBuildId` for the
+     * build it now serves. Undefined outside a built page, such as in tests.
+     */
+    function readCachedBuildId() {
+        return getOrSet(ownFrontendBuild, 'id', () => readFrontendBuildId(globalThis.document));
+    }
     const fetched: {
         settings: FolderSettingsSnapshot | undefined;
         updateStatus: UpdateStatus | undefined;
@@ -257,9 +288,7 @@ export function createFolderData() {
                 return;
             } else if (
                 (listing.user && !check.deepEquals(readLoginState().user, listing.user)) ||
-                (listing.frontendBuildId &&
-                    listing.frontendBuildId !==
-                        getOrSet(ownFrontendBuild, 'id', readOwnFrontendBuildId))
+                (listing.frontendBuildId && listing.frontendBuildId !== readCachedBuildId())
             ) {
                 lastHandledRefresh = refreshNumber;
                 reloadOnce();
@@ -371,6 +400,10 @@ export function createFolderData() {
                 ...observable.value,
                 loadError: extractErrorMessage(error),
             });
+            /** The backend may be down, which the backend watchdog handles. */
+            if (await isServedBuildOutdated(readCachedBuildId()).catch(() => false)) {
+                reloadOnce();
+            }
         }
     }
 

@@ -13,7 +13,7 @@ import {describe, it} from '@augment-vir/test';
 import {HttpMethod} from '@rest-vir/api';
 import {convertDuration} from 'date-vir';
 import {client} from './api-client.js';
-import {createFolderData} from './folder-data.js';
+import {createFolderData, isServedBuildOutdated} from './folder-data.js';
 import {localStorageClient} from './local-storage-client.js';
 
 function createListing({
@@ -614,6 +614,52 @@ describe(createFolderData.name, () => {
             folderData.destroy();
             client.fetchOverride = originalFetch;
             localStorageClient.sidebarSnapshot.write(originalSnapshot);
+        }
+    });
+});
+
+describe(isServedBuildOutdated.name, () => {
+    it('compares the build that index.html serves and skips a failed read', async () => {
+        const originalFetch = globalThis.fetch;
+        function serve(response: Response) {
+            globalThis.fetch = () => Promise.resolve(response);
+        }
+        function servePage(buildId: string) {
+            serve(
+                new Response(
+                    `<!doctype html><html><head><script type="module" src="${buildId}"></script></head></html>`,
+                ),
+            );
+        }
+        try {
+            servePage('/index-old.js');
+            const isSameBuildOutdated = await isServedBuildOutdated('/index-old.js');
+            servePage('/index-new.js');
+            const isNewBuildOutdated = await isServedBuildOutdated('/index-old.js');
+            const isTestPageOutdated = await isServedBuildOutdated(undefined);
+            serve(
+                new Response('', {
+                    status: HttpStatus.BadGateway,
+                }),
+            );
+            const isFailedReadOutdated = await isServedBuildOutdated('/index-old.js');
+
+            assert.deepEquals(
+                {
+                    isSameBuildOutdated,
+                    isNewBuildOutdated,
+                    isTestPageOutdated,
+                    isFailedReadOutdated,
+                },
+                {
+                    isSameBuildOutdated: false,
+                    isNewBuildOutdated: true,
+                    isTestPageOutdated: false,
+                    isFailedReadOutdated: false,
+                },
+            );
+        } finally {
+            globalThis.fetch = originalFetch;
         }
     });
 });
