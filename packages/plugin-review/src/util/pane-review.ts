@@ -10,13 +10,16 @@ import {
 } from '@agent-storm/common';
 import {
     addTab,
+    closeTab,
     type FolderDataObservable,
     type FolderSessionsObservable,
+    type TabLayout,
     type UiLayoutObservable,
 } from '@agent-storm/core/frontend';
 import {check} from '@augment-vir/assert';
 import {
     extractErrorMessage,
+    getObjectTypedKeys,
     mapObjectValues,
     pickObjectKeys,
     wait,
@@ -185,6 +188,61 @@ export function createReviewTrustRequest({
         kind,
         name: names[kind],
     };
+}
+
+/**
+ * Ensures `current` has one tab for `origin` pointing at `threadId`, closing any older or duplicate
+ * tab for the same origin. Keeps each group's active tab when adding in the background.
+ */
+export function upsertReviewThreadTab(
+    current: Readonly<TabLayout>,
+    {
+        threadId,
+        origin,
+    }: Readonly<{
+        threadId: string;
+        origin: ThreadOrigin;
+    }>,
+): Readonly<TabLayout> {
+    const tabId = `${aiChatPaneId}:${threadId}`;
+    const tabName = threadTabNames[origin];
+    const staleTabIds = getObjectTypedKeys(current.tabs).filter((existingTabId) => {
+        const existingTab = current.tabs[existingTabId];
+        return (
+            existingTabId !== tabId &&
+            existingTab?.kind === aiChatPaneId &&
+            existingTab.name === tabName
+        );
+    });
+    if (current.tabs[tabId]) {
+        return staleTabIds.length
+            ? staleTabIds.reduce((layout, staleTabId) => closeTab(layout, staleTabId), current)
+            : current;
+    }
+    const added = addTab(current, {
+        tab: {
+            id: tabId,
+            kind: aiChatPaneId,
+            name: tabName,
+            state: {
+                threadId,
+            },
+        },
+    });
+    const withBackgroundFocus = {
+        ...added,
+        groups: mapObjectValues(added.groups, (groupId, group) => {
+            return {
+                ...group,
+                activeTabId: current.groups[groupId]?.activeTabId || group.activeTabId,
+            };
+        }),
+        activeGroupId: current.activeGroupId,
+    };
+    return staleTabIds.reduce(
+        (layout, staleTabId) => closeTab(layout, staleTabId),
+        withBackgroundFocus,
+    );
 }
 
 export type PaneReviewObservable = ReturnType<typeof createPaneReview>;
@@ -371,7 +429,7 @@ export function createPaneReview({
         }
     }
 
-    /** Adds a background tab for a newly found Review or Watch thread. */
+    /** Adds a background tab for a newly found Review or Watch thread, replacing any older one. */
     function addThreadTab({
         threadId,
         origin,
@@ -387,29 +445,13 @@ export function createPaneReview({
         uiLayout.updateTabLayout({
             folder: layoutKey,
             update(current) {
-                if (!current || current.tabs[tabId]) {
-                    return current;
-                }
-                const added = addTab(current, {
-                    tab: {
-                        id: tabId,
-                        kind: aiChatPaneId,
-                        name: threadTabNames[origin],
-                        state: {
-                            threadId,
-                        },
-                    },
-                });
-                return {
-                    ...added,
-                    groups: mapObjectValues(added.groups, (groupId, group) => {
-                        return {
-                            ...group,
-                            activeTabId: current.groups[groupId]?.activeTabId || group.activeTabId,
-                        };
-                    }),
-                    activeGroupId: current.activeGroupId,
-                };
+                return (
+                    current &&
+                    upsertReviewThreadTab(current, {
+                        threadId,
+                        origin,
+                    })
+                );
             },
         });
     }
