@@ -44,6 +44,7 @@ import {assertWrapValidShape, parseJsonWithShape} from 'object-shape-tester';
 import {BotInstallAction, BotRunStatus, BotState, BotUpdateStep} from '../bots-api.js';
 import {BotsNotificationName, botsNotificationTypes} from '../notification-types.js';
 import {spendBreachMessages} from '../util/bot-reports.js';
+import {findStartOfDayTimestamp} from '../util/bot-spend-limit.js';
 
 /** The data folder is read when the modules load, so it's set before they're imported. */
 const testDir = mkdtempSync(join(tmpdir(), 'agent-storm-bots-server-'));
@@ -181,7 +182,7 @@ async function startTestServer(
         buildReady: Promise<void>;
         /** The `bots.json` the server starts with. */
         storedBots: unknown;
-        /** What the fake Usage plugin reports for any bot's 24-hour thread cost. */
+        /** What the fake Usage plugin reports for any bot's daily thread cost. */
         costUsd: number;
     }> = {},
 ) {
@@ -334,11 +335,13 @@ async function startTestServer(
         },
     } satisfies Partial<BuildServerExports> as Partial<BuildServerExports> as BuildServerExports;
 
+    const readCostSinceValues: number[] = [];
     const usage =
         costUsd == undefined
             ? undefined
             : ({
-                  readThreadsCost() {
+                  readThreadsCost({since}) {
+                      readCostSinceValues.push(since);
                       return Promise.resolve({
                           costUsd,
                           hasUnpricedTokens: false,
@@ -1063,7 +1066,7 @@ describe('failing bots', () => {
 });
 
 describe('spend limit bypass', () => {
-    it('reports 24-hour spend and allows AI runs while bypassed until expiry', async () => {
+    it('reports daily spend since local midnight and allows AI runs while bypassed until expiry', async () => {
         const test = await startTestServer('spend-bypass', {
             costUsd: 513.46,
         });
@@ -1080,13 +1083,18 @@ describe('spend limit bypass', () => {
                 },
                 env: undefined,
             });
+            const startOfDayBefore = findStartOfDayTimestamp();
+            const spendBreach = (await test.readBot(aiBot)).spendBreach;
+            const startOfDayAfter = findStartOfDayTimestamp();
             assert.strictEquals(
-                (await test.readBot(aiBot)).spendBreach,
+                spendBreach,
                 spendBreachMessages.overLimit({
                     costUsd: 513.46,
                     maxSpendPerDayUsd: 500,
                 }),
             );
+            const lastSince = assertWrap.isDefined(test.readCostSinceValues.at(-1));
+            assert.isTrue(lastSince === startOfDayBefore || lastSince === startOfDayAfter);
 
             const callAgentStorm = await test.startRun(aiBot);
             const blockedResponse = await callAgentStorm('startAi', {

@@ -8,6 +8,14 @@ import {
 } from 'date-vir';
 
 /**
+ * Epoch milliseconds of midnight at the start of the current calendar day in `now`'s timezone.
+ * Defaults to the user's current timezone.
+ */
+export function findStartOfDayTimestamp(now: Readonly<FullDate> = getNowInUserTimezone()) {
+    return toTimestamp(clearTime(now));
+}
+
+/**
  * Epoch milliseconds of midnight at the start of the next calendar day in `now`'s timezone.
  * Defaults to the user's current timezone.
  */

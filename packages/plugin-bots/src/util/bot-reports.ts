@@ -9,13 +9,13 @@ export const spendBreachMessages = {
         costUsd,
         maxSpendPerDayUsd,
     }: Readonly<{costUsd: number; maxSpendPerDayUsd: number}>) {
-        return `${costReportStart}${costUsd.toFixed(2)} in the last 24 hours, reaching its $${maxSpendPerDayUsd} limit.`;
+        return `${costReportStart}${costUsd.toFixed(2)} today, reaching its $${maxSpendPerDayUsd} limit.`;
     },
 };
 
 /**
  * A stable key for spend-limit report lines so repeated threshold messages in one run collapse even
- * when the 24-hour dollar amount shifts between checks.
+ * when the daily dollar amount shifts between checks.
  */
 function readSpendLimitReportKey(line: string) {
     if (line.startsWith(costReportStart)) {

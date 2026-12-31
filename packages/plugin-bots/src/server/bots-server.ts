@@ -66,7 +66,7 @@ import {BotsNotificationName, botsNotificationTypes} from '../notification-types
 import {buildEfforts, buildProviders} from '../util/bot-ai-build.js';
 import {findMissingBotArgs, toBotArgv} from '../util/bot-args.js';
 import {dedupeSpendLimitReports} from '../util/bot-reports.js';
-import {isSpendLimitBypassed} from '../util/bot-spend-limit.js';
+import {findStartOfDayTimestamp, isSpendLimitBypassed} from '../util/bot-spend-limit.js';
 import {
     findLaneThread,
     listBotAiThreadIds,
@@ -432,7 +432,7 @@ export default definePluginServer({
             });
         }
 
-        async function readBotCostLast24h({
+        async function readBotCostToday({
             botId,
             usage,
         }: Readonly<{
@@ -447,16 +447,7 @@ export default definePluginServer({
                     }),
                     ...(state.runs.get(botId) || []).flatMap((stored) => stored.startedThreadIds),
                 ],
-                since:
-                    Date.now() -
-                    convertDuration(
-                        {
-                            hours: 24,
-                        },
-                        {
-                            milliseconds: true,
-                        },
-                    ).milliseconds,
+                since: findStartOfDayTimestamp(),
             });
         }
 
@@ -472,7 +463,7 @@ export default definePluginServer({
             ) {
                 return undefined;
             }
-            const cost = await readBotCostLast24h({
+            const cost = await readBotCostToday({
                 botId: run.botId,
                 usage: await waitForPlugin(usageExportsKey),
             });
@@ -704,7 +695,7 @@ export default definePluginServer({
                     ? undefined
                     : findSpendBreach({
                           maxSpendPerDayUsd,
-                          cost: await readBotCostLast24h({
+                          cost: await readBotCostToday({
                               botId: bot.botId,
                               usage,
                           }),

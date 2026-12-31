@@ -49,7 +49,7 @@ export function createBotSettingsFields(bot: Readonly<BotInfo>): BotSettingsFiel
         },
         [BotSettingsField.MaxSpendPerDayUsd]: {
             type: ViraFormFieldType.Number,
-            label: 'Most AI spend in any 24 hours, in USD',
+            label: 'Most AI spend per day, in USD',
             value: bot.settings.limits?.maxSpendPerDayUsd ?? undefined,
             placeholder:
                 bot.defaultLimits?.maxSpendPerDayUsd == undefined

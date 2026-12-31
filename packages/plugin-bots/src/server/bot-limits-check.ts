@@ -22,8 +22,8 @@ export function readBotLimits({
 }
 
 /**
- * Why a bot that spent `cost` in the last 24 hours can't run more AI, if it can't. `cost` is
- * undefined without the Usage plugin.
+ * Why a bot that spent `cost` today can't run more AI, if it can't. `cost` is undefined without the
+ * Usage plugin.
  */
 export function findSpendBreach({
     maxSpendPerDayUsd,
