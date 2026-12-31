@@ -136,6 +136,16 @@ function indexPricePrefixesByHost(history: ModelPriceHistory) {
 }
 
 /**
+ * LiteLLM lists some first-party models only under their provider's prefix (for example,
+ * `gemini/gemini-4-neon` without an unprefixed `gemini-4-neon` entry).
+ */
+const firstPartyPricePrefixes = [
+    'gemini',
+    'anthropic',
+    'openai',
+];
+
+/**
  * Finds `model`'s price changes under the names providers report it by, which can carry a
  * context-window suffix such as `[1m]` or a release date the list leaves off. The list prices a
  * model each host serves under the host's own prefix, such as `together_ai/` for `api.together.ai`,
@@ -181,6 +191,14 @@ function findModelPriceChanges({
         const changes = history[name];
         if (check.isDefined(changes)) {
             return changes;
+        }
+    }
+    for (const prefix of firstPartyPricePrefixes) {
+        for (const name of names) {
+            const changes = history[`${prefix}/${name}`];
+            if (check.isDefined(changes)) {
+                return changes;
+            }
         }
     }
     return undefined;

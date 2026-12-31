@@ -105,6 +105,42 @@ describe(findModelPriceChange.name, () => {
             ],
         );
     });
+    it('falls back to first-party provider prefixes when unprefixed entries are missing', () => {
+        const prefixedHistory: ModelPriceHistory = {
+            ...history,
+            'gemini/gemini-4-neon': [
+                {
+                    effectiveAt: 0,
+                    price: assertWrap.isDefined(prices['gpt-5.5']),
+                },
+            ],
+            'anthropic/claude-opus-5': [
+                {
+                    effectiveAt: 0,
+                    price: raisedPrice,
+                },
+            ],
+        };
+        assert.deepEquals(
+            [
+                'gemini-4-neon',
+                'gemini-4-neon[1m]',
+                'claude-opus-5',
+            ].map((model) => {
+                return findModelPriceChange({
+                    history: prefixedHistory,
+                    customProviderBaseUrl: undefined,
+                    model,
+                    occurredAt: 1500,
+                })?.price;
+            }),
+            [
+                prices['gpt-5.5'],
+                prices['gpt-5.5'],
+                prices['claude-opus-5'],
+            ],
+        );
+    });
 });
 
 describe('findModelPriceChange for a custom provider', () => {
