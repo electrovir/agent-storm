@@ -6,9 +6,11 @@ import {
     findNearestFolderSetting,
     finishedPrStatuses,
     GitHubReviewState,
+    isOwedReviewStatus,
     ManualReviewStatus,
     PaneStatus,
     parseInsertedCodeOwners,
+    PrReviewNotReadyReason,
     PrStatus,
     RawActorType,
     RawAuthorAssociation,
@@ -31,6 +33,7 @@ import {
     type ReviewQueue,
     type ReviewQueuePr,
 } from '@agent-storm/common';
+import {type PrStatusOverride} from '@agent-storm/core/server';
 import {assertWrap, check} from '@augment-vir/assert';
 import {
     arrayToObject,
@@ -944,8 +947,9 @@ async function resolvePrQueue({
                         (!!manualReview?.folder && isWritingReviewExplanations(manualReview.folder))
                             ? PaneStatus.Busy
                             : PaneStatus.None;
-                    const prStatus = toManualReviewPrStatus({
+                    const prStatusOverride = toManualReviewPrStatus({
                         prStatus: branchStatus,
+                        prUrl: pr.url,
                         review: manualReview,
                     });
                     /**
@@ -954,13 +958,15 @@ async function resolvePrQueue({
                      */
                     return isAwaitingViewerReview === pr.isAwaitingViewerReview &&
                         threadStatus === pr.threadStatus &&
-                        prStatus === pr.prStatus
+                        prStatusOverride.prStatus === pr.prStatus &&
+                        prStatusOverride.reviewNotReadyReason === pr.prReviewNotReadyReason
                         ? pr
                         : {
                               ...pr,
                               isAwaitingViewerReview,
                               threadStatus,
-                              prStatus,
+                              prStatus: prStatusOverride.prStatus,
+                              prReviewNotReadyReason: prStatusOverride.reviewNotReadyReason,
                           };
                 },
                 check.isDefined,
@@ -1359,59 +1365,101 @@ const submittedReviewStatuses: Readonly<Record<ManualReviewStatus, boolean>> = {
     [ManualReviewStatus.Started]: false,
 };
 
-/** Statuses that become `ReviewStarted` once a manual review starts on the branch. */
-const owedReviewStatuses: Readonly<Record<PrStatus, boolean>> = {
-    [PrStatus.None]: false,
-    [PrStatus.AwaitingReview]: true,
-    [PrStatus.ReviewStarted]: false,
-    [PrStatus.ReReviewRequested]: true,
-    [PrStatus.UnresolvedComments]: false,
-    [PrStatus.ChangesRequested]: false,
-    [PrStatus.Approved]: false,
-    [PrStatus.OthersRequestedChanges]: false,
-    [PrStatus.AwaitingOtherReviews]: false,
-    [PrStatus.ChecksFailed]: false,
-    [PrStatus.ReadyToMerge]: false,
-    [PrStatus.Merged]: false,
-    [PrStatus.Closed]: false,
-};
-
 /**
  * Turns a review the viewer owes into `ReviewStarted` once the manual review has finished setting
- * it up, its AI explanations are written, and watch mode is done changing the branch.
+ * it up, its AI explanations are written, and watch mode is done changing the branch. Otherwise
+ * reports why the review is not ready yet.
  */
 export function applyManualReviewStatus({
     prStatus,
-    isWatchModeBusy,
+    watchModeNotReadyReason,
     ...branch
 }: Readonly<
     ManualReviewTarget & {
         prStatus: PrStatus;
-        /** From watch mode's `isWatchModeBusy` for the branch's checkout. */
-        isWatchModeBusy: boolean;
+        /** From watch mode's `getWatchModeReviewNotReadyReason` for the branch's checkout. */
+        watchModeNotReadyReason: PrReviewNotReadyReason | undefined;
     }
->) {
-    if (!owedReviewStatuses[prStatus] || isWatchModeBusy) {
-        return prStatus;
-    }
-    return readManualReviewState(branch).then((review) => {
-        return toManualReviewPrStatus({
+>): MaybePromise<PrStatusOverride> {
+    if (!isOwedReviewStatus(prStatus)) {
+        return {
             prStatus,
-            review,
+        };
+    } else if (watchModeNotReadyReason) {
+        return {
+            prStatus,
+            reviewNotReadyReason: watchModeNotReadyReason,
+        };
+    } else {
+        return readManualReviewState(branch).then((review) => {
+            return toManualReviewPrStatus({
+                prStatus,
+                prUrl: branch.url,
+                review,
+            });
         });
-    });
+    }
 }
 
-function toManualReviewPrStatus({
+/** Why an owed review isn't ready once its manual review is past `Started` and idle. */
+const settledReviewNotReadyReasons: Readonly<
+    Record<Exclude<ManualReviewStatus, ManualReviewStatus.Started>, PrReviewNotReadyReason>
+> = {
+    [ManualReviewStatus.Approved]: PrReviewNotReadyReason.ManualReviewNotStarted,
+    [ManualReviewStatus.RequestedChanges]: PrReviewNotReadyReason.ManualReviewNotStarted,
+    [ManualReviewStatus.Commented]: PrReviewNotReadyReason.ManualReviewNotStarted,
+    [ManualReviewStatus.Aborted]: PrReviewNotReadyReason.ManualReviewAborted,
+    [ManualReviewStatus.PostFailed]: PrReviewNotReadyReason.ManualReviewPostFailed,
+};
+
+/** Exported for tests. */
+export function toManualReviewPrStatus({
     prStatus,
+    prUrl,
     review,
-}: Readonly<{prStatus: PrStatus; review: Readonly<ManualReviewState> | undefined}>) {
-    return owedReviewStatuses[prStatus] &&
-        review?.status === ManualReviewStatus.Started &&
-        !review.isPending &&
-        !(review.folder && isWritingReviewExplanations(review.folder))
-        ? PrStatus.ReviewStarted
-        : prStatus;
+}: Readonly<{
+    prStatus: PrStatus;
+    prUrl?: string | undefined;
+    review: Readonly<ManualReviewState> | undefined;
+}>): PrStatusOverride {
+    if (!isOwedReviewStatus(prStatus)) {
+        return {
+            prStatus,
+        };
+    } else if (review?.status === ManualReviewStatus.Started) {
+        if (review.isPending) {
+            return {
+                prStatus,
+                reviewNotReadyReason: PrReviewNotReadyReason.ManualReviewStarting,
+            };
+        } else if (review.folder && isWritingReviewExplanations(review.folder)) {
+            return {
+                prStatus,
+                reviewNotReadyReason: PrReviewNotReadyReason.WritingReviewExplanations,
+            };
+        } else {
+            return {
+                prStatus: PrStatus.ReviewStarted,
+            };
+        }
+    } else if (review?.isPending) {
+        return {
+            prStatus,
+            reviewNotReadyReason: PrReviewNotReadyReason.ManualReviewUpdating,
+        };
+    } else if (prUrl && isReviewRunning(prUrl)) {
+        return {
+            prStatus,
+            reviewNotReadyReason: PrReviewNotReadyReason.ManualReviewStarting,
+        };
+    } else {
+        return {
+            prStatus,
+            reviewNotReadyReason: review
+                ? settledReviewNotReadyReasons[review.status]
+                : PrReviewNotReadyReason.ManualReviewNotStarted,
+        };
+    }
 }
 
 /**

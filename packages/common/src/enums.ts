@@ -312,6 +312,58 @@ export enum PrStatus {
     Closed = 'closed',
 }
 
+/**
+ * Whether a PR with each status is waiting on the viewer's review, which is when it can carry a
+ * `PrReviewNotReadyReason` and become `ReviewStarted` once a manual review starts on the branch.
+ */
+export const owedReviewStatuses = {
+    [PrStatus.None]: false,
+    [PrStatus.AwaitingReview]: true,
+    [PrStatus.ReviewStarted]: false,
+    [PrStatus.ReReviewRequested]: true,
+    [PrStatus.UnresolvedComments]: false,
+    [PrStatus.ChangesRequested]: false,
+    [PrStatus.Approved]: false,
+    [PrStatus.OthersRequestedChanges]: false,
+    [PrStatus.AwaitingOtherReviews]: false,
+    [PrStatus.ChecksFailed]: false,
+    [PrStatus.ReadyToMerge]: false,
+    [PrStatus.Merged]: false,
+    [PrStatus.Closed]: false,
+} as const satisfies Record<PrStatus, boolean>;
+
+/** A {@link PrStatus} that is waiting on the viewer's review. */
+export type OwedReviewStatus = {
+    [Status in PrStatus]: (typeof owedReviewStatuses)[Status] extends true ? Status : never;
+}[PrStatus];
+
+export function isOwedReviewStatus(prStatus: PrStatus): prStatus is OwedReviewStatus {
+    return owedReviewStatuses[prStatus];
+}
+
+/**
+ * Why a PR whose review is requested (`AwaitingReview` or `ReReviewRequested`) has not become
+ * `ReviewStarted` yet.
+ */
+export enum PrReviewNotReadyReason {
+    /** Watch mode is running a pass on the branch. */
+    WatchModeWorking = 'watchModeWorking',
+    /** PR checks are still running while watch mode is enabled. */
+    ChecksRunning = 'checksRunning',
+    /** No manual review has been started for the current review request yet. */
+    ManualReviewNotStarted = 'manualReviewNotStarted',
+    /** The manual review is still being set up. */
+    ManualReviewStarting = 'manualReviewStarting',
+    /** An AI Review thread is still writing file explanations for the manual review. */
+    WritingReviewExplanations = 'writingReviewExplanations',
+    /** The manual review was aborted. */
+    ManualReviewAborted = 'manualReviewAborted',
+    /** Posting the previous manual review verdict failed. */
+    ManualReviewPostFailed = 'manualReviewPostFailed',
+    /** Another manual review action is still running. */
+    ManualReviewUpdating = 'manualReviewUpdating',
+}
+
 /** Statuses of a PR that's no longer open. */
 export const finishedPrStatuses: Readonly<Record<PrStatus, boolean>> = {
     [PrStatus.None]: false,

@@ -3,6 +3,8 @@
 import {
     GitHubPollingDisableReason,
     GitHubReviewState,
+    ManualReviewStatus,
+    PrReviewNotReadyReason,
     PrStatus,
     RawActorType,
     RawAuthorAssociation,
@@ -13,7 +15,7 @@ import {
     reviewQueueResponseShape,
 } from '@agent-storm/common';
 import {assert, assertWrap, waitUntil} from '@augment-vir/assert';
-import {createArray, selectFrom} from '@augment-vir/common';
+import {createArray, DeferredPromise, selectFrom} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {calculateRelativeDate, getNowInUtcTimezone, toTimestamp} from 'date-vir';
 import {mkdtempSync, rmSync} from 'node:fs';
@@ -41,11 +43,14 @@ const {
     readReviewPr,
     restoreReviewPrCache,
     stopPrQueues,
+    toManualReviewPrStatus,
     toReviewers,
     toViewerReviewRequests,
 } = await import('./github-review-queue.js');
 const {setReviewHost} = await import('./review-host.js');
 const {testReviewHost} = await import('./review-host.mock.js');
+const {trackReviewRun} = await import('./manual-review-state.js');
+const {writeReviewExplanations} = await import('./review-explanations.js');
 
 const login = 'reviewer';
 
@@ -993,5 +998,163 @@ describe(restoreReviewPrCache.name, () => {
                 force: true,
             });
         }
+    });
+});
+
+describe(toManualReviewPrStatus.name, () => {
+    it('explains why an owed review is not ready yet and marks it started once ready', () => {
+        assert.deepEquals(
+            [
+                toManualReviewPrStatus({
+                    prStatus: PrStatus.Approved,
+                    review: undefined,
+                }),
+                toManualReviewPrStatus({
+                    prStatus: PrStatus.AwaitingReview,
+                    review: undefined,
+                }),
+                toManualReviewPrStatus({
+                    prStatus: PrStatus.AwaitingReview,
+                    review: {
+                        status: ManualReviewStatus.Started,
+                        isPending: true,
+                        lastUpdatedAt: 1,
+                    },
+                }),
+                toManualReviewPrStatus({
+                    prStatus: PrStatus.AwaitingReview,
+                    review: {
+                        status: ManualReviewStatus.Aborted,
+                        isPending: false,
+                        lastUpdatedAt: 1,
+                    },
+                }),
+                toManualReviewPrStatus({
+                    prStatus: PrStatus.AwaitingReview,
+                    review: {
+                        status: ManualReviewStatus.PostFailed,
+                        isPending: false,
+                        lastUpdatedAt: 1,
+                    },
+                }),
+                toManualReviewPrStatus({
+                    prStatus: PrStatus.ReReviewRequested,
+                    review: {
+                        status: ManualReviewStatus.RequestedChanges,
+                        isPending: false,
+                        lastUpdatedAt: 1,
+                    },
+                }),
+                toManualReviewPrStatus({
+                    prStatus: PrStatus.AwaitingReview,
+                    review: {
+                        status: ManualReviewStatus.Started,
+                        isPending: false,
+                        lastUpdatedAt: 1,
+                    },
+                }),
+            ],
+            [
+                {
+                    prStatus: PrStatus.Approved,
+                },
+                {
+                    prStatus: PrStatus.AwaitingReview,
+                    reviewNotReadyReason: PrReviewNotReadyReason.ManualReviewNotStarted,
+                },
+                {
+                    prStatus: PrStatus.AwaitingReview,
+                    reviewNotReadyReason: PrReviewNotReadyReason.ManualReviewStarting,
+                },
+                {
+                    prStatus: PrStatus.AwaitingReview,
+                    reviewNotReadyReason: PrReviewNotReadyReason.ManualReviewAborted,
+                },
+                {
+                    prStatus: PrStatus.AwaitingReview,
+                    reviewNotReadyReason: PrReviewNotReadyReason.ManualReviewPostFailed,
+                },
+                {
+                    prStatus: PrStatus.ReReviewRequested,
+                    reviewNotReadyReason: PrReviewNotReadyReason.ManualReviewNotStarted,
+                },
+                {
+                    prStatus: PrStatus.ReviewStarted,
+                },
+            ],
+        );
+    });
+    it('reports a pending or running review and explanations still being written', async () => {
+        const prUrl = 'https://github.com/example/repo/pull/1';
+        const startedReview = {
+            status: ManualReviewStatus.Started,
+            isPending: false,
+            lastUpdatedAt: 1,
+        };
+        const abortedReview = {
+            status: ManualReviewStatus.Aborted,
+            isPending: false,
+            lastUpdatedAt: 1,
+        };
+        function readReasons() {
+            return [
+                abortedReview,
+                {
+                    ...abortedReview,
+                    isPending: true,
+                },
+            ].map((review) => {
+                return toManualReviewPrStatus({
+                    prStatus: PrStatus.AwaitingReview,
+                    prUrl,
+                    review,
+                }).reviewNotReadyReason;
+            });
+        }
+
+        const idleReasons = readReasons();
+        const run = new DeferredPromise<undefined>();
+        const tracked = trackReviewRun({
+            prUrl,
+            run() {
+                return run.promise;
+            },
+        });
+        const runningReasons = readReasons();
+        run.resolve(undefined);
+        await tracked;
+
+        const folder = join(tmpdir(), 'agent-storm-missing-review-folder');
+        const writing = writeReviewExplanations({
+            folder,
+            prUrl,
+        });
+        const writingStatus = toManualReviewPrStatus({
+            prStatus: PrStatus.AwaitingReview,
+            review: {
+                ...startedReview,
+                folder,
+            },
+        });
+        await writing;
+
+        assert.deepEquals(
+            {
+                idleReasons,
+                runningReasons,
+                writingReason: writingStatus.reviewNotReadyReason,
+            },
+            {
+                idleReasons: [
+                    PrReviewNotReadyReason.ManualReviewAborted,
+                    PrReviewNotReadyReason.ManualReviewUpdating,
+                ],
+                runningReasons: [
+                    PrReviewNotReadyReason.ManualReviewStarting,
+                    PrReviewNotReadyReason.ManualReviewUpdating,
+                ],
+                writingReason: PrReviewNotReadyReason.WritingReviewExplanations,
+            },
+        );
     });
 });

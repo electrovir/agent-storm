@@ -1,9 +1,10 @@
 // cspell:words meslo menlo
 
-import {PaneStatus, PrStatus, type ReviewQueuePr} from '@agent-storm/common';
+import {isOwedReviewStatus, PaneStatus, PrStatus, type ReviewQueuePr} from '@agent-storm/common';
 import {
     defineAppElement,
     formatAwaitedReviewersTooltip,
+    formatReviewNotReadyTooltip,
     prStatusIcons,
     sidebarContextMenuOffset,
     sidebarTooltipOptions,
@@ -277,7 +278,13 @@ export const VirReviewSidebarRow = defineAppElement<{
                       fallback: statusDisplay.tooltips[PrStatus.AwaitingOtherReviews],
                       awaitedReviewers: inputs.pr.prAwaitedReviewers,
                   })
-                : statusDisplay.tooltips[inputs.pr.prStatus];
+                : statusDisplay.includeReviewNotReadyReason &&
+                    isOwedReviewStatus(inputs.pr.prStatus)
+                  ? formatReviewNotReadyTooltip({
+                        prStatus: inputs.pr.prStatus,
+                        reason: inputs.pr.prReviewNotReadyReason,
+                    })
+                  : statusDisplay.tooltips[inputs.pr.prStatus];
 
         return html`
             <${ViraMenuTrigger.assign({

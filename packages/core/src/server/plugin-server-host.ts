@@ -368,6 +368,12 @@ export type PluginServerHost = Readonly<{
     serveSandboxedPage(path: string): Promise<string>;
 }>;
 
+/** Result of a plugin's `overridePrStatus` hook. */
+export type PrStatusOverride = Readonly<{
+    prStatus: PrStatus;
+    reviewNotReadyReason?: PrReviewNotReadyReason | undefined;
+}>;
+
 /** What a plugin's server part adds to the app's own folder info. */
 export type PluginFolderHooks = Readonly<{
     /** Stops and archives the requesting account's threads across the repo's worktrees. */
@@ -384,7 +390,7 @@ export type PluginFolderHooks = Readonly<{
                   branchName: string;
                   url?: string | undefined;
               }>,
-          ) => MaybePromise<PrStatus>)
+          ) => MaybePromise<PrStatus | PrStatusOverride>)
         | undefined;
     /** The folder's watch mode state. */
     readWatchMode?: ((folder: string) => FolderInfo['watchMode']) | undefined;

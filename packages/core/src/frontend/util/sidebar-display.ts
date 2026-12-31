@@ -2,6 +2,9 @@ import {
     type AwaitedReviewers,
     finishedPrStatuses,
     type FolderInfo,
+    isOwedReviewStatus,
+    type OwedReviewStatus,
+    PrReviewNotReadyReason,
     PrStatus,
     SidebarSorting,
 } from '@agent-storm/common';
@@ -63,12 +66,16 @@ export const prStatusIcons: Record<PrStatus, ViraIconSvg | undefined> = {
 export const localChangesIcon = createPrRingIcon(Ring116Icon, ViraThemeColorName.grey);
 export const localChangesTooltip = 'Has uncommitted or not pushed changes.';
 
+const owedReviewOpenings: Readonly<Record<OwedReviewStatus, string>> = {
+    [PrStatus.AwaitingReview]: 'Your review is requested, but',
+    [PrStatus.ReReviewRequested]: 'You requested changes and were asked to review again, but',
+};
+
 export const prStatusTooltips: Record<PrStatus, string> = {
     [PrStatus.None]: '',
-    [PrStatus.AwaitingReview]: 'Your review is requested, but it is not ready to review yet.',
+    [PrStatus.AwaitingReview]: `${owedReviewOpenings[PrStatus.AwaitingReview]} it is not ready to review yet.`,
     [PrStatus.ReviewStarted]: 'Ready for your review.',
-    [PrStatus.ReReviewRequested]:
-        'You requested changes and were asked to review again, but it is not ready to review yet.',
+    [PrStatus.ReReviewRequested]: `${owedReviewOpenings[PrStatus.ReReviewRequested]} it is not ready to review yet.`,
     [PrStatus.UnresolvedComments]: 'PR has unresolved comments.',
     [PrStatus.ChangesRequested]: 'You requested changes on this PR.',
     [PrStatus.OthersRequestedChanges]: 'Someone else requested changes on this PR.',
@@ -108,6 +115,35 @@ export function formatAwaitedReviewersTooltip({
     return parts.length ? `${prefix} ${joinWithFinalConjunction(parts)}.` : fallback;
 }
 
+const reviewNotReadyReasonClauses: Readonly<Record<PrReviewNotReadyReason, string>> = {
+    [PrReviewNotReadyReason.WatchModeWorking]: 'watch mode is still working on this PR',
+    [PrReviewNotReadyReason.ChecksRunning]: 'PR checks are still running',
+    [PrReviewNotReadyReason.ManualReviewNotStarted]: 'manual review has not started yet',
+    [PrReviewNotReadyReason.ManualReviewStarting]: 'manual review is still starting',
+    [PrReviewNotReadyReason.WritingReviewExplanations]:
+        'AI review explanations are still being written',
+    [PrReviewNotReadyReason.ManualReviewAborted]: 'manual review was aborted',
+    [PrReviewNotReadyReason.ManualReviewPostFailed]: 'posting your previous review failed',
+    [PrReviewNotReadyReason.ManualReviewUpdating]: 'a manual review action is still running',
+};
+
+/**
+ * Explains why an `AwaitingReview` or `ReReviewRequested` PR is not ready to review yet, falling
+ * back to {@link prStatusTooltips} when no specific reason is known.
+ */
+export function formatReviewNotReadyTooltip({
+    prStatus,
+    reason,
+}: Readonly<{
+    prStatus: OwedReviewStatus;
+    reason: PrReviewNotReadyReason | undefined;
+}>) {
+    if (!reason) {
+        return prStatusTooltips[prStatus];
+    }
+    return `${owedReviewOpenings[prStatus]} ${reviewNotReadyReasonClauses[reason]}.`;
+}
+
 /**
  * The PR status ring a folder's sidebar row shows. While an open PR's checkout has changes the PR
  * doesn't have yet, that's the local-changes ring instead, with both tooltips.
@@ -121,7 +157,12 @@ export function getPrRingDisplay(folder: Readonly<FolderInfo>) {
                   fallback: prStatusTooltips[PrStatus.AwaitingOtherReviews],
                   awaitedReviewers: folder.prAwaitedReviewers,
               })
-            : prStatusTooltips[folder.prStatus];
+            : isOwedReviewStatus(folder.prStatus)
+              ? formatReviewNotReadyTooltip({
+                    prStatus: folder.prStatus,
+                    reason: folder.prReviewNotReadyReason,
+                })
+              : prStatusTooltips[folder.prStatus];
 
     return {
         showsLocalChanges,

@@ -1,4 +1,4 @@
-import {PrStatus, WatchModeStatus} from '@agent-storm/common';
+import {PrReviewNotReadyReason, PrStatus, WatchModeStatus} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {afterEach} from 'node:test';
@@ -112,22 +112,50 @@ describe('plugin folder hooks', () => {
                 },
             },
         });
-        assert.strictEquals(
+        assert.deepEquals(
             await applyPluginPrStatusOverrides({
                 ...branch,
                 prStatus: PrStatus.AwaitingReview,
             }),
-            PrStatus.Approved,
+            {
+                prStatus: PrStatus.Approved,
+            },
+        );
+    });
+
+    it('preserves reviewNotReadyReason from a status override', async () => {
+        setPluginFolderHooks({
+            pluginId: 'first-plugin',
+            hooks: {
+                overridePrStatus({prStatus}) {
+                    return {
+                        prStatus,
+                        reviewNotReadyReason: PrReviewNotReadyReason.ChecksRunning,
+                    };
+                },
+            },
+        });
+        assert.deepEquals(
+            await applyPluginPrStatusOverrides({
+                ...branch,
+                prStatus: PrStatus.AwaitingReview,
+            }),
+            {
+                prStatus: PrStatus.AwaitingReview,
+                reviewNotReadyReason: PrReviewNotReadyReason.ChecksRunning,
+            },
         );
     });
 
     it('returns the given status when no plugin overrides it', () => {
-        assert.strictEquals(
+        assert.deepEquals(
             applyPluginPrStatusOverrides({
                 ...branch,
                 prStatus: PrStatus.AwaitingReview,
             }),
-            PrStatus.AwaitingReview,
+            {
+                prStatus: PrStatus.AwaitingReview,
+            },
         );
     });
 

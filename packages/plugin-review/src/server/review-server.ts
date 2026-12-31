@@ -49,7 +49,7 @@ import {findReviewedCheckouts} from './reviewed-checkouts.js';
 import {findStaleReviewFiles} from './stale-review-files.js';
 import {
     getWatchModeInfo,
-    isWatchModeBusy,
+    getWatchModeReviewNotReadyReason,
     readDefaultBranch,
     setWatchMode,
     startWatchMode,
@@ -259,7 +259,7 @@ export default definePluginServer({
                 overridePrStatus({folder, ...params}) {
                     return applyManualReviewStatus({
                         ...params,
-                        isWatchModeBusy: isWatchModeBusy(folder),
+                        watchModeNotReadyReason: getWatchModeReviewNotReadyReason(folder),
                     });
                 },
                 readWatchMode: getWatchModeInfo,

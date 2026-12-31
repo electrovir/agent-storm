@@ -9,6 +9,7 @@ import {
     PrStatus,
     WatchModeStatus,
     type FolderInfo,
+    type PrReviewNotReadyReason,
     type SavedRepo,
     type Settings,
 } from '@agent-storm/common';
@@ -484,12 +485,13 @@ async function getCachedPrInfo({
         branchName: branch,
         url: pr.url,
     });
-    const status = check.isPromise(statusOverride) ? await statusOverride : statusOverride;
-    return status === pr.status
+    const override = check.isPromise(statusOverride) ? await statusOverride : statusOverride;
+    return override.prStatus === pr.status && override.reviewNotReadyReason == undefined
         ? pr
         : {
               ...pr,
-              status,
+              status: override.prStatus,
+              reviewNotReadyReason: override.reviewNotReadyReason,
           };
 }
 
@@ -597,21 +599,28 @@ async function enumerateTargets({
     return perRepo.flat();
 }
 
-function createFolderPrFields(pr: Readonly<PrInfo> | null) {
+type FolderPrInfo = Readonly<
+    PrInfo & {
+        reviewNotReadyReason?: PrReviewNotReadyReason | undefined;
+    }
+>;
+
+function createFolderPrFields(pr: FolderPrInfo | null) {
     return {
         prUrl: pr?.url || null,
         prTitle: pr?.title || null,
         prBaseBranch: pr?.baseBranch || null,
         prStatus: pr?.status || PrStatus.None,
         prAwaitedReviewers: pr?.awaitedReviewers,
+        prReviewNotReadyReason: pr?.reviewNotReadyReason,
     };
 }
 
 const emptyFolderPrFields = createFolderPrFields(null);
 const folderPrFieldKeys = getObjectTypedKeys(emptyFolderPrFields);
-const folderPrFieldsByPr = new WeakMap<Readonly<PrInfo>, ReturnType<typeof createFolderPrFields>>();
+const folderPrFieldsByPr = new WeakMap<FolderPrInfo, ReturnType<typeof createFolderPrFields>>();
 
-function toFolderPrFields(pr: Readonly<PrInfo> | null) {
+function toFolderPrFields(pr: FolderPrInfo | null) {
     if (!pr) {
         return emptyFolderPrFields;
     }

@@ -141,17 +141,20 @@ export const queuePrStatusDisplays: Record<
         shownStatuses: ReadonlyArray<PrStatus>;
         tooltips: Record<PrStatus, string>;
         awaitedReviewersPrefix: string;
+        includeReviewNotReadyReason: boolean;
     }
 > = {
     [PrQueueKind.Review]: {
         shownStatuses: reviewerPrStatuses,
         tooltips: prStatusTooltips,
         awaitedReviewersPrefix: 'PR is waiting on',
+        includeReviewNotReadyReason: true,
     },
     [PrQueueKind.Local]: {
         shownStatuses: getObjectTypedValues(PrStatus),
         tooltips: assigneePrStatusTooltips,
         awaitedReviewersPrefix: 'Waiting on',
+        includeReviewNotReadyReason: false,
     },
 };
 

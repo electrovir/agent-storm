@@ -7,6 +7,7 @@ import {
     GitHubPollingDisableReason,
     ManualReviewStatus,
     PaneStatus,
+    PrReviewNotReadyReason,
     PrStatus,
     RawPrState,
     RawReviewDecision,
@@ -254,15 +255,21 @@ const defaultEntry: Readonly<WatchEntry> = {
 };
 
 /**
- * Whether watch mode may still change the folder's PR on its own: a pass is running, or the PR's
- * checks, which can fail or bring review comments for a pass to address, are still running. False
- * while watch mode is off.
+ * Why watch mode keeps a folder's PR from being ready to review: a pass is running, or the PR's
+ * checks, which can fail or bring review comments for a pass to address, are still running.
+ * Undefined while watch mode is off or idle.
  */
-export function isWatchModeBusy(folder: string) {
+export function getWatchModeReviewNotReadyReason(folder: string) {
     const entry = watchState.entries[folder];
-    return (
-        !!entry?.isEnabled && (entry.status === WatchModeStatus.Working || entry.hasPendingChecks)
-    );
+    if (!entry?.isEnabled) {
+        return undefined;
+    } else if (entry.status === WatchModeStatus.Working) {
+        return PrReviewNotReadyReason.WatchModeWorking;
+    } else if (entry.hasPendingChecks) {
+        return PrReviewNotReadyReason.ChecksRunning;
+    } else {
+        return undefined;
+    }
 }
 
 /** Spares each sidebar read from rebuilding a folder's info while its entry is unchanged. */

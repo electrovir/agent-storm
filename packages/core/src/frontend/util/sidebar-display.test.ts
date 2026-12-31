@@ -1,7 +1,17 @@
-import {folderInfoShape, PrStatus, type FolderInfo} from '@agent-storm/common';
+import {
+    folderInfoShape,
+    PrReviewNotReadyReason,
+    PrStatus,
+    type FolderInfo,
+} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
-import {formatAwaitedReviewersTooltip, getPrRingDisplay, getPrRingRank} from './sidebar-display.js';
+import {
+    formatAwaitedReviewersTooltip,
+    formatReviewNotReadyTooltip,
+    getPrRingDisplay,
+    getPrRingRank,
+} from './sidebar-display.js';
 
 function createFolder({
     prStatus,
@@ -131,5 +141,52 @@ describe(getPrRingDisplay.name, () => {
             },
         });
         assert.strictEquals(display.tooltip, 'PR is waiting on alice and bob.');
+    });
+
+    it('explains why an awaited review is not ready yet', () => {
+        const display = getPrRingDisplay({
+            ...createFolder({
+                prStatus: PrStatus.AwaitingReview,
+                isDirty: false,
+            }),
+            prReviewNotReadyReason: PrReviewNotReadyReason.ChecksRunning,
+        });
+        assert.strictEquals(
+            display.tooltip,
+            'Your review is requested, but PR checks are still running.',
+        );
+    });
+
+    it('explains why a re-requested review is not ready yet', () => {
+        const display = getPrRingDisplay({
+            ...createFolder({
+                prStatus: PrStatus.ReReviewRequested,
+                isDirty: false,
+            }),
+            prReviewNotReadyReason: PrReviewNotReadyReason.WritingReviewExplanations,
+        });
+        assert.strictEquals(
+            display.tooltip,
+            'You requested changes and were asked to review again, but AI review explanations are still being written.',
+        );
+    });
+});
+
+describe(formatReviewNotReadyTooltip.name, () => {
+    it('falls back to the generic tooltip when no reason is provided', () => {
+        assert.strictEquals(
+            formatReviewNotReadyTooltip({
+                prStatus: PrStatus.AwaitingReview,
+                reason: undefined,
+            }),
+            'Your review is requested, but it is not ready to review yet.',
+        );
+        assert.strictEquals(
+            formatReviewNotReadyTooltip({
+                prStatus: PrStatus.ReReviewRequested,
+                reason: undefined,
+            }),
+            'You requested changes and were asked to review again, but it is not ready to review yet.',
+        );
     });
 });

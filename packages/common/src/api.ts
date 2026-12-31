@@ -47,6 +47,7 @@ import {
     NotificationDelivery,
     PaneKind,
     PaneStatus,
+    PrReviewNotReadyReason,
     PrStatus,
     SidebarGrouping,
     SidebarSorting,
@@ -861,6 +862,10 @@ export const folderInfoShape = defineShape({
     prAwaitedReviewers: optionalShape(awaitedReviewersShape, {
         alsoUndefined: true,
     }),
+    /** Why an `AwaitingReview` or `ReReviewRequested` PR is not ready to review yet. */
+    prReviewNotReadyReason: optionalShape(enumShape(PrReviewNotReadyReason), {
+        alsoUndefined: true,
+    }),
     panes: paneStatusesShape,
     /**
      * Per-session statuses behind the reduced `panes` values above, one entry per session the
@@ -1245,6 +1250,10 @@ export const reviewQueuePrShape = defineShape({
     prStatus: enumShape(PrStatus),
     /** The reviewers the PR waits on while its status is `AwaitingOtherReviews`. */
     prAwaitedReviewers: optionalShape(awaitedReviewersShape, {
+        alsoUndefined: true,
+    }),
+    /** Why an `AwaitingReview` or `ReReviewRequested` PR is not ready to review yet. */
+    prReviewNotReadyReason: optionalShape(enumShape(PrReviewNotReadyReason), {
         alsoUndefined: true,
     }),
     /** The viewer's own PRs can't get a review folder. */

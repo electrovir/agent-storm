@@ -1,5 +1,5 @@
 import {PrStatus} from '@agent-storm/common';
-import {type PluginFolderHooks} from '@agent-storm/core/server';
+import {type PluginFolderHooks, type PrStatusOverride} from '@agent-storm/core/server';
 import {check} from '@augment-vir/assert';
 import {
     ensureError,
@@ -55,11 +55,22 @@ export function setPluginFolderHooks({
 }
 
 /** Each promise sits in an object because `mapEnumToObject` would await a table of bare promises. */
-const initialPrStatuses = mapEnumToObject(PrStatus, (status) => {
+const initialPrStatusOverrides = mapEnumToObject(PrStatus, (prStatus) => {
+    const override: PrStatusOverride = Object.freeze({
+        prStatus,
+    });
     return {
-        promise: Promise.resolve(status),
+        override,
+        promise: Promise.resolve(override),
     };
 });
+
+function toPrStatusOverride(result: PrStatus | PrStatusOverride, previous: PrStatusOverride) {
+    if (check.isString(result)) {
+        return result === previous.prStatus ? previous : initialPrStatusOverrides[result].override;
+    }
+    return result;
+}
 
 /** The branch's PR status after every running plugin's `overridePrStatus`, in turn. */
 export function applyPluginPrStatusOverrides({
@@ -75,21 +86,24 @@ export function applyPluginPrStatusOverrides({
 }>) {
     const overrides = pluginFolderHooks.byMethod.overridePrStatus;
     if (!overrides.length) {
-        return prStatus;
+        return initialPrStatusOverrides[prStatus].override;
     }
-    let statusRead: Promise<PrStatus> | undefined;
+    let statusRead: Promise<PrStatusOverride> | undefined;
     for (const hooks of overrides) {
         const {overridePrStatus} = hooks;
         if (overridePrStatus) {
-            statusRead = (statusRead || initialPrStatuses[prStatus].promise).then((status) => {
-                return overridePrStatus.call(hooks, {
-                    ...branch,
-                    prStatus: status,
-                });
-            });
+            statusRead = (statusRead || initialPrStatusOverrides[prStatus].promise).then(
+                async (current) => {
+                    const next = await overridePrStatus.call(hooks, {
+                        ...branch,
+                        prStatus: current.prStatus,
+                    });
+                    return toPrStatusOverride(next, current);
+                },
+            );
         }
     }
-    return statusRead || prStatus;
+    return statusRead || initialPrStatusOverrides[prStatus].override;
 }
 
 const idleFolderResult = Promise.resolve(false);
