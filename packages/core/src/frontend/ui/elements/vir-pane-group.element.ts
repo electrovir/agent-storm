@@ -213,7 +213,6 @@ const defaultPaneMenusByTab = new WeakMap<
         label: string;
         definition: AnyPaneDefinition;
         tabState: Readonly<TabState>;
-        confirmCloseContext: AppContext | undefined;
         uiLayout: AppContext['uiLayout'];
         layoutKey: string;
         entries: ReadonlyArray<ViraMenuItemEntry>;
@@ -979,13 +978,11 @@ export const VirPaneGroup = defineAppElement<{
                 context: inputs.context,
             });
             const hasExtraEntries = !!extraEntries?.length;
-            const confirmCloseContext = definition.confirmClose ? inputs.context : undefined;
             const cached = hasExtraEntries ? undefined : defaultPaneMenusByTab.get(tab);
             if (
                 cached?.label === label &&
                 cached.definition === definition &&
                 cached.tabState === tabState &&
-                cached.confirmCloseContext === confirmCloseContext &&
                 cached.uiLayout === uiLayout &&
                 cached.layoutKey === layoutKey
             ) {
@@ -1014,7 +1011,8 @@ export const VirPaneGroup = defineAppElement<{
                             definition.confirmClose?.({
                                 tabId: tab.id,
                                 tabState,
-                                context: inputs.context,
+                                scope: inputs.scope,
+                                context: host.instanceInputs.context,
                             }) === false
                         ) {
                             return;
@@ -1028,7 +1026,6 @@ export const VirPaneGroup = defineAppElement<{
                     label,
                     definition,
                     tabState,
-                    confirmCloseContext,
                     uiLayout,
                     layoutKey,
                     entries,

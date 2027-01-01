@@ -28,6 +28,7 @@ import {
 import {check} from '@augment-vir/assert';
 import {
     filterMap,
+    getObjectTypedEntries,
     getObjectTypedKeys,
     getObjectTypedValues,
     getOrSetFromMap,
@@ -36,6 +37,7 @@ import {HttpMethod} from '@rest-vir/api';
 import {css, html, keyed, listen, nothing} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
 import {
+    parseThreadScope,
     ThreadStatus,
     toThreadScope,
     type ChatThreadId,
@@ -445,6 +447,7 @@ export const buildActivity = defineActivity({
                         folder,
                         chats: state.chats.value,
                         paneThreads: state.paneThreads.value,
+                        hasLoadedThreads: state.hasLoadedThreads.value,
                     }).reduce((layout, tabId) => closeTab(layout, tabId), previousLayout);
                     return isReviewWanted ? showReviewTabs(cleanedLayout) : cleanedLayout;
                 },
@@ -463,6 +466,7 @@ export const buildActivity = defineActivity({
                       folder,
                       chats: state.chats.value,
                       paneThreads: state.paneThreads.value,
+                      hasLoadedThreads: state.hasLoadedThreads.value,
                   })
                 : undefined;
         if (strayChatTabs?.length) {
@@ -569,6 +573,7 @@ export const buildActivity = defineActivity({
                                   folder: targetFolder,
                                   chats: state.chats.value,
                                   paneThreads: state.paneThreads.value,
+                                  hasLoadedThreads: state.hasLoadedThreads.value,
                               }).reduce((layout, tabId) => closeTab(layout, tabId), draftLayout)
                             : draftLayout;
                         context.uiLayout.updateTabLayout({
@@ -753,10 +758,58 @@ export const buildActivity = defineActivity({
                 }
             },
         );
+        const removeArchivedChatTabListener = buildClient.listen('threadArchived', ({threadId}) => {
+            const tabLayouts = services.uiLayout.value.layout?.tabLayouts || {};
+            getObjectTypedEntries(tabLayouts).forEach(
+                ([
+                    layoutKey,
+                    layout,
+                ]) => {
+                    /**
+                     * Archiving a whole sidebar thread sends `sidebarThreadArchived` before each chat's
+                     * `threadArchived`. Its tabs stay, so restoring it shows them again.
+                     */
+                    const scopeThreadId = parseThreadScope(parsePaneGroupKey(layoutKey).scope);
+                    if (
+                        !scopeThreadId ||
+                        !findSidebarThread(state, scopeThreadId satisfies string as SidebarThreadId)
+                    ) {
+                        return;
+                    }
+                    const archivedTabIds = getObjectTypedEntries(layout.tabs)
+                        .filter(
+                            ([
+                                ,
+                                tab,
+                            ]) => {
+                                return (
+                                    tab.kind === aiChatPane.id && tab.state?.threadId === threadId
+                                );
+                            },
+                        )
+                        .map(([tabId]) => tabId);
+                    if (archivedTabIds.length) {
+                        services.uiLayout.updateTabLayout({
+                            folder: layoutKey,
+                            update(current) {
+                                return (
+                                    current &&
+                                    archivedTabIds.reduce(
+                                        (nextLayout, tabId) => closeTab(nextLayout, tabId),
+                                        current,
+                                    )
+                                );
+                            },
+                        });
+                    }
+                },
+            );
+        });
         return () => {
             stopThreadSync();
             void removeViewerListener();
             void removeChatTabListener();
+            void removeArchivedChatTabListener();
         };
     },
 });

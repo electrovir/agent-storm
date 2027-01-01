@@ -41,7 +41,11 @@ export function createBuildState() {
             /** The default comparison walks unchanged thread objects even when they are shared. */
             equalityCheck: check.deepEquals,
         }),
-        hasLoadedInitialThreads: new Observable<boolean>({
+        /**
+         * Whether the lists hold a full load since the socket last connected, so a chat missing
+         * from them is gone rather than missed while the socket was closed.
+         */
+        hasLoadedThreads: new Observable<boolean>({
             defaultValue: false,
         }),
         /** Every active AI chat belonging to a sidebar thread. */
@@ -310,7 +314,7 @@ export function loadThreads(state: Readonly<BuildState>) {
                 }),
             );
             state.loadError.setValue(undefined);
-            state.hasLoadedInitialThreads.setValue(true);
+            state.hasLoadedThreads.setValue(true);
         } catch (error) {
             if (pendingThreadLoads.get(state)?.changedThreadIds === changedThreadIds) {
                 state.loadError.setValue(extractErrorMessage(error));
@@ -410,7 +414,7 @@ export function findBuildRedirect({
     const isUnknownThread =
         !!firstSubPath &&
         firstSubPath !== newThreadSubPath &&
-        state.hasLoadedInitialThreads.value &&
+        state.hasLoadedThreads.value &&
         !findSidebarThread(state, firstSubPath satisfies string as SidebarThreadId);
     return subPaths.length > 2 ||
         (firstSubPath === newThreadSubPath && !state.draftRepoPath.value) ||
@@ -472,6 +476,7 @@ export function startThreadSync(state: Readonly<BuildState>) {
     const removeReconnectListener = buildClient.listenToReconnect(() => {
         /** The in-flight response may predate events missed while the socket was closed. */
         pendingThreadLoads.delete(state);
+        state.hasLoadedThreads.setValue(false);
         void loadThreads(state);
     });
     return () => {

@@ -4983,6 +4983,19 @@ export default definePluginServer({
                         text: `Unarchived into a new worktree of branch ${archived.worktreeBranch} at ${worktreePath}.`,
                     });
                 }
+                /** The thread's saved layout may have lost a chat's tab while it was archived. */
+                result.chats.forEach((chat) => {
+                    emit(
+                        'showChatTab',
+                        {
+                            threadId: chat.id,
+                            sidebarThreadId,
+                        },
+                        {
+                            ownerUserId: host.findRequestUser()?.id,
+                        },
+                    );
+                });
                 return result;
             },
             async startVoiceCall({sdpOffer}) {

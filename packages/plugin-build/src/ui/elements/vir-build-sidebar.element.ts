@@ -785,7 +785,7 @@ export const VirBuildSidebar = defineAppElement<{
             activeThreadId &&
             !inputs.context.isInActivityTab &&
             live &&
-            inputs.buildState.hasLoadedInitialThreads.value &&
+            inputs.buildState.hasLoadedThreads.value &&
             inputs.context.consumeNotificationOpen(buildPluginId)
                 ? findSidebarThread(
                       inputs.buildState,

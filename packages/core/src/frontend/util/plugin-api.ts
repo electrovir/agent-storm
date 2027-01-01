@@ -673,6 +673,7 @@ export type PaneDefinition<TabStateShape extends Shape = typeof noTabStateShape>
             params: Readonly<{
                 tabId: string;
                 tabState: Readonly<TabStateShape['runtimeType']>;
+                scope?: string | undefined;
                 context: AppContext;
             }>,
         ): boolean;

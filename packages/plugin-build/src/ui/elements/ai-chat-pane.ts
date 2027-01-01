@@ -1,4 +1,3 @@
-import {parsePaneGroupKey} from '@agent-storm/common';
 import {
     addTab,
     createTabId,
@@ -10,7 +9,7 @@ import {
     type PaneRenderParams,
 } from '@agent-storm/core/frontend';
 import {isReviewFolder} from '@agent-storm/plugin-review';
-import {extractErrorMessage, getObjectTypedEntries} from '@augment-vir/common';
+import {extractErrorMessage} from '@augment-vir/common';
 import {guard, html, keyed, listen, type HtmlInterpolation} from 'element-vir';
 import {defineShape} from 'object-shape-tester';
 import {createSizedIcon, LucideMessageSquareIcon} from 'vira';
@@ -26,7 +25,6 @@ import {buildClient} from '../../util/build-client.js';
 import {
     findActiveThread,
     findBuildState,
-    findListedThread,
     newThreadScope,
     removeChat,
     removeSidebarThread,
@@ -34,6 +32,7 @@ import {
     storeSidebarThread,
     type BuildState,
 } from '../../util/build-state.js';
+import {shouldArchiveChatOnTabClose} from '../../util/stray-chat-tabs.js';
 import {VirAiChatTabIcon} from './vir-ai-chat-tab-icon.element.js';
 import {VirAiChatTabTitle} from './vir-ai-chat-tab-title.element.js';
 import {VirAiChat} from './vir-ai-chat.element.js';
@@ -254,26 +253,17 @@ export const aiChatPane: PaneDefinition<typeof aiChatTabStateShape> = {
      * Nothing shows a thread's AI chat once its tab closes, so closing any chat tab in a sidebar
      * thread archives that chat instead of leaving it running or unread where no one can see it.
      */
-    confirmClose({tabId, tabState, context}) {
+    confirmClose({tabId, tabState, scope, context}) {
         const state = findBuildState(context);
-        /** The new-thread screen's tab can keep a created thread's id that it doesn't show. */
-        const isDraftTab = getObjectTypedEntries(
-            context.uiLayout.value.layout?.tabLayouts || {},
-        ).some(
-            ([
-                layoutKey,
-                layout,
-            ]) => {
-                return (
-                    !!layout.tabs[tabId] && parsePaneGroupKey(layoutKey).scope === newThreadScope
-                );
-            },
-        );
         if (
-            !isDraftTab &&
-            tabState.threadId &&
             state &&
-            findListedThread(state.chats.value, tabState.threadId)
+            shouldArchiveChatOnTabClose({
+                tabId,
+                threadId: tabState.threadId,
+                scope,
+                tabLayouts: context.uiLayout.value.layout?.tabLayouts || {},
+                chats: state.chats.value,
+            })
         ) {
             void buildClient
                 .call('archiveThread', {
