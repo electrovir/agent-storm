@@ -4,6 +4,7 @@ import {execFile} from 'node:child_process';
 import {mkdtemp, realpath, rm, utimes, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {mock} from 'node:test';
 import {promisify} from 'node:util';
 import {readReviewExplanations} from './review-explanations.js';
 
@@ -57,6 +58,62 @@ describe(readReviewExplanations.name, () => {
                 }),
             );
             assert.deepEquals(await readReviewExplanations(folder), explanations);
+        });
+    });
+    it('reuses parsed notes when reads alternate between reviews', async () => {
+        await withRepo('review__feature/one', async (folder) => {
+            const gitDir = join(folder, '.git');
+            const first = {
+                'src/review-one.ts': 'Introduces the input form.',
+            };
+            const second = {
+                'src/review-two.ts': 'Adds grouped search results.',
+            };
+            const firstContents = JSON.stringify(first);
+            const secondContents = JSON.stringify(second);
+            await Promise.all([
+                writeFile(
+                    join(gitDir, 'reviewer-review-explanations-feature-one.json'),
+                    firstContents,
+                ),
+                writeFile(
+                    join(gitDir, 'reviewer-review-explanations-feature-two.json'),
+                    secondContents,
+                ),
+            ]);
+            const firstCheckout = Promise.resolve({
+                branch: 'review__feature/one',
+                gitDir,
+            });
+            const secondCheckout = Promise.resolve({
+                branch: 'review__feature/two',
+                gitDir,
+            });
+            const parse = mock.method(JSON, 'parse');
+            try {
+                assert.deepEquals(
+                    [
+                        await readReviewExplanations(folder, firstCheckout),
+                        await readReviewExplanations(folder, secondCheckout),
+                        await readReviewExplanations(folder, firstCheckout),
+                        await readReviewExplanations(folder, secondCheckout),
+                    ],
+                    [
+                        first,
+                        second,
+                        first,
+                        second,
+                    ],
+                );
+                assert.isLengthExactly(
+                    parse.mock.calls.filter(({arguments: [contents]}) => {
+                        return contents === firstContents || contents === secondContents;
+                    }),
+                    2,
+                );
+            } finally {
+                parse.mock.restore();
+            }
         });
     });
     it('reads same-size edits with the original timestamp and returns independent results', async () => {

@@ -1,6 +1,13 @@
 // cspell:word pathspecs
 
-import {createNulRecordReader, gitTimeout, readFolderGitEnv, runCommand} from 'agent-storm-util';
+import {
+    createNulRecordReader,
+    gitTimeout,
+    hasErrorCode,
+    readFolderGitEnv,
+    runCommand,
+} from 'agent-storm-util';
+import {stat} from 'node:fs/promises';
 
 function findUntouchedPaths(output: string, paths: ReadonlyArray<string>) {
     const remaining = new Set(paths);
@@ -30,6 +37,13 @@ export async function findStaleReviewFiles({
     folder: string;
     headSha: string;
 }>) {
+    const isMissingDirectory = await stat(folder).then(
+        (stats) => !stats.isDirectory(),
+        (error: unknown) => hasErrorCode(error, 'ENOENT') || hasErrorCode(error, 'ENOTDIR'),
+    );
+    if (isMissingDirectory) {
+        return [];
+    }
     const gitOptions = {
         cwd: folder,
         env: await readFolderGitEnv(folder),

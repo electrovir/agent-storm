@@ -42,6 +42,7 @@ import {
     extractErrorMessage,
     filterMap,
     getOrSetFromMap,
+    groupArrayBy,
     log,
     PromiseQueue,
     removeDuplicates,
@@ -986,49 +987,26 @@ async function resolvePrQueue({
         : shownQueue;
 }
 
-async function readAssignedCheckouts() {
+/** A matching Build checkout puts an assigned PR in Local. Remote shows the rest. */
+async function readAssignedQueues() {
     const assigned = assigneeQueue.read();
     const checkouts = await findReviewedCheckouts({
         deps: readReviewHost(),
         branches: assigned.pullRequests,
     });
-    return {
-        assigned,
-        checkouts,
-    };
-}
-
-type AssignedCheckoutRead = ReturnType<typeof readAssignedCheckouts>;
-
-/** A matching Build checkout puts an assigned PR in Local. Remote shows the rest. */
-async function readAssignedQueue({
-    hasCheckout,
-    checkoutRead = readAssignedCheckouts(),
-}: Readonly<{hasCheckout: boolean; checkoutRead?: AssignedCheckoutRead | undefined}>) {
-    const {assigned, checkouts} = await checkoutRead;
-    return {
-        ...assigned,
-        pullRequests: assigned.pullRequests.filter((_pr, index) => {
-            return Boolean(checkouts[index]) === hasCheckout;
-        }),
-    };
-}
-
-export async function readReviewQueue(
-    checkoutRead?: AssignedCheckoutRead,
-    readManualReviewLookup?: ReadManualReviewLookup,
-) {
-    return await resolvePrQueue({
-        queue: reviewQueue.read(),
-        reviewer: {
-            reviewed: reviewedQueue.read(),
-            assigned: await readAssignedQueue({
-                hasCheckout: false,
-                checkoutRead,
-            }),
-        },
-        readManualReviewLookup,
+    const {local = [], remote = []} = groupArrayBy(assigned.pullRequests, (_pr, index) => {
+        return checkouts[index] ? 'local' : 'remote';
     });
+    return {
+        local: {
+            ...assigned,
+            pullRequests: local,
+        },
+        remote: {
+            ...assigned,
+            pullRequests: remote,
+        },
+    };
 }
 
 export function startPrQueues() {
@@ -1038,19 +1016,6 @@ export function startPrQueues() {
 /** Ends every queue's auto-refresh loop. */
 export function stopPrQueues() {
     reviewableQueues.forEach((queue) => queue.stop());
-}
-
-export async function readLocalQueue(
-    checkoutRead?: AssignedCheckoutRead,
-    readManualReviewLookup?: ReadManualReviewLookup,
-) {
-    return await resolvePrQueue({
-        queue: await readAssignedQueue({
-            hasCheckout: true,
-            checkoutRead,
-        }),
-        readManualReviewLookup,
-    });
 }
 
 async function readQueueResult(queueRead: Promise<ReviewQueue>) {
@@ -1066,7 +1031,7 @@ async function readQueueResult(queueRead: Promise<ReviewQueue>) {
 }
 
 export async function readPrQueues() {
-    const checkoutRead = readAssignedCheckouts();
+    const assignedRead = readAssignedQueues();
     const manualReview: {
         lookup?: ReturnType<ReadManualReviewLookup> | undefined;
     } = {};
@@ -1074,12 +1039,29 @@ export async function readPrQueues() {
         manualReview.lookup ||= readManualReviewStateLookup();
         return manualReview.lookup;
     }
+    async function readRemoteQueue() {
+        return await resolvePrQueue({
+            queue: reviewQueue.read(),
+            reviewer: {
+                reviewed: reviewedQueue.read(),
+                assigned: (await assignedRead).remote,
+            },
+            readManualReviewLookup,
+        });
+    }
     const [
         review,
         local,
     ] = await Promise.all([
-        readQueueResult(readReviewQueue(checkoutRead, readManualReviewLookup)),
-        readQueueResult(readLocalQueue(checkoutRead, readManualReviewLookup)),
+        readQueueResult(readRemoteQueue()),
+        readQueueResult(
+            assignedRead.then(({local: queue}) => {
+                return resolvePrQueue({
+                    queue,
+                    readManualReviewLookup,
+                });
+            }),
+        ),
     ]);
     return {
         review,

@@ -131,45 +131,57 @@ const reviewQueueVerdictWindow = {
     minutes: 15,
 } as const satisfies AnyDuration;
 
-/** Spares each redraw from scanning the queue for PRs that have a verdict. */
-const queuedVerdictRowsByVerdicts = new WeakMap<
+type QueuedVerdictRows = ReadonlyArray<
+    Readonly<{
+        index: number;
+        url: ReviewQueuePr['url'];
+    }>
+>;
+
+const verdictQueueLookupByVerdicts = new WeakMap<
     PrReviews['verdicts'],
-    | WeakMap<
-          Readonly<ReviewQueue['pullRequests']>,
-          ReadonlyArray<
-              Readonly<{
-                  index: number;
-                  url: ReviewQueuePr['url'];
-              }>
-          >
-      >
+    | Readonly<{
+          latestVerdictUrl: ReviewQueuePr['url'];
+          getRows(pullRequests: Readonly<ReviewQueue['pullRequests']>): QueuedVerdictRows;
+      }>
     | undefined
 >();
 
-function getQueuedVerdictRows(
-    pullRequests: Readonly<ReviewQueue['pullRequests']>,
-    verdicts: PrReviews['verdicts'],
-) {
-    const verdictRowsByQueue = getOrSetFromMap(queuedVerdictRowsByVerdicts, verdicts, () => {
-        return getObjectTypedKeys(verdicts).length ? new WeakMap() : undefined;
+function getVerdictQueueLookup(verdicts: PrReviews['verdicts']) {
+    return getOrSetFromMap(verdictQueueLookupByVerdicts, verdicts, () => {
+        let latestVerdictUrl: ReviewQueuePr['url'] | undefined;
+        let latestRequestedAt = -Infinity;
+        getObjectTypedKeys(verdicts).forEach((url) => {
+            const requestedAt = verdicts[url]?.requestedAt;
+            if (requestedAt != undefined && requestedAt > latestRequestedAt) {
+                latestRequestedAt = requestedAt;
+                latestVerdictUrl = url;
+            }
+        });
+        if (latestVerdictUrl == undefined) {
+            return undefined;
+        }
+        const rowsByQueue = new WeakMap<Readonly<ReviewQueue['pullRequests']>, QueuedVerdictRows>();
+        return {
+            latestVerdictUrl,
+            getRows(pullRequests) {
+                return getOrSetFromMap(rowsByQueue, pullRequests, () => {
+                    return filterMap(
+                        pullRequests,
+                        ({url}, index) => {
+                            return verdicts[url]
+                                ? {
+                                      index,
+                                      url,
+                                  }
+                                : undefined;
+                        },
+                        check.isDefined,
+                    );
+                });
+            },
+        };
     });
-    return (
-        verdictRowsByQueue &&
-        getOrSetFromMap(verdictRowsByQueue, pullRequests, () => {
-            return filterMap(
-                pullRequests,
-                ({url}, index) => {
-                    return verdicts[url]
-                        ? {
-                              index,
-                              url,
-                          }
-                        : undefined;
-                },
-                check.isDefined,
-            );
-        })
-    );
 }
 
 /** Counts the Review queue's PRs still waiting on the user, leaving out the ones they hid. */
@@ -192,23 +204,34 @@ export function countPendingReviewPrs({
         ? groupPullRequestsByHidden(queuedPullRequests, hiddenKeys).get(false)
         : queuedPullRequests;
 
-    if (!pullRequests) {
+    if (!pullRequests?.length) {
         return 0;
     }
-    let now: number | undefined;
-    return (
-        getQueuedVerdictRows(pullRequests, prReviews.verdicts)?.reduce((count, {url}) => {
-            now ??= Date.now();
-            return hasRecentVerdict({
-                prReviews,
-                url,
-                within: reviewQueueVerdictWindow,
-                now,
-            })
-                ? count - 1
-                : count;
-        }, pullRequests.length) ?? pullRequests.length
-    );
+    const verdictLookup = getVerdictQueueLookup(prReviews.verdicts);
+    if (!verdictLookup) {
+        return pullRequests.length;
+    }
+    const now = Date.now();
+    if (
+        !hasRecentVerdict({
+            prReviews,
+            url: verdictLookup.latestVerdictUrl,
+            within: reviewQueueVerdictWindow,
+            now,
+        })
+    ) {
+        return pullRequests.length;
+    }
+    return verdictLookup.getRows(pullRequests).reduce((count, {url}) => {
+        return hasRecentVerdict({
+            prReviews,
+            url,
+            within: reviewQueueVerdictWindow,
+            now,
+        })
+            ? count - 1
+            : count;
+    }, pullRequests.length);
 }
 
 /**
@@ -226,14 +249,28 @@ export function getShownPrQueues({
     let now: number | undefined;
     return mapObjectValues(prQueues, (kind, queueState) => {
         const shownQueue = findDisplayQueue(queueState);
-        const verdictRows =
-            shownQueue && getQueuedVerdictRows(shownQueue.pullRequests, prReviews.verdicts);
+        const verdictLookup = shownQueue?.pullRequests.length
+            ? getVerdictQueueLookup(prReviews.verdicts)
+            : undefined;
         const verdictWindow =
             kind === PrQueueKind.Review ? reviewQueueVerdictWindow : verdictOverrideDuration;
+        if (verdictLookup) {
+            now ??= Date.now();
+        }
+        const verdictRows =
+            shownQueue &&
+            verdictLookup &&
+            hasRecentVerdict({
+                prReviews,
+                url: verdictLookup.latestVerdictUrl,
+                within: verdictWindow,
+                now,
+            })
+                ? verdictLookup.getRows(shownQueue.pullRequests)
+                : undefined;
         if (
             !shownQueue ||
             !verdictRows?.some(({url}) => {
-                now ??= Date.now();
                 return hasRecentVerdict({
                     prReviews,
                     url,

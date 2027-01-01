@@ -9,7 +9,6 @@ import {
 } from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
 import {
-    awaitedFilter,
     createBlockingInterval,
     extractErrorMessage,
     filterMap,
@@ -224,12 +223,18 @@ export type ManualReviewListener = (
 const manualReviewWatch: {
     listeners: ReadonlyArray<ManualReviewListener>;
     /** Undefined until the first successful read. */
-    previousEntries: ReadonlyMap<string, ManualReviewEntry> | undefined;
+    previousSnapshot:
+        | Readonly<{
+              file: ReadonlyDeep<ManualReviewFile>;
+              cleanupEntries: ReadonlyArray<ListedManualReviewEntry>;
+              entriesByKey: ReadonlyMap<string, ManualReviewEntry>;
+          }>
+        | undefined;
     /** Undefined while nothing listens. */
     stopPolling: (() => void) | undefined;
 } = {
     listeners: [],
-    previousEntries: undefined,
+    previousSnapshot: undefined,
     stopPolling: undefined,
 };
 
@@ -496,17 +501,25 @@ async function isCheckout(folder: string) {
  */
 async function abortReviewsWithoutFolder(entries: ReadonlyArray<ListedManualReviewEntry>) {
     const checkoutProbes = new Map<string, Promise<boolean>>();
-    const withoutFolder = await awaitedFilter(
+    const folderChecks = filterMap(
         entries,
-        async ({entry: {folder, status, isPending}}) => {
+        (listed) => {
+            const {folder, status, isPending} = listed.entry;
             if (!folder || !status || !folderReviewStatuses[status] || isPending) {
-                return false;
+                return undefined;
             }
             const probe = checkoutProbes.get(folder) || isCheckout(folder);
             checkoutProbes.set(folder, probe);
-            return !(await probe);
+            return probe.then((exists) => {
+                return exists ? undefined : listed;
+            });
         },
+        check.isDefined,
     );
+    if (!folderChecks.length) {
+        return;
+    }
+    const withoutFolder = (await Promise.all(folderChecks)).filter(check.isDefined);
     if (!withoutFolder.length) {
         return;
     }
@@ -533,32 +546,47 @@ async function pollManualReviewFile(stopPolling: () => void) {
         return;
     }
     try {
-        const entries = listManualReviewEntries({
-            file: await readManualReviewFile(manualReviewStatePath),
-            entryShape: manualReviewEntryShape,
-        });
-        await settleAbandonedPendingEntries(entries).catch((error: unknown) => {
-            log.warning(`Failed to settle abandoned manual reviews: ${extractErrorMessage(error)}`);
-        });
-        await abortReviewsWithoutFolder(entries).catch((error: unknown) => {
-            log.warning(
-                `Failed to abort manual reviews whose folder is gone: ${extractErrorMessage(error)}`,
-            );
-        });
-        if (manualReviewWatch.stopPolling !== stopPolling) {
+        const file = await readManualReviewFileSnapshot(manualReviewStatePath);
+        const previousSnapshot = manualReviewWatch.previousSnapshot;
+        const entries =
+            previousSnapshot?.file === file
+                ? undefined
+                : listManualReviewEntries({
+                      file,
+                      entryShape: manualReviewEntryShape,
+                  });
+        const cleanupEntries =
+            entries?.filter(({entry}) => {
+                return entry.isPending || (entry.status && folderReviewStatuses[entry.status]);
+            }) ||
+            previousSnapshot?.cleanupEntries ||
+            [];
+        if (cleanupEntries.length) {
+            await settleAbandonedPendingEntries(cleanupEntries).catch((error: unknown) => {
+                log.warning(
+                    `Failed to settle abandoned manual reviews: ${extractErrorMessage(error)}`,
+                );
+            });
+            await abortReviewsWithoutFolder(cleanupEntries).catch((error: unknown) => {
+                log.warning(
+                    `Failed to abort manual reviews whose folder is gone: ${extractErrorMessage(error)}`,
+                );
+            });
+        }
+        /** A checkout can disappear while the saved review state stays the same. */
+        if (manualReviewWatch.stopPolling !== stopPolling || !entries) {
             return;
         }
-        const previousEntries = manualReviewWatch.previousEntries;
         const currentEntries = new Map<string, ManualReviewEntry>();
         const changedEntries: ListedManualReviewEntry[] = [];
         /** One pass builds the next snapshot and collects the changed entries together. */
         entries.forEach((listed) => {
             const key = toEntryKey(listed);
             currentEntries.set(key, listed.entry);
-            if (!previousEntries) {
+            if (!previousSnapshot) {
                 return;
             }
-            const previous = previousEntries.get(key);
+            const previous = previousSnapshot.entriesByKey.get(key);
             if (
                 !previous ||
                 previous.status !== listed.entry.status ||
@@ -568,7 +596,11 @@ async function pollManualReviewFile(stopPolling: () => void) {
                 changedEntries.push(listed);
             }
         });
-        manualReviewWatch.previousEntries = currentEntries;
+        manualReviewWatch.previousSnapshot = {
+            file,
+            cleanupEntries,
+            entriesByKey: currentEntries,
+        };
         if (!changedEntries.length) {
             return;
         }
@@ -621,7 +653,7 @@ export function listenToManualReviewState(listener: ManualReviewListener) {
         if (!manualReviewWatch.listeners.length) {
             manualReviewWatch.stopPolling?.();
             manualReviewWatch.stopPolling = undefined;
-            manualReviewWatch.previousEntries = undefined;
+            manualReviewWatch.previousSnapshot = undefined;
         }
     };
 }

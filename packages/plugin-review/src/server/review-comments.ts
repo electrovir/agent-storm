@@ -19,7 +19,8 @@ import {
     type ManualReviewFile,
 } from 'agent-storm-util';
 import {randomUUID} from 'node:crypto';
-import {isAbsolute, parse} from 'node:path';
+import {realpath} from 'node:fs/promises';
+import {isAbsolute, parse, resolve} from 'node:path';
 import {checkValidShape, defineShape, optionalShape, unknownShape} from 'object-shape-tester';
 import {isSafeBranchName} from './branch-name.js';
 import {
@@ -28,6 +29,12 @@ import {
     type ListedManualReviewEntry,
 } from './manual-review-state.js';
 import {readReviewHost} from './review-host.js';
+
+export type ReviewCheckout = Readonly<{
+    branch: string;
+    gitDir: string;
+    pathToRoot?: string | undefined;
+}>;
 
 const stateEntryShape = defineShape({});
 
@@ -99,6 +106,29 @@ function listRecordedCheckouts({
     return byPath;
 }
 
+async function readCheckoutRoot({
+    folder,
+    pathToRoot,
+}: Readonly<{
+    folder: string;
+    pathToRoot: string | undefined;
+}>) {
+    if (pathToRoot != undefined) {
+        /** Git reports the relative path from the physical working directory. */
+        const physicalFolder = await realpath(folder).catch(() => undefined);
+        if (physicalFolder) {
+            return resolve(physicalFolder, pathToRoot);
+        }
+    }
+    /** A trailing space can be part of the path. */
+    return (
+        await tryGit(folder, [
+            'rev-parse',
+            '--show-toplevel',
+        ])
+    )?.replace(process.platform === 'win32' ? /\r?\n$/ : /\n$/, '');
+}
+
 /**
  * The skill's state entry for the review the folder holds: the entry recorded for this checkout
  * when there is one, otherwise the one its `origin` repo and head branch name, which is where the
@@ -108,15 +138,17 @@ async function resolveEntryKey({
     folder,
     state,
     branchesWithComments,
-    branchRead,
+    checkoutRead,
 }: Readonly<{
     folder: string;
     state: Readonly<ManualReviewFile>;
     branchesWithComments?: BranchesWithComments | undefined;
-    branchRead?: Promise<string | undefined> | undefined;
+    checkoutRead?: Promise<ReviewCheckout | undefined> | undefined;
 }>) {
-    const branch =
-        (branchRead && (await branchRead)) || (await readReviewHost().getCurrentBranch(folder));
+    const checkout = checkoutRead ? await checkoutRead : undefined;
+    const branch = checkoutRead
+        ? checkout?.branch.trim()
+        : await readReviewHost().getCurrentBranch(folder);
     const headBranch = branch?.startsWith(reviewBranchPrefix)
         ? branch.slice(reviewBranchPrefix.length)
         : branch;
@@ -141,14 +173,11 @@ async function resolveEntryKey({
     }
     const checkoutCount =
         recordedReviews instanceof Map ? recordedReviews.size : recordedReviews.length;
-    /** Not `.trim()`, which would strip whitespace that is part of the path. */
     const topLevel = checkoutCount
-        ? (
-              await tryGit(folder, [
-                  'rev-parse',
-                  '--show-toplevel',
-              ])
-          )?.replace(process.platform === 'win32' ? /\r?\n$/ : /\n$/, '')
+        ? await readCheckoutRoot({
+              folder,
+              pathToRoot: checkout?.pathToRoot,
+          })
         : undefined;
     /** Git prints `/` separators even on Windows, where Node's paths use `\\`. */
     const checkoutRoot = topLevel && normalizePath(topLevel);
@@ -229,12 +258,12 @@ async function updateEntryComments({
 export async function readReviewComments({
     folder,
     statePath,
-    branchRead,
+    checkoutRead,
 }: Readonly<{
     folder: string;
     /** Defaults to the skill's own state file. */
     statePath?: string | undefined;
-    branchRead?: Promise<string | undefined> | undefined;
+    checkoutRead?: Promise<ReviewCheckout | undefined> | undefined;
 }>) {
     const state = await readManualReviewFileSnapshot(statePath || manualReviewStatePath);
     const branchesWithComments = getOrSetFromMap(commentBranchesByState, state, () => {
@@ -264,7 +293,7 @@ export async function readReviewComments({
         folder,
         state,
         branchesWithComments,
-        branchRead,
+        checkoutRead,
     });
     if (!key) {
         return [];

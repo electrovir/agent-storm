@@ -1,9 +1,9 @@
 import {ManualReviewStatus} from '@agent-storm/common';
 import {assert, waitUntil} from '@augment-vir/assert';
-import {DeferredPromise} from '@augment-vir/common';
+import {DeferredPromise, wait} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
-import {mkdir, mkdtemp, rm, utimes, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, rm, utimes, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
 
@@ -310,6 +310,55 @@ describe(wasStartInterrupted.name, () => {
                     false,
                 ],
             );
+        } finally {
+            stopListening();
+        }
+    });
+});
+
+describe(listenToManualReviewState.name, () => {
+    it('aborts a started review once its folder is deleted, with the state file unchanged', async () => {
+        const folder = join(dataDir, 'deleted-review-checkout');
+        await mkdir(join(folder, '.git'), {
+            recursive: true,
+        });
+        await mkdir(dirname(manualReviewStatePath), {
+            recursive: true,
+        });
+        await writeFile(
+            manualReviewStatePath,
+            JSON.stringify({
+                'owner/repo': {
+                    deleted: {
+                        isPending: false,
+                        lastUpdatedAt: 123,
+                        headSha: 'head',
+                        folder,
+                        status: ManualReviewStatus.Started,
+                        prNumber: 3,
+                        prUrl: 'https://github.com/owner/repo/pull/3',
+                    },
+                },
+            }),
+        );
+        async function readStatus(): Promise<unknown> {
+            return JSON.parse(await readFile(manualReviewStatePath, 'utf8'))['owner/repo'].deleted
+                .status;
+        }
+        const stopListening = listenToManualReviewState(() => {});
+        try {
+            /** Lets the first poll see the folder, so the abort comes from a later poll. */
+            await wait({
+                milliseconds: 200,
+            });
+            assert.strictEquals(await readStatus(), ManualReviewStatus.Started);
+            await rm(folder, {
+                recursive: true,
+                force: true,
+            });
+            await waitUntil.isTrue(async () => {
+                return (await readStatus()) === ManualReviewStatus.Aborted;
+            });
         } finally {
             stopListening();
         }

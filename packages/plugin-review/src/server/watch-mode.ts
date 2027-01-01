@@ -529,24 +529,38 @@ async function watchNewlyReviewedCheckouts({
     deps: Readonly<WatchModeDeps>;
     changedEntries: ReadonlyArray<ListedManualReviewEntry>;
 }>) {
-    if (await isAutoWatchModeDisabled()) {
+    const candidates = filterMap(
+        changedEntries,
+        ({entry: {folder, isPending, status}, owner, repoName, branchName}) => {
+            if (
+                !folder ||
+                isPending ||
+                !status ||
+                !postedVerdictStatuses[status] ||
+                !isReviewFolder(folder)
+            ) {
+                return undefined;
+            }
+            return {
+                owner,
+                repoName,
+                branchName,
+                folder,
+            };
+        },
+        check.isDefined,
+    );
+    if (!candidates.length || (await isAutoWatchModeDisabled())) {
         return;
     }
-    const hereCopyEntries = await awaitedFilter(changedEntries, async ({entry}) => {
-        return (
-            !!entry.folder &&
-            !entry.isPending &&
-            !!entry.status &&
-            postedVerdictStatuses[entry.status] &&
-            isReviewFolder(entry.folder) &&
-            (await isManualReviewHereCopy(entry.folder))
-        );
+    const hereCopyBranches = await awaitedFilter(candidates, ({folder}) => {
+        return isManualReviewHereCopy(folder);
     });
     await Promise.all(
         (
             await findReviewedCheckouts({
                 deps,
-                branches: hereCopyEntries,
+                branches: hereCopyBranches,
             })
         ).map(async (folder) => {
             if (folder && !watchState.entries[folder]?.isEnabled) {

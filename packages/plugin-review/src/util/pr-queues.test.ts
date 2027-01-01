@@ -248,7 +248,7 @@ describe(getShownPrQueues.name, () => {
         assert.strictEquals(shown[PrQueueKind.Review].queue, queue);
     });
 
-    it('reuses verdict rows before and after each queue’s verdict window closes', () => {
+    it('skips expired verdicts even when a poll supplies new queue rows', () => {
         const reviewedPr = createPr({});
         let unrelatedUrlReads = 0;
         const waitingPr = new Proxy(
@@ -312,8 +312,20 @@ describe(getShownPrQueues.name, () => {
                     },
                 ).milliseconds;
             unrelatedUrlReads = 0;
-            const afterLocalExpiry = getShownPrQueues(inputs);
-            assert.strictEquals(afterLocalExpiry[PrQueueKind.Local].queue, queue);
+            const refreshedLocal = createQueue({
+                pullRequests: [
+                    ...queue.pullRequests,
+                ],
+            });
+            const refreshedQueues = createQueueValues({
+                review: queue,
+                local: refreshedLocal,
+            });
+            const afterLocalExpiry = getShownPrQueues({
+                ...inputs,
+                prQueues: refreshedQueues,
+            });
+            assert.strictEquals(afterLocalExpiry[PrQueueKind.Local].queue, refreshedLocal);
             assert.strictEquals(
                 afterLocalExpiry[PrQueueKind.Review].queue?.reviewedPullRequests?.[0],
                 reviewedPr,
@@ -331,8 +343,37 @@ describe(getShownPrQueues.name, () => {
                     },
                 ).milliseconds;
             unrelatedUrlReads = 0;
-            assert.strictEquals(getShownPrQueues(inputs)[PrQueueKind.Review].queue, queue);
+            const refreshedReview = createQueue({
+                pullRequests: [
+                    ...queue.pullRequests,
+                ],
+            });
+            const afterReviewExpiry = {
+                ...inputs,
+                prQueues: createQueueValues({
+                    review: refreshedReview,
+                    local: refreshedLocal,
+                }),
+            };
+            assert.strictEquals(
+                getShownPrQueues(afterReviewExpiry)[PrQueueKind.Review].queue,
+                refreshedReview,
+            );
+            assert.strictEquals(
+                countPendingReviewPrs({
+                    ...afterReviewExpiry,
+                    hiddenPullRequests: [],
+                }),
+                2,
+            );
             assert.strictEquals(unrelatedUrlReads, 0);
+
+            now = requestedAt;
+            assert.strictEquals(
+                getShownPrQueues(afterReviewExpiry)[PrQueueKind.Local].queue?.pullRequests[0]
+                    ?.prStatus,
+                PrStatus.Approved,
+            );
         } finally {
             Date.now = originalNow;
         }

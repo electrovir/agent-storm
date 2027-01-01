@@ -190,10 +190,12 @@ describe(readReviewComments.name, () => {
 });
 
 describe(readReviewDetails.name, () => {
-    it('reads the branch once for comments and explanations from a nested path', async () => {
+    it('reads checkout metadata once for missing and nested review folders', async () => {
         await withReviewRepo(async ({folder, statePath}) => {
-            const nestedFolder = join(folder, 'src');
-            await mkdir(nestedFolder);
+            const request = {
+                folder: join(folder, 'src'),
+                statePath,
+            };
             const comments = [
                 {
                     id: 'first-comment',
@@ -209,7 +211,7 @@ describe(readReviewDetails.name, () => {
                 writeFile(
                     statePath,
                     JSON.stringify({
-                        'acme/web': {
+                        'fork-owner/web': {
                             'feature/one': {
                                 folder,
                                 comments,
@@ -224,19 +226,25 @@ describe(readReviewDetails.name, () => {
             ]);
 
             await startPerfTrace(async ({spans}) => {
-                assert.deepEquals(
-                    await readReviewDetails({
-                        folder: nestedFolder,
-                        statePath,
-                    }),
-                    {
-                        comments,
-                        fileExplanations,
-                    },
-                );
+                assert.deepEquals(await readReviewDetails(request), {
+                    comments: [],
+                    fileExplanations: {},
+                });
                 assert.isLengthExactly(
                     spans.filter(({name}) => name === 'git rev-parse' || name === 'git branch'),
-                    2,
+                    1,
+                );
+            });
+
+            await mkdir(request.folder);
+            await startPerfTrace(async ({spans}) => {
+                assert.deepEquals(await readReviewDetails(request), {
+                    comments,
+                    fileExplanations,
+                });
+                assert.isLengthExactly(
+                    spans.filter(({name}) => name === 'git rev-parse' || name === 'git branch'),
+                    1,
                 );
             });
         });

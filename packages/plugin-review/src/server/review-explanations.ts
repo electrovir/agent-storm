@@ -1,6 +1,8 @@
+// cspell:word cdup
+
 import {busyPaneStatuses, ThreadOrigin} from '@agent-storm/common';
 import {waitUntil} from '@augment-vir/assert';
-import {extractErrorMessage, log} from '@augment-vir/common';
+import {extractErrorMessage, getOrSetFromMap, log} from '@augment-vir/common';
 import {reviewBranchPrefix, tryGit} from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
 import {readdir, readFile, rm} from 'node:fs/promises';
@@ -8,9 +10,15 @@ import {join} from 'node:path';
 import {checkValidShape} from 'object-shape-tester';
 import {reviewFileExplanationsShape} from '../review-api.js';
 import {isSafeBranchName} from './branch-name.js';
-import {readReviewComments} from './review-comments.js';
+import {readReviewComments, type ReviewCheckout} from './review-comments.js';
 import {readReviewBuild} from './review-host.js';
 import {readReviewThreadStatus} from './review-threads.js';
+
+const checkoutHeadArgs = [
+    'rev-parse',
+    '--abbrev-ref',
+    'HEAD',
+] as const;
 
 async function readReviewCheckout(folder: string) {
     const [
@@ -25,9 +33,7 @@ async function readReviewCheckout(folder: string) {
          */
         /^([^\r\n]+)(?<lineEnding>\r?\n)(.+)\k<lineEnding>$/s.exec(
             (await tryGit(folder, [
-                'rev-parse',
-                '--abbrev-ref',
-                'HEAD',
+                ...checkoutHeadArgs,
                 '--absolute-git-dir',
             ])) || '',
         ) || [];
@@ -39,14 +45,44 @@ async function readReviewCheckout(folder: string) {
         : undefined;
 }
 
+async function readReviewCheckoutWithRoot(folder: string): Promise<ReviewCheckout | undefined> {
+    const output = await tryGit(folder, [
+        ...checkoutHeadArgs,
+        '--show-cdup',
+        '--absolute-git-dir',
+    ]);
+    if (!output) {
+        return undefined;
+    }
+    const [
+        ,
+        branch,
+        ,
+        pathToRoot,
+        worktreeGitDir,
+        gitDirWithoutRoot,
+    ] =
+        /^([^\r\n]+)(?<lineEnding>\r?\n)(?:((?:\.\.\/)*)\k<lineEnding>(.+)|([^\r\n]+))\k<lineEnding>$/s.exec(
+            output,
+        ) || [];
+    const gitDir = worktreeGitDir || gitDirWithoutRoot;
+    if (branch && gitDir) {
+        return {
+            branch,
+            gitDir,
+            pathToRoot,
+        };
+    }
+    /** Outside a configured worktree, Git can print an absolute path before the Git directory. */
+    return await readReviewCheckout(folder);
+}
+
 /**
  * Where the explanations of the review the folder holds live: its git dir, and the end of the
  * file's name, which starts with the reviewer that wrote them. Undefined when the folder is not on
  * a review branch.
  */
-async function findReviewExplanationsFiles(
-    checkout: Readonly<Awaited<ReturnType<typeof readReviewCheckout>>>,
-) {
+async function findReviewExplanationsFiles(checkout: ReviewCheckout | undefined) {
     const headBranch = checkout?.branch.startsWith(reviewBranchPrefix)
         ? checkout.branch.slice(reviewBranchPrefix.length)
         : undefined;
@@ -64,16 +100,8 @@ async function findReviewExplanationsFiles(
     };
 }
 
-const explanationCache: {
-    latest:
-        | Readonly<{
-              contents: string;
-              explanations: Readonly<Record<string, string>>;
-          }>
-        | undefined;
-} = {
-    latest: undefined,
-};
+const maxCachedExplanationNotes = 4;
+const explanationCache = new Map<string, Readonly<Record<string, string>>>();
 
 /**
  * The explanation written for each file of the review the folder holds, keyed by repo-relative
@@ -93,15 +121,18 @@ export async function readReviewExplanations(
     }
     try {
         const contents = await readFile(join(files.gitDir, fileName), 'utf8');
-        if (explanationCache.latest?.contents !== contents) {
+        const explanations = getOrSetFromMap(explanationCache, contents, () => {
             const parsed: unknown = JSON.parse(contents);
-            explanationCache.latest = {
-                contents,
-                explanations: checkValidShape(parsed, reviewFileExplanationsShape) ? parsed : {},
-            };
+            return checkValidShape(parsed, reviewFileExplanationsShape) ? parsed : {};
+        });
+        if (explanationCache.size > maxCachedExplanationNotes) {
+            const oldestContents = explanationCache.keys().next().value;
+            if (oldestContents != undefined) {
+                explanationCache.delete(oldestContents);
+            }
         }
         return {
-            ...explanationCache.latest.explanations,
+            ...explanations,
         };
     } catch {
         return {};
@@ -115,7 +146,7 @@ export async function readReviewDetails({
     folder: string;
     statePath?: string | undefined;
 }>) {
-    const checkoutRead = readReviewCheckout(folder);
+    const checkoutRead = readReviewCheckoutWithRoot(folder);
     const [
         comments,
         fileExplanations,
@@ -123,10 +154,7 @@ export async function readReviewDetails({
         readReviewComments({
             folder,
             statePath,
-            branchRead: checkoutRead.then(
-                (checkout) => checkout?.branch.trim(),
-                () => undefined,
-            ),
+            checkoutRead: checkoutRead.catch(() => undefined),
         }).catch(() => undefined),
         readReviewExplanations(folder, checkoutRead).catch(() => undefined),
     ]);

@@ -3,7 +3,7 @@ import {awaitedForEach, getObjectTypedEntries} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
 import {startPerfTrace} from 'agent-storm-util';
 import {execFile} from 'node:child_process';
-import {mkdtemp, realpath, rm, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, realpath, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {promisify} from 'node:util';
@@ -110,6 +110,41 @@ async function withReviewRepo(callback: (folder: string, headSha: string) => Pro
 }
 
 describe(findStaleReviewFiles.name, () => {
+    it('skips Git for paths that are unavailable and scans again when the directory appears', async () => {
+        await withReviewRepo(async (folder, headSha) => {
+            const nestedFolder = join(folder, 'nested');
+            await startPerfTrace(async ({spans}) => {
+                const results = await Promise.all(
+                    [
+                        nestedFolder,
+                        join(folder, 'a.txt'),
+                        join(folder, 'a.txt', 'nested'),
+                    ].map((unavailableFolder) => {
+                        return findStaleReviewFiles({
+                            folder: unavailableFolder,
+                            headSha,
+                        });
+                    }),
+                );
+                assert.deepEquals(results, [
+                    [],
+                    [],
+                    [],
+                ]);
+                assert.isEmpty(spans.filter(({name}) => name.startsWith('git ')));
+            });
+
+            await mkdir(nestedFolder);
+            assert.deepEquals(
+                await findStaleReviewFiles({
+                    folder: nestedFolder,
+                    headSha,
+                }),
+                ['b.txt'],
+            );
+        });
+    });
+
     it('skips history when the PR still changes every reviewed file', async () => {
         await withReviewRepo(async (folder, headSha) => {
             await git(folder, [
