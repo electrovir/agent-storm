@@ -290,7 +290,7 @@ export const VirDiffFileSection = defineAppElement<{
             cursor: pointer;
         }
     `,
-    render({inputs, state, updateState, dispatch, events}) {
+    render({inputs, state, updateState, dispatch, events, host}) {
         const files = inputs.status?.[statusFilesKeys[inputs.side]] || [];
 
         /**
@@ -394,7 +394,7 @@ export const VirDiffFileSection = defineAppElement<{
                     markedValues && stageIconBinding
                         ? findSelectedFiles(inputs.status, inputs.markedValues)
                         : undefined;
-                function renderRowBinding(file: Readonly<GitDiffFile>) {
+                function renderRowBinding(file: Readonly<GitDiffFile>, index: number) {
                     const value = toSelectValue(side, file.path);
                     const isMarked = markedValues?.has(value) ?? false;
                     const isSelected = value === inputs.selectedValue;
@@ -408,14 +408,22 @@ export const VirDiffFileSection = defineAppElement<{
                          * is how the user acts on one file without having to clear the marks first.
                          */
                         function readRowTargets() {
-                            return (
-                                markedRowTargets || [
-                                    {
-                                        side,
-                                        file,
-                                    },
-                                ]
-                            );
+                            if (markedRowTargets) {
+                                return markedRowTargets;
+                            }
+                            /**
+                             * The guard below keeps this row's first render while its path and change
+                             * stay the same, so `file` can hold stale line counts. If the rows shifted,
+                             * `index` points at another file, so `file` is kept.
+                             */
+                            const currentFile =
+                                host.instanceInputs.status?.[statusFilesKeys[side]][index];
+                            return [
+                                {
+                                    side,
+                                    file: currentFile?.path === file.path ? currentFile : file,
+                                },
+                            ];
                         }
                         /**
                          * The badge sits after the row actions, outside the open button, so it opens
@@ -499,7 +507,8 @@ export const VirDiffFileSection = defineAppElement<{
 
                     return guard(
                         [
-                            file,
+                            file.path,
+                            file.change,
                             side,
                             isSelected,
                             isMarked,
@@ -512,7 +521,7 @@ export const VirDiffFileSection = defineAppElement<{
                 const rows: HtmlInterpolation[] = [];
                 for (let index = 0; index < shownRowCount; index++) {
                     const file = files[index];
-                    rows.push(file ? renderRowBinding(file) : nothing);
+                    rows.push(file ? renderRowBinding(file, index) : nothing);
                 }
                 return html`
                     ${rows}

@@ -1,5 +1,5 @@
 import {defineAppElement} from '@agent-storm/core/frontend';
-import {css, html} from 'element-vir';
+import {css, guard, html} from 'element-vir';
 import {tooltip} from 'vira';
 
 /**
@@ -24,9 +24,9 @@ export const VirDiffWidgetTooltip = defineAppElement<{
             white-space: normal;
         }
     `,
-    render({inputs}) {
+    render({inputs: {text}}) {
         return html`
-            <span class="anchor" ${tooltip(inputs.text)}><slot></slot></span>
+            <span class="anchor" ${guard([text], () => tooltip(text))}><slot></slot></span>
         `;
     },
 });

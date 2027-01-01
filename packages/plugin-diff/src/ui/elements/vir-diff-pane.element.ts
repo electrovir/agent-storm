@@ -37,7 +37,11 @@ import {
     statusFilesKeys,
 } from '../../util/diff-status.js';
 import {createDiffPaneComments, getReviewCommentLookup} from './diff-pane-comments.js';
-import {createDiffPaneController, createDiffPaneState} from './diff-pane-controller.js';
+import {
+    createDiffPaneController,
+    createDiffPaneState,
+    type DiffPaneState,
+} from './diff-pane-controller.js';
 import {stageSide, writeDiffSettings} from './diff-pane-requests.js';
 import {chunkSelectionAtLine} from './diff-selection-at-line.js';
 import {VirDiffCodeView} from './vir-diff-code-view.element.js';
@@ -61,6 +65,36 @@ import {VirFileComments} from './vir-file-comments.element.js';
 import {VirImageDiff, toSvgImageContent} from './vir-image-diff.element.js';
 
 const loaderIcon = createSizedIcon(LucideLoaderIcon, 24);
+
+const collapsedSidesByState = new WeakMap<
+    DiffPaneState['collapsedSides'],
+    Readonly<{
+        saved: Readonly<NonNullable<DiffSelection['collapsedSides']>>;
+        value: DiffPaneState['collapsedSides'];
+    }>
+>();
+
+function readCollapsedSides(
+    local: DiffPaneState['collapsedSides'],
+    saved: Readonly<DiffSelection['collapsedSides']>,
+) {
+    if (!saved || saved === local) {
+        return local;
+    }
+    const cached = collapsedSidesByState.get(local);
+    if (cached?.saved === saved) {
+        return cached.value;
+    }
+    const value = {
+        ...local,
+        ...saved,
+    };
+    collapsedSidesByState.set(local, {
+        saved,
+        value,
+    });
+    return value;
+}
 
 export const VirDiffPane = defineAppElement<{
     folder: string;
@@ -318,8 +352,9 @@ export const VirDiffPane = defineAppElement<{
         const content = state.fileRead?.content;
         const selectedPath = selected?.file.path;
         const hasFiles = hasDiffFiles(state.status);
-        const hasAiExplanations =
-            !!inputs.enableComments && getObjectTypedKeys(state.fileExplanations).length > 0;
+        const hasAiExplanations = inputs.enableComments
+            ? getObjectTypedKeys(state.fileExplanations).length > 0
+            : undefined;
         const shownExplanations =
             hasAiExplanations && !diffSettings.hideAiExplanations
                 ? state.fileExplanations
@@ -336,11 +371,7 @@ export const VirDiffPane = defineAppElement<{
                 unified,
                 softWrap,
                 diffSettings,
-                aiExplanations: inputs.enableComments
-                    ? {
-                          hasAny: hasAiExplanations,
-                      }
-                    : undefined,
+                hasAiExplanations,
                 trailing: inputs.toolbarTrailing,
             })}
                 ${listen(VirDiffToolbar.events.fileStep, async (event) => {
@@ -611,10 +642,10 @@ export const VirDiffPane = defineAppElement<{
               `
             : nothing;
 
-        const collapsedSides = {
-            ...state.collapsedSides,
-            ...inputs.savedSelection?.collapsedSides,
-        };
+        const collapsedSides = readCollapsedSides(
+            state.collapsedSides,
+            inputs.savedSelection?.collapsedSides,
+        );
         const fileListTemplate =
             isMobile || !hasFiles
                 ? nothing

@@ -93,18 +93,28 @@ const hoveredMarkerAttribute = 'data-hovered';
  * editor update clears a word selected by double click.
  */
 const hoveredLineTracker = ViewPlugin.define((view) => {
-    const hovered = {
-        marker: undefined as Element | undefined,
+    const hovered: {
+        lineStart: number | undefined;
+        marker: Element | undefined;
+    } = {
+        lineStart: undefined,
+        marker: undefined,
     };
     function setHoveredLine(lineStart: number | undefined) {
-        const selector =
-            lineStart == undefined
-                ? undefined
-                : `.agent-storm-comment-gutter [data-line-start="${lineStart}"]`;
-        if (selector && hovered.marker?.matches(selector) && view.dom.contains(hovered.marker)) {
+        if (
+            hovered.lineStart === lineStart &&
+            hovered.marker &&
+            view.dom.contains(hovered.marker)
+        ) {
             return;
         }
-        const marker = selector ? view.dom.querySelector(selector) || undefined : undefined;
+        const marker =
+            lineStart == undefined
+                ? undefined
+                : view.dom.querySelector(
+                      `.agent-storm-comment-gutter [data-line-start="${lineStart}"]`,
+                  ) || undefined;
+        hovered.lineStart = lineStart;
         if (marker === hovered.marker) {
             return;
         }
@@ -281,7 +291,7 @@ export function reviewCommentExtension({
         },
     });
     return [
-        hoveredLineTracker,
+        isMobile ? [] : hoveredLineTracker,
         commentsField,
         commentingLineField,
         /**

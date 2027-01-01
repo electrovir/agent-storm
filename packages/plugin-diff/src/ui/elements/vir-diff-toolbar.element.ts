@@ -68,13 +68,8 @@ export const VirDiffToolbar = defineAppElement<{
     /** Whether long lines currently wrap, which `diffSettings.softWrap` alone can't say. */
     softWrap: boolean;
     diffSettings: DiffSettings;
-    /** Undefined outside a manual review, which hides the AI explanations button. */
-    aiExplanations?:
-        | Readonly<{
-              /** Whether the manual-review skill wrote any, without which the button is disabled. */
-              hasAny: boolean;
-          }>
-        | undefined;
+    /** Whether the review has explanations. Undefined outside a manual review hides the button. */
+    hasAiExplanations?: boolean | undefined;
     /** Shown after the other buttons. */
     trailing?: HtmlInterpolation | undefined;
 }>()({
@@ -261,7 +256,7 @@ export const VirDiffToolbar = defineAppElement<{
                 inputs.diffSettings.hideWhitespace,
                 inputs.softWrap,
                 inputs.diffSettings.collapseUnchanged,
-                inputs.aiExplanations?.hasAny,
+                inputs.hasAiExplanations,
                 inputs.diffSettings.hideAiExplanations,
             ],
             () => {
@@ -337,9 +332,9 @@ export const VirDiffToolbar = defineAppElement<{
                             });
                         })}
                     ></${ViraButton}>
-                    ${inputs.aiExplanations
-                        ? renderAiExplanationsButton(inputs.aiExplanations.hasAny)
-                        : nothing}
+                    ${inputs.hasAiExplanations == undefined
+                        ? nothing
+                        : renderAiExplanationsButton(inputs.hasAiExplanations)}
                 `;
             },
         );

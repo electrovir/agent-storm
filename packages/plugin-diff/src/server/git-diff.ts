@@ -60,6 +60,7 @@ const gitCommitPattern = /^[0-9a-f]+$/;
 const binarySniffBytes = 8000;
 
 const newlineByte = 0x0a;
+const emptyFileBuffer = Buffer.alloc(0);
 
 /** Unified-diff context lines emitted on each side of a staged or unstaged hunk. */
 const hunkContextLines = 3;
@@ -180,8 +181,8 @@ function* parseStatus(raw: string) {
         'C',
     ];
     for (let record = readRecord(); record != undefined; record = readRecord()) {
-        const indexLetter = record.slice(0, 1);
-        const worktreeLetter = record.slice(1, 2);
+        const indexLetter = record[0] || '';
+        const worktreeLetter = record[1] || '';
         const hasStagedOriginal = renameOrCopyLetters.includes(indexLetter);
         const originalPath =
             hasStagedOriginal || renameOrCopyLetters.includes(worktreeLetter)
@@ -425,11 +426,15 @@ export async function getDiffStatus(folder: string): Promise<GitDiffStatus> {
             });
         }
         if (entry.unstagedChange) {
+            const lineCounts =
+                entry.unstagedChange === GitFileChange.Untracked
+                    ? noLineCounts
+                    : unstagedCounts?.get(entry.path) || noLineCounts;
             unstaged.push({
                 path: entry.path,
                 change: entry.unstagedChange,
                 oldPath: undefined,
-                ...(unstagedCounts?.get(entry.path) || noLineCounts),
+                ...lineCounts,
             });
         }
     });
@@ -708,17 +713,19 @@ async function resolveRepoPath({
     ) {
         return undefined;
     }
+    const parent = dirname(resolved);
     /**
      * Only the parent is resolved: a symlink the repo tracks can point anywhere, and staging or
      * discarding it acts on the link itself.
      */
-    const realParent = await realpath(dirname(resolved)).catch((error: unknown) => {
+    const realParent = await realpath(parent).catch((error: unknown) => {
         if (hasErrorCode(error, 'ENOENT') || hasErrorCode(error, 'ENOTDIR')) {
             return undefined;
         }
         throw error;
     });
     return !realParent ||
+        parent === folder ||
         doesPathContain({
             potentialParentPath: await realpath(folder),
             potentialChildPath: realParent,
@@ -1168,7 +1175,7 @@ const imageMimeTypes: Readonly<Record<string, string>> = {
  * free from end to end. Raster formats no browser will render (TIFF, HEIC) belong here too rather
  * than in {@link imageMimeTypes}.
  */
-const binaryExtensions: ReadonlyArray<string> = [
+const binaryExtensions = new Set([
     '.7z',
     '.avi',
     '.bin',
@@ -1218,7 +1225,7 @@ const binaryExtensions: ReadonlyArray<string> = [
     '.xlsx',
     '.xz',
     '.zip',
-];
+]);
 
 /**
  * Inlined as a `data:` URL rather than served from an endpoint: the old side is a git blob, which
@@ -1244,7 +1251,7 @@ export async function getDiffFileContents(
 
     const extension = extractExtension(params.path).extension.toLowerCase();
     const imageMimeType = imageMimeTypes[extension];
-    const binaryByExtension = binaryExtensions.includes(extension);
+    const binaryByExtension = binaryExtensions.has(extension);
     const buffers =
         binaryByExtension && !imageMimeType
             ? undefined
@@ -1275,7 +1282,7 @@ export async function getDiffFileContents(
                   hasNewBlob: buffers.newBuffer != undefined,
               }
             : {};
-    const {oldBuffer = Buffer.alloc(0), newBuffer = Buffer.alloc(0)} = buffers;
+    const {oldBuffer = emptyFileBuffer, newBuffer = emptyFileBuffer} = buffers;
     if (
         imageMimeType &&
         oldBuffer.byteLength <= maxDiffImageBytes &&
