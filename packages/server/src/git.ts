@@ -16,6 +16,7 @@ import {
     filterMap,
     getObjectTypedEntries,
     getObjectTypedKeys,
+    groupArrayBy,
     HttpStatus,
     log,
     mapObjectValuesSync,
@@ -941,6 +942,7 @@ const newOpenPrAllowance = 5;
  */
 const openPrCountByRepo = new Map<string, number>();
 const reposWithReducedOpenPrPages = new Set<string>();
+const reposWithStandalonePrFirstPages = new Set<string>();
 
 function readOpenPrPageSize(repoKey: string) {
     return reposWithReducedOpenPrPages.has(repoKey) ? reducedOpenPrPageSize : openPrPageSize;
@@ -1082,13 +1084,19 @@ export async function fetchRepoPrs(slugs: ReadonlyArray<Readonly<RepoSlug>>) {
             ),
         };
     });
-    const groups = packGraphqlParts({
-        parts: requests,
-        /** The open and terminal lists, plus the two lists inside each open PR. */
-        countRequests(request) {
-            return 2 + 2 * request.openPrLimit;
-        },
+    const {shared, standalone} = groupArrayBy(requests, ({key}) => {
+        return reposWithStandalonePrFirstPages.has(key) ? 'standalone' : 'shared';
     });
+    const groups = [
+        ...packGraphqlParts({
+            parts: shared || [],
+            /** The open and terminal lists, plus the two lists inside each open PR. */
+            countRequests(request) {
+                return 2 + 2 * request.openPrLimit;
+            },
+        }),
+        ...(standalone || []).map((request) => [request]),
+    ];
     for (const group of groups) {
         const firstPages = await fetchRepoPrGroup(group);
         for (const [
@@ -1259,6 +1267,12 @@ async function fetchRepoPrGroup(group: ReadonlyArray<Readonly<RepoPrsRequest>>) 
                     reposWithReducedOpenPrPages.add(key);
                 }
             });
+            if (
+                check.isLengthAtLeast(group, 2) &&
+                group.every(({openPrLimit}) => openPrLimit <= reducedOpenPrPageSize)
+            ) {
+                reposWithStandalonePrFirstPages.add(group[0].key);
+            }
         }
     }
     try {

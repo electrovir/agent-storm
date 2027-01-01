@@ -12,7 +12,7 @@ import {
     toUtcIsoString,
 } from 'date-vir';
 import {execFile} from 'node:child_process';
-import {mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {mock} from 'node:test';
@@ -617,7 +617,7 @@ describe(parseRepoPrsAnswer.name, () => {
 });
 
 describe(fetchRepoPrs.name, () => {
-    it('reduces open PR pages on the next refresh after a GitHub gateway failure', async () => {
+    it('reduces open PR pages and separates first pages that still fail when batched', async () => {
         const folder = await mkdtemp(join(tmpdir(), 'agent-storm-pr-gateway-'));
         const {PATH: previousPath} = process.env;
         const nodes = openPrNodes(
@@ -633,8 +633,10 @@ describe(fetchRepoPrs.name, () => {
                 join(folder, 'gh'),
                 [
                     '#!/bin/sh',
-                    `exec ${shellQuote(process.execPath)} - "$@" <<'JAVASCRIPT'`,
+                    `exec ${shellQuote(process.execPath)} --input-type=module - "$@" <<'JAVASCRIPT'`,
                     String.raw`
+import {appendFileSync} from 'node:fs';
+
 const args = process.argv.slice(2);
 if (args[0] === 'auth') process.exit(0);
 const query = args.find((arg) => arg.startsWith('query='));
@@ -642,7 +644,10 @@ const names = args.filter((arg) => /^name\d+=/.test(arg)).map((arg) => arg.split
 const limits = [...query.matchAll(/open: pullRequests\(states: \[OPEN\], first: (\d+),/g)];
 const largePage = Number(limits[0][1]);
 const after = Number(args.find((arg) => arg.startsWith('after0='))?.split('=')[1] || 0);
-if (largePage === 25 && (names.length > 1 || after)) {
+if (!after && names.includes('packed')) {
+    appendFileSync(${JSON.stringify(join(folder, 'first-pages'))}, names.length + ':' + largePage + '\n');
+}
+if ((names.includes('packed') && names.length > 1) || (largePage === 25 && after)) {
     if (after) {
         process.stderr.write('gh: HTTP 504\n');
     } else {
@@ -652,8 +657,7 @@ if (largePage === 25 && (names.length > 1 || after)) {
 } else {
     const data = Object.fromEntries(names.map((name, index) => {
         const end = after + Number(limits[index][1]);
-        const remaining = name === 'small' ? [] : ${JSON.stringify(nodes)};
-        if (name === 'small' && names.length > 1 && end !== 5) process.exit(1);
+        const remaining = name.startsWith('small-') ? [] : ${JSON.stringify(nodes)};
         return ['repo' + index, {
             open: {
                 pageInfo: {hasNextPage: end < remaining.length, endCursor: String(end)},
@@ -673,16 +677,18 @@ if (largePage === 25 && (names.length > 1 || after)) {
             );
             process.env.PATH = folder;
 
-            const small = {
-                owner: 'owner',
-                name: 'small',
-            };
+            const smallRepos = createArray(6, (index) => {
+                return {
+                    owner: 'owner',
+                    name: `small-${index + 1}`,
+                };
+            });
             const packed = [
                 {
                     owner: 'owner',
                     name: 'packed',
                 },
-                small,
+                ...smallRepos,
             ];
             const continued = [
                 {
@@ -690,9 +696,10 @@ if (largePage === 25 && (names.length > 1 || after)) {
                     name: 'continued',
                 },
             ];
-            await fetchRepoPrs([small]);
+            await fetchRepoPrs(smallRepos);
             assert.isEmpty(await fetchRepoPrs(packed));
             assert.isEmpty(await fetchRepoPrs(continued));
+            assert.isEmpty(await fetchRepoPrs(packed));
 
             for (const repos of [
                 packed,
@@ -705,9 +712,15 @@ if (largePage === 25 && (names.length > 1 || after)) {
                     nodes.map((node) => node.headRefName),
                 );
                 if (repos === packed) {
-                    assert.isEmpty(assertWrap.isDefined(answers.get('owner/small')));
+                    smallRepos.forEach(({name}) => {
+                        assert.isEmpty(assertWrap.isDefined(answers.get(`owner/${name}`)));
+                    });
                 }
             }
+            assert.strictEquals(
+                await readFile(join(folder, 'first-pages'), 'utf8'),
+                '7:25\n7:20\n1:20\n',
+            );
         } finally {
             if (previousPath == undefined) {
                 delete process.env.PATH;
