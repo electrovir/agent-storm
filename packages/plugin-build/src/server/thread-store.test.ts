@@ -2930,6 +2930,8 @@ describe(createThreadStore.name, () => {
 
             const archivedChatIds = await store.archiveSidebarThread(sidebar.id);
             assert.deepEquals(archivedChatIds, [secondChat.id]);
+            /** Re-archiving an already archived chat keeps its sidebar-archive timestamp intact. */
+            await store.archiveThread(secondChat.id);
             const afterArchive = await store.listActiveThreadGroups();
             assert.deepEquals(
                 {

@@ -2458,7 +2458,7 @@ export function createThreadStore({
                 prismaClient.$executeRaw`
                     UPDATE "SidebarThread"
                     SET "deactivatedAt" = ${archivedAtIso}
-                    WHERE "id" = ${sidebarThreadId}
+                    WHERE "id" = ${sidebarThreadId} AND "deactivatedAt" IS NULL
                 `,
                 prismaClient.$executeRaw`
                     UPDATE "Thread"
@@ -2467,7 +2467,22 @@ export function createThreadStore({
                 `,
             ]);
             if (!changed) {
-                throw new Error('The thread to archive does not exist.');
+                /**
+                 * Already archived, such as by the deleted-folder sweep racing a click. Its chats
+                 * keep the first archive's timestamp, which `unarchiveSidebarThread` matches.
+                 */
+                const exists = await prismaClient.sidebarThread.findUnique({
+                    where: {
+                        id: sidebarThreadId,
+                    },
+                    select: {
+                        id: true,
+                    },
+                });
+                if (!exists) {
+                    throw new Error('The thread to archive does not exist.');
+                }
+                return [];
             }
             emit('sidebarThreadArchived', {
                 sidebarThreadId,
@@ -2484,10 +2499,21 @@ export function createThreadStore({
             const changed = await prismaClient.$executeRaw`
                 UPDATE "Thread"
                 SET "deactivatedAt" = ${getNowInIsoString()}
-                WHERE "id" = ${threadId}
+                WHERE "id" = ${threadId} AND "deactivatedAt" IS NULL
             `;
             if (!changed) {
-                throw new Error('The thread to archive does not exist.');
+                const exists = await prismaClient.thread.findUnique({
+                    where: {
+                        id: threadId,
+                    },
+                    select: {
+                        id: true,
+                    },
+                });
+                if (!exists) {
+                    throw new Error('The thread to archive does not exist.');
+                }
+                return;
             }
             emit('threadArchived', {
                 threadId,

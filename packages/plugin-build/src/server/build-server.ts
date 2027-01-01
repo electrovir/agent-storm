@@ -4909,8 +4909,21 @@ export default definePluginServer({
                  * busy.
                  */
                 const archivedChatIds = await store.archiveSidebarThread(sidebarThreadId);
-                await tracePerfSpan('stop sessions', () => {
-                    return Promise.all(archivedChatIds.map((chatId) => stopSession(chatId)));
+                await tracePerfSpan('stop sessions', async () => {
+                    /**
+                     * One chat failing to stop mustn't leave the thread's shells and worktree
+                     * behind.
+                     */
+                    const stops = await Promise.allSettled(
+                        archivedChatIds.map((chatId) => stopSession(chatId)),
+                    );
+                    stops.forEach((stop, index) => {
+                        if (stop.status === 'rejected') {
+                            log.warning(
+                                `Stopping chat ${archivedChatIds[index]} of archived thread ${sidebarThreadId} failed: ${extractErrorMessage(stop.reason)}`,
+                            );
+                        }
+                    });
                 });
                 await tracePerfSpan('kill shells', async () => {
                     try {
