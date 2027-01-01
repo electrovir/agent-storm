@@ -1,7 +1,11 @@
 // cspell:words userconfig
 
 import {daemonProtocolVersion} from '@agent-storm/server/src/daemon/protocol.js';
-import {daemonScriptPath, monorepoRoot} from '@agent-storm/server/src/file-paths.js';
+import {
+    daemonScriptPath,
+    monorepoRoot,
+    settingsFileProcessScriptPath,
+} from '@agent-storm/server/src/file-paths.js';
 import {releaseBuildGlobalName} from '@agent-storm/server/src/release-build.js';
 import {extractExtension, log} from '@augment-vir/common';
 import {runShellCommand} from '@augment-vir/node';
@@ -195,7 +199,7 @@ await build({
         resolve(serverSourceDir, 'index.ts'),
         resolve(serverSourceDir, 'launcher', 'launcher.ts'),
         daemonScriptPath,
-        resolve(serverSourceDir, 'settings-file-worker.ts'),
+        settingsFileProcessScriptPath,
         /** The users database runs its queries in this worker. */
         sqliteWorkerSourcePath,
     ],

@@ -66,7 +66,7 @@ import {
     getFolderSessions,
     renameFolderSession,
 } from './sessions.js';
-import {runSettingsFileInWorker} from './settings-file.js';
+import {runSettingsFileInProcess} from './settings-file.js';
 import {loadRequestUserSettings, loadSettings} from './settings.js';
 import {deleteFolderState} from './ui-layout.js';
 import {listenToUserInput, readLastUserInputAt} from './user-input.js';
@@ -88,7 +88,7 @@ export const pluginServerHost = {
     },
     loadSettings: loadRequestUserSettings,
     loadFolderSettings,
-    readConfigFileFresh: runSettingsFileInWorker,
+    readConfigFileFresh: runSettingsFileInProcess,
     listFolders: getCachedFolders,
     async unhideThreadRepos(threads) {
         const isHidden = getActivityLookup({

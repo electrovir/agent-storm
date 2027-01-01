@@ -1,11 +1,15 @@
 import {ManualReviewStatus, ManualReviewVerdict} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
+import {randomString} from '@augment-vir/common';
+import {runShellCommand} from '@augment-vir/node';
 import {describe, it} from '@augment-vir/test';
+import {assertNoDefunctChildren} from 'agent-storm-util/src/defunct-processes.mock.js';
 import {ReviewStatus, type ReviewState} from 'manual-review';
-import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {ManualReviewAction} from '../review-api.js';
+import {ManualReviewProcessMethod} from './manual-review-process-call.js';
 
 /** The data folder is read when the modules load, so it's set before they're imported. */
 const dataDir = mkdtempSync(join(tmpdir(), 'agent-storm-manual-review-runner-'));
@@ -17,9 +21,8 @@ process.once('exit', () => {
     });
 });
 const {manualReviewSkillDir, manualReviewStatePath} = await import('agent-storm-util');
-const {runManualReview, submitManualReview, toStoredReviewEntry} = await import(
-    './manual-review-runner.js'
-);
+const {runInManualReviewProcess, runManualReview, submitManualReview, toStoredReviewEntry} =
+    await import('./manual-review-runner.js');
 
 const reviewState: ReviewState = {
     repo: 'owner/repo',
@@ -151,5 +154,41 @@ describe(toStoredReviewEntry.name, () => {
                 comments,
             },
         );
+    });
+});
+
+describe(runInManualReviewProcess.name, () => {
+    it('leaves no defunct process after loading a TS rules config', async () => {
+        const repoDir = join(dataDir, 'repo');
+        mkdirSync(repoDir);
+        /** No forge is known for this host, so the run stops right after it loads the config. */
+        await runShellCommand(
+            'git init --quiet && git remote add origin https://git.invalid/owner/repo.git',
+            {
+                cwd: repoDir,
+                rejectOnError: true,
+            },
+        );
+        writeFileSync(
+            join(repoDir, 'manual-review.config.ts'),
+            /** Tsx only starts esbuild for text it hasn't compiled before. */
+            `// ${randomString()}\nimport {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(join(repoDir, 'loaded'))}, ''); export default {};`,
+        );
+        await assert.throws(
+            runInManualReviewProcess({
+                repoDir,
+                reviewCopiesDir: dataDir,
+                reviewFolder: repoDir,
+                call: {
+                    method: ManualReviewProcessMethod.Reset,
+                },
+                onReviewStateChange() {},
+            }),
+            {
+                matchMessage: 'git.invalid',
+            },
+        );
+        assert.isTrue(existsSync(join(repoDir, 'loaded')));
+        await assertNoDefunctChildren();
     });
 });

@@ -22,24 +22,24 @@ import {
     type OnReviewStateChange,
     type ReviewState,
 } from 'manual-review';
+import {fork} from 'node:child_process';
 import {resolve} from 'node:path';
-import {Worker} from 'node:worker_threads';
 import {checkValidShape} from 'object-shape-tester';
 import {ManualReviewAction} from '../review-api.js';
 import {fetchFolderPr} from './github-pr.js';
 import {resolveReviewFolder, runReviewInitCmd} from './github-review-queue.js';
 import {detachInterruptedReview} from './interrupted-refresh.js';
 import {
+    ManualReviewProcessMethod,
+    type ManualReviewProcessData,
+    type ManualReviewProcessMessage,
+} from './manual-review-process-call.js';
+import {
     manualReviewEntryShape,
     toReviewFolder,
     trackReviewRun,
     updateManualReviewEntry,
 } from './manual-review-state.js';
-import {
-    ManualReviewWorkerMethod,
-    type ManualReviewWorkerData,
-    type ManualReviewWorkerMessage,
-} from './manual-review-worker-call.js';
 import {writeReviewExplanations} from './review-explanations.js';
 import {dropStaleReviewFiles} from './stale-review-files.js';
 
@@ -64,46 +64,50 @@ const forgeVerdicts: Readonly<Record<ManualReviewVerdict, ReviewVerdict>> = {
 };
 
 /**
- * How long a worker gets before it's terminated, so a stalled git call doesn't keep the PR busy
- * until Agent Storm restarts.
+ * How long a review's process gets before it's killed, so a stalled git call doesn't keep the PR
+ * busy until Agent Storm restarts.
  */
-const workerTimeout = {
+const processTimeout = {
     hours: 1,
 } as const satisfies AnyDuration;
 
 /**
- * Runs one `ManualReview` method in a worker thread and resolves with the review copy's path from a
- * start. `manual-review` runs git synchronously, so on the server's main thread a large repo's
+ * Runs one `ManualReview` method in a child process and resolves with the review copy's path from a
+ * start. `manual-review` runs git synchronously, so in the server's own process a large repo's
  * fetch or checkout freezes every request until it finishes.
+ *
+ * Don't use a worker thread here: a TS rules config makes tsx start an esbuild process in the
+ * thread, and Node never reaps a child process whose thread has ended.
  */
-function runInManualReviewWorker({
+export function runInManualReviewProcess({
     onReviewStateChange,
-    ...workerData
+    ...processData
 }: Readonly<
-    ManualReviewWorkerData & {
+    ManualReviewProcessData & {
         onReviewStateChange: OnReviewStateChange;
     }
 >) {
-    /** Saves state changes in the order the worker sent them, and settles after the last one. */
+    /** Saves state changes in the order the process sent them, and settles after the last one. */
     const queue = new PromiseQueue();
     return new Promise<string | undefined>((resolvePromise, reject) => {
-        const worker = new Worker(resolve(import.meta.dirname, 'manual-review-worker.js'), {
-            workerData: workerData satisfies ManualReviewWorkerData,
+        const child = fork(resolve(import.meta.dirname, 'manual-review-process.js'), {
+            /** JSON would drop the `undefined` copy path that marks a finished run. */
+            serialization: 'advanced',
         });
         const timeout = setTimeout(
             () => {
-                void worker.terminate();
+                child.kill();
                 void queue.add(() => {
                     return Promise.resolve(
-                        reject(new Error('The manual review worker timed out.')),
+                        reject(new Error('The manual review process timed out.')),
                     );
                 });
             },
-            convertDuration(workerTimeout, {
+            convertDuration(processTimeout, {
                 milliseconds: true,
             }).milliseconds,
         );
-        worker.on('message', (message: ManualReviewWorkerMessage) => {
+        child.on('message', (message: ManualReviewProcessMessage) => {
             if ('state' in message) {
                 queue
                     .add(async () => {
@@ -120,22 +124,22 @@ function runInManualReviewWorker({
                 void queue.add(() => Promise.resolve(reject(new Error(message.errorMessage))));
             }
         });
-        worker.on('error', (error) => {
-            void queue.add(() => {
-                return Promise.resolve(
-                    reject(check.isError(error) ? error : new Error(extractErrorMessage(error))),
-                );
-            });
+        child.on('error', (error) => {
+            void queue.add(() => Promise.resolve(reject(error)));
         });
-        /** A no-op after the outcome, which the queue settles first. */
-        worker.on('exit', (exitCode) => {
+        /**
+         * A no-op after the outcome, which the queue settles first. Unlike `exit`, `close` comes
+         * after every message.
+         */
+        child.on('close', (exitCode, signal) => {
             clearTimeout(timeout);
             void queue.add(() => {
                 return Promise.resolve(
-                    reject(new Error(`The manual review worker exited with code ${exitCode}.`)),
+                    reject(new Error(`The manual review process stopped (${signal || exitCode}).`)),
                 );
             });
         });
+        child.send(processData satisfies ManualReviewProcessData);
     });
 }
 
@@ -287,9 +291,9 @@ async function runTrustedReview<T>({
         sentCommentIds?: ReadonlyArray<string> | undefined;
         run: (
             params: Readonly<{
-                runInWorker: (
+                runInProcess: (
                     params: Readonly<
-                        SelectFrom<ManualReviewWorkerData, {repoDir: true; call: true}>
+                        SelectFrom<ManualReviewProcessData, {repoDir: true; call: true}>
                     >,
                 ) => Promise<string | undefined>;
                 entry: Awaited<ReturnType<typeof findReviewEntry>>;
@@ -320,8 +324,8 @@ async function runTrustedReview<T>({
                 entry: subject.entry,
                 originFolder: subject.originFolder,
                 prUrl: subject.url,
-                async runInWorker({repoDir, call}) {
-                    return await runInManualReviewWorker({
+                async runInProcess({repoDir, call}) {
+                    return await runInManualReviewProcess({
                         repoDir,
                         call,
                         reviewCopiesDir: manualReviewSkillDir,
@@ -367,18 +371,18 @@ export async function runManualReview({
 >) {
     await runTrustedReview({
         ...params,
-        async run({runInWorker, entry, originFolder, prUrl}) {
+        async run({runInProcess, entry, originFolder, prUrl}) {
             const reviewFolder = entry?.folder || toReviewFolder(params);
             const actions = {
                 async [ManualReviewAction.Start]() {
                     if (entry?.status === ManualReviewStatus.Aborted) {
                         await detachInterruptedReview(reviewFolder);
                     }
-                    const copyPath = await runInWorker({
+                    const copyPath = await runInProcess({
                         /** Without a checkout of the PR's repo, the review copy comes from a clone. */
                         repoDir: originFolder || manualReviewSkillDir,
                         call: {
-                            method: ManualReviewWorkerMethod.Start,
+                            method: ManualReviewProcessMethod.Start,
                             pr: prUrl,
                         },
                     });
@@ -398,19 +402,19 @@ export async function runManualReview({
                     return copyFolder;
                 },
                 async [ManualReviewAction.Reset]() {
-                    await runInWorker({
+                    await runInProcess({
                         repoDir: reviewFolder,
                         call: {
-                            method: ManualReviewWorkerMethod.Reset,
+                            method: ManualReviewProcessMethod.Reset,
                         },
                     });
                     return reviewFolder;
                 },
                 async [ManualReviewAction.Abort]() {
-                    await runInWorker({
+                    await runInProcess({
                         repoDir: reviewFolder,
                         call: {
-                            method: ManualReviewWorkerMethod.Abort,
+                            method: ManualReviewProcessMethod.Abort,
                         },
                     });
                     return undefined;
@@ -446,11 +450,11 @@ export async function submitManualReview({
         ...params,
         verdict,
         sentCommentIds: comments.map((comment) => comment.id),
-        async run({runInWorker, entry}) {
-            await runInWorker({
+        async run({runInProcess, entry}) {
+            await runInProcess({
                 repoDir: entry?.folder || toReviewFolder(params),
                 call: {
-                    method: ManualReviewWorkerMethod.Submit,
+                    method: ManualReviewProcessMethod.Submit,
                     options: {
                         verdict: forgeVerdicts[verdict],
                         extraComments: comments.map((comment) => {

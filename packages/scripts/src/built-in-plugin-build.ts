@@ -188,9 +188,9 @@ async function createBuiltInPluginBuilds({
     const markdownFileNames = (serverFileNames || []).filter((fileName) => {
         return fileName.endsWith('.md');
     });
-    /** Bundled beside the server part, for it to start as worker threads. */
-    const workerFileNames = (serverFileNames || []).filter((fileName) => {
-        return fileName.endsWith('-worker.ts');
+    /** Bundled beside the server part, for it to start as child processes. */
+    const processFileNames = (serverFileNames || []).filter((fileName) => {
+        return fileName.endsWith('-process.ts');
     });
     await Promise.all(
         markdownFileNames.map(async (fileName) => {
@@ -326,7 +326,7 @@ async function createBuiltInPluginBuilds({
                           ],
                       },
                   } satisfies BuiltInPluginBuild,
-                  ...workerFileNames.map((fileName) => {
+                  ...processFileNames.map((fileName) => {
                       return {
                           packageDir,
                           extraWatchPaths: [],

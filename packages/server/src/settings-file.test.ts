@@ -1,5 +1,7 @@
 import {assert} from '@augment-vir/assert';
+import {randomString} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
+import {assertNoDefunctChildren} from 'agent-storm-util/src/defunct-processes.mock.js';
 import {mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -63,6 +65,49 @@ describe(readSettingsFile.name, () => {
             assert.deepEquals(await readSettingsFile(settingsPath), {
                 theme: 'installed',
             });
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+    it('keeps a map that a TS file exports', async () => {
+        const folder = await mkdtemp(join(tmpdir(), 'settings-file-'));
+        const settingsPath = join(folder, 'settings.ts');
+        try {
+            await writeFile(settingsPath, "export default {themes: new Map([['dark', 1]])};");
+            assert.deepEquals(await readSettingsFile(settingsPath), {
+                themes: new Map([
+                    [
+                        'dark',
+                        1,
+                    ],
+                ]),
+            });
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+    it('leaves no defunct process, whether a TS file loads or fails', async () => {
+        const folder = await mkdtemp(join(tmpdir(), 'settings-file-'));
+        /** Tsx only starts esbuild for text it hasn't compiled before. */
+        const uniqueText = `// ${randomString()}\n`;
+        try {
+            await writeFile(
+                join(folder, 'loads.ts'),
+                `${uniqueText}export default {theme: 'loaded'};`,
+            );
+            await writeFile(
+                join(folder, 'fails.ts'),
+                `${uniqueText}import {theme} from './missing.js'; export default {theme};`,
+            );
+            await readSettingsFile(join(folder, 'loads.ts'));
+            await assert.throws(readSettingsFile(join(folder, 'fails.ts')));
+            await assertNoDefunctChildren();
         } finally {
             await rm(folder, {
                 force: true,

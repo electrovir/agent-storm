@@ -225,6 +225,11 @@ export const daemonScriptPath = toSpawnedScriptPath(
     resolve(import.meta.dirname, 'daemon', 'pty-daemon.ts'),
 );
 
+/** The child process that `runSettingsFileInProcess` runs each TS or JS settings file in. */
+export const settingsFileProcessScriptPath = toSpawnedScriptPath(
+    resolve(import.meta.dirname, 'settings-file-process.ts'),
+);
+
 /**
  * Where review folders were kept before they moved into the manual-review skill's folder,
  * `manualReviewSkillDir`.

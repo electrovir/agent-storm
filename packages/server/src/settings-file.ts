@@ -1,9 +1,9 @@
 import {assertWrap} from '@augment-vir/assert';
 import {configFileParsers, deduceFileType, parseConfigContents} from 'config-vir';
+import {fork} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
-import {resolve} from 'node:path';
-import {Worker} from 'node:worker_threads';
+import {settingsFileProcessScriptPath} from './file-paths.js';
 
 export function hashText(text: string) {
     return createHash('sha256').update(text).digest('hex');
@@ -33,7 +33,7 @@ export function parseExecutableSettingsFile({
     if (cached?.contentHash === contentHash) {
         return cached.parsed;
     }
-    const parsed = runSettingsFileInWorker(path).catch((error: unknown) => {
+    const parsed = runSettingsFileInProcess(path).catch((error: unknown) => {
         if (executableSettingsCache.get(path)?.parsed === parsed) {
             executableSettingsCache.delete(path);
         }
@@ -46,26 +46,48 @@ export function parseExecutableSettingsFile({
     return parsed;
 }
 
+/** What a settings file's process sends back: the file's export, or why it failed. */
+export type SettingsFileProcessMessage =
+    | {
+          parsed: unknown;
+      }
+    | {
+          errorMessage: string;
+      };
+
 /**
- * Runs a TS or JS settings file in a worker thread rather than the server's own. `tsx watch`
+ * Runs a TS or JS settings file in a child process rather than the server's own. `tsx watch`
  * restarts the dev server whenever a file the server imported changes, and a settings file imports
  * files from its repo, so running one in the server restarted it on every edit in a watched repo.
+ *
+ * Don't use a worker thread here: tsx starts an esbuild process in each thread that compiles
+ * TypeScript, and Node never reaps a child process whose thread has ended, so each run would leave
+ * a defunct one until the server exits.
  */
-export function runSettingsFileInWorker(path: string) {
+export function runSettingsFileInProcess(path: string) {
     return new Promise<unknown>((resolvePromise, reject) => {
-        const worker = new Worker(resolve(import.meta.dirname, 'settings-file-worker.js'), {
-            workerData: path,
+        const child = fork(settingsFileProcessScriptPath, {
+            /** Keeps what JSON drops or changes, such as dates. */
+            serialization: 'advanced',
         });
-        worker.once('message', async (parsed: unknown) => {
-            resolvePromise(parsed);
-            await worker.terminate();
+        child.once('message', (message: SettingsFileProcessMessage) => {
+            if ('parsed' in message) {
+                resolvePromise(message.parsed);
+            } else {
+                reject(new Error(message.errorMessage));
+            }
         });
-        worker.once('error', reject);
-        worker.once('exit', (exitCode) => {
+        /** Not `once`: a failed start emits a second error, from `send`, that would go unhandled. */
+        child.on('error', reject);
+        /** Unlike `exit`, `close` comes after every message. */
+        child.once('close', (exitCode, signal) => {
             reject(
-                new Error(`The settings file worker exited with code ${exitCode} before posting.`),
+                new Error(
+                    `The settings file process stopped (${signal || exitCode}) before sending its export.`,
+                ),
             );
         });
+        child.send(path);
     });
 }
 

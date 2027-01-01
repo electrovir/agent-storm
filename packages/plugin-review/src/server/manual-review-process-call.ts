@@ -1,7 +1,7 @@
 import type {ManualReview, ReviewState} from 'manual-review';
 
-/** The `ManualReview` methods the server runs in a worker thread. */
-export enum ManualReviewWorkerMethod {
+/** The `ManualReview` methods the server runs in a child process. */
+export enum ManualReviewProcessMethod {
     Start = 'start',
     Reset = 'reset',
     Abort = 'abort',
@@ -9,32 +9,33 @@ export enum ManualReviewWorkerMethod {
 }
 
 /** One `ManualReview` method call, with the options it takes. */
-export type ManualReviewWorkerCall =
+export type ManualReviewProcessCall =
     | {
-          method: ManualReviewWorkerMethod.Start;
+          method: ManualReviewProcessMethod.Start;
           pr: string;
       }
     | {
-          method: ManualReviewWorkerMethod.Reset;
+          method: ManualReviewProcessMethod.Reset;
       }
     | {
-          method: ManualReviewWorkerMethod.Abort;
+          method: ManualReviewProcessMethod.Abort;
       }
     | {
-          method: ManualReviewWorkerMethod.Submit;
+          method: ManualReviewProcessMethod.Submit;
           options: Parameters<ManualReview['submit']>[0];
       };
 
-export type ManualReviewWorkerData = {
+/** What the server sends the process to start it. */
+export type ManualReviewProcessData = {
     repoDir: string;
     reviewCopiesDir: string;
     /** The PR's review copy, which may not exist until a start makes it. */
     reviewFolder: string;
-    call: ManualReviewWorkerCall;
+    call: ManualReviewProcessCall;
 };
 
 /** Each review state change, then the review copy's path from a start, or the call's error. */
-export type ManualReviewWorkerMessage =
+export type ManualReviewProcessMessage =
     | {
           state: ReviewState;
       }
