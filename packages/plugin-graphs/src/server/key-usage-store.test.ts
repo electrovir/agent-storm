@@ -34,6 +34,26 @@ function buildUsageRow({hour, inputTokens}: Readonly<{hour: number; inputTokens:
 }
 
 describe('createKeyUsageStore', () => {
+    it('returns empty sync state without querying SQLite when no sources are requested', async () => {
+        await withKeyUsageStore(async (store) => {
+            await startPerfTrace(async ({spans}) => {
+                const {bySource, dataRefreshedAt} = await store.readSyncStates([]);
+                assert.deepEquals(
+                    {
+                        sourceIds: [...bySource.keys()],
+                        dataRefreshedAt,
+                        queries: spans.map(({name}) => name),
+                    },
+                    {
+                        sourceIds: [],
+                        dataRefreshedAt: undefined,
+                        queries: [],
+                    },
+                );
+            });
+        });
+    });
+
     it('shares only pending sync state reads for the same source set', async () => {
         await withKeyUsageStore(async (store) => {
             const missingSourceId = 'missing-source';
@@ -264,10 +284,11 @@ describe('createKeyUsageStore', () => {
                         ...usageRow,
                         apiKeyId: otherKeyRef.apiKeyId,
                         inputTokens: 7,
+                        endAt: startAt + 3 * hourMs,
                     },
                     {
                         ...usageRow,
-                        endAt: startAt + 3 * hourMs,
+                        endAt: startAt + 24 * hourMs,
                     },
                 ],
                 costs: [],
@@ -283,14 +304,6 @@ describe('createKeyUsageStore', () => {
                 otherKeyRef,
                 keyRef,
             ];
-            const usage = await store.readKeyUsageSeries({
-                keys,
-                measure: KeyUsageMeasure.Tokens,
-                startAt,
-                endAt,
-            });
-            assert.isLengthExactly(usage.series, keys.length);
-            assert.strictEquals(usage.periodSeconds, 3600);
             const firstSeries = {
                 label: keyRef.apiKeyId,
                 points: [
@@ -301,25 +314,74 @@ describe('createKeyUsageStore', () => {
                 ],
                 axis: ChartAxis.Left,
             };
+            await awaitedForEach(
+                [
+                    [
+                        ...keys.slice(0, 994),
+                        otherKeyRef,
+                        keyRef,
+                    ],
+                    keys,
+                ],
+                async (panelKeys) => {
+                    await startPerfTrace(async ({spans}) => {
+                        const usage = await store.readKeyUsageSeries({
+                            keys: panelKeys,
+                            measure: KeyUsageMeasure.Tokens,
+                            startAt,
+                            endAt,
+                        });
+                        assert.isLengthExactly(usage.series, panelKeys.length);
+                        assert.strictEquals(usage.periodSeconds, 21_600);
+                        assert.deepEquals(
+                            [
+                                usage.series.at(0),
+                                ...usage.series.slice(-2),
+                            ],
+                            [
+                                firstSeries,
+                                {
+                                    label: otherKeyRef.apiKeyId,
+                                    points: [
+                                        {
+                                            at: startAt,
+                                            value: 8,
+                                        },
+                                    ],
+                                    axis: ChartAxis.Left,
+                                },
+                                firstSeries,
+                            ],
+                        );
+                        assert.deepEquals(spans.map(({name}) => name).toSorted(), [
+                            'sqlite SELECT ApiKey',
+                            'sqlite SELECT ApiKey',
+                            'sqlite SELECT KeyUsageBucket',
+                            'sqlite SELECT KeyUsageBucket',
+                            'sqlite SELECT SourceSyncState',
+                        ]);
+                    });
+                },
+            );
+        });
+    });
+    it('reads selections with a different source for each key', async () => {
+        await withKeyUsageStore(async (store) => {
+            const keys = createArray(501, (index) => {
+                return {
+                    sourceId: `source-${index}`,
+                    apiKeyId: `key-${index}`,
+                };
+            });
+            const usage = await store.readKeyUsageSeries({
+                keys,
+                measure: KeyUsageMeasure.Tokens,
+                startAt,
+                endAt: startAt + hourMs,
+            });
             assert.deepEquals(
-                [
-                    usage.series.at(0),
-                    ...usage.series.slice(-2),
-                ],
-                [
-                    firstSeries,
-                    {
-                        label: otherKeyRef.apiKeyId,
-                        points: [
-                            {
-                                at: startAt,
-                                value: 8,
-                            },
-                        ],
-                        axis: ChartAxis.Left,
-                    },
-                    firstSeries,
-                ],
+                usage.series.map(({label}) => label),
+                keys.map(({apiKeyId}) => apiKeyId),
             );
         });
     });
@@ -579,7 +641,7 @@ describe('createKeyUsageStore', () => {
             ]);
         });
     });
-    it('marks keys missing from a sync inactive', async () => {
+    it('marks missing keys inactive and skips writes for an unchanged listing', async () => {
         await withKeyUsageStore(async (store) => {
             const apiKey = {
                 apiKeyId: 'key-1',
@@ -603,6 +665,20 @@ describe('createKeyUsageStore', () => {
                 apiKeys: [
                     apiKey,
                 ],
+            });
+            await startPerfTrace(async ({spans}) => {
+                await store.saveApiKeys({
+                    sourceId: keyRef.sourceId,
+                    apiKeys: [
+                        {
+                            ...apiKey,
+                        },
+                    ],
+                });
+                assert.deepEquals(
+                    spans.map(({name}) => name),
+                    ['sqlite SELECT ApiKey'],
+                );
             });
             assert.deepEquals(
                 (await store.readApiKeys()).map((entry) => {

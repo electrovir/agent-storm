@@ -380,29 +380,30 @@ export async function readCloudWatchPanelData({
         },
     });
 
+    const series: PanelData['series'] = [];
+    queries.forEach((query) => {
+        const labelPoints = query.isVisible ? pointsByQuery.get(query.id) : undefined;
+        if (!labelPoints) {
+            return;
+        }
+        /** A `SEARCH` finding several metrics colors each apart. */
+        const color = labelPoints.length === 1 ? query.color : undefined;
+        labelPoints.forEach(
+            ([
+                label,
+                points,
+            ]) => {
+                series.push({
+                    label,
+                    color,
+                    axis: query.axis,
+                    points,
+                });
+            },
+        );
+    });
     return {
-        series: queries
-            .filter((query) => query.isVisible)
-            .flatMap((query) => {
-                const labelPoints = pointsByQuery.get(query.id);
-                if (!labelPoints) {
-                    return [];
-                }
-                return labelPoints.map(
-                    ([
-                        label,
-                        points,
-                    ]) => {
-                        return {
-                            label,
-                            /** A `SEARCH` finding several metrics colors each apart. */
-                            color: labelPoints.length === 1 ? query.color : undefined,
-                            axis: query.axis,
-                            points,
-                        };
-                    },
-                );
-            }),
+        series,
         format: MetricValueFormat.Number,
         periodSeconds,
         dataRefreshedAt: undefined,

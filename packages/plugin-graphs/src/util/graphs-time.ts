@@ -83,26 +83,32 @@ export const maxKeyUsageBucketDuration = {
 } as const satisfies AnyDuration;
 
 /** The periods a chart's points can be apart, shortest first. */
-const displayPeriods = [
-    {
-        minutes: 1,
-    },
-    {
-        minutes: 5,
-    },
-    {
-        minutes: 15,
-    },
-    {
-        hours: 1,
-    },
-    {
-        hours: 6,
-    },
-    {
-        days: 1,
-    },
-] as const satisfies ReadonlyArray<AnyDuration>;
+const displayPeriodsSeconds = (
+    [
+        {
+            minutes: 1,
+        },
+        {
+            minutes: 5,
+        },
+        {
+            minutes: 15,
+        },
+        {
+            hours: 1,
+        },
+        {
+            hours: 6,
+        },
+        {
+            days: 1,
+        },
+    ] as const satisfies ReadonlyArray<AnyDuration>
+).map((period) => {
+    return convertDuration(period, {
+        seconds: true,
+    }).seconds;
+});
 
 /** The most points a chart draws for one series. */
 const maxChartPoints = 360;
@@ -118,18 +124,13 @@ export function selectPeriodSeconds({
     rangeMs: number;
     minPeriodSeconds: number;
 }>) {
-    const periodsSeconds = displayPeriods.map((period) => {
-        return convertDuration(period, {
-            seconds: true,
-        }).seconds;
-    });
     return (
-        periodsSeconds.find((periodSeconds) => {
+        displayPeriodsSeconds.find((periodSeconds) => {
             return (
                 periodSeconds >= minPeriodSeconds &&
                 rangeMs / (periodSeconds * 1000) <= maxChartPoints
             );
-        }) ?? Math.max(minPeriodSeconds, ...periodsSeconds)
+        }) ?? Math.max(minPeriodSeconds, ...displayPeriodsSeconds)
     );
 }
 

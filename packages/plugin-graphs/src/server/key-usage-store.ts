@@ -1,12 +1,5 @@
 import {createKeyedSingleFlight} from '@agent-storm/common';
-import {check} from '@augment-vir/assert';
-import {
-    chunkArray,
-    createArray,
-    getOrSetFromMap,
-    removeDuplicates,
-    type SelectFrom,
-} from '@augment-vir/common';
+import {createArray, getOrSetFromMap, removeDuplicates, type SelectFrom} from '@augment-vir/common';
 import {createSingleFlight} from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
 import {ChartAxis, type KeyRef, KeyUsageMeasure, keyUsageMeasures} from '../graphs-api.js';
@@ -35,8 +28,15 @@ const syncStateSelect = {
     problem: true,
 } as const;
 
-/** Leave two parameters for the bucket range under Prisma's SQLite bind limit. */
-const sqliteKeyFilterParameterLimit = 997;
+const apiKeyMetadataSelect = {
+    apiKeyId: true,
+    name: true,
+    hint: true,
+    isActive: true,
+} as const;
+
+/** Reserve bindings for the bucket range and Prisma's `LIMIT` and `OFFSET`. */
+const sqliteKeyFilterParameterLimit = 995;
 
 function buildKeyFilter(keys: ReadonlyArray<Readonly<KeyRef>>) {
     const keyIdsBySource = new Map<string, Set<string>>();
@@ -75,22 +75,38 @@ function buildKeyFilterBatches(keys: ReadonlyArray<Readonly<KeyRef>>) {
     }
     /**
      * Splitting disjoint key pairs keeps Prisma's automatic IN batching from repeating other OR
-     * terms.
+     * terms. Each source in a batch uses one parameter for its ID.
      */
+    let batch: typeof keyFilter = [];
+    const batches = [batch];
+    let remainingParameters = sqliteKeyFilterParameterLimit;
+    keyFilter.forEach((filter) => {
+        for (let startIndex = 0; startIndex < filter.apiKeyId.in.length; ) {
+            if (remainingParameters < 2) {
+                batch = [];
+                batches.push(batch);
+                remainingParameters = sqliteKeyFilterParameterLimit;
+            }
+            const endIndex = Math.min(
+                filter.apiKeyId.in.length,
+                startIndex + remainingParameters - 1,
+            );
+            batch.push(
+                startIndex === 0 && endIndex === filter.apiKeyId.in.length
+                    ? filter
+                    : {
+                          ...filter,
+                          apiKeyId: {
+                              in: filter.apiKeyId.in.slice(startIndex, endIndex),
+                          },
+                      },
+            );
+            remainingParameters -= endIndex - startIndex + 1;
+            startIndex = endIndex;
+        }
+    });
     return {
-        batches: chunkArray(
-            keyFilter.flatMap(({sourceId, apiKeyId}) => {
-                return apiKeyId.in.map((id) => {
-                    return {
-                        sourceId,
-                        apiKeyId: id,
-                    };
-                });
-            }),
-            {
-                chunkSize: Math.floor(sqliteKeyFilterParameterLimit / 2),
-            },
-        ).map(buildKeyFilter),
+        batches,
         sourceIds,
     };
 }
@@ -165,15 +181,24 @@ function readBucketValue(row: Readonly<BucketRow>) {
 }
 
 function groupBucketRows({
-    rows,
+    batches,
     startAt,
     endAt,
-}: Readonly<{rows: ReadonlyArray<Readonly<BucketRow>>; startAt: number; endAt: number}>) {
+}: Readonly<{
+    batches: ReadonlyArray<ReadonlyArray<Readonly<BucketRow>>>;
+    startAt: number;
+    endAt: number;
+}>) {
     /** Points can't be closer together than the widest bucket under them. */
     const periodSeconds = selectPeriodSeconds({
         rangeMs: endAt - startAt,
-        minPeriodSeconds: rows.reduce(
-            (widest, row) => Math.max(widest, (row.endAt - row.startAt) / 1000),
+        minPeriodSeconds: batches.reduce(
+            (widest, rows) => {
+                return rows.reduce(
+                    (widestSoFar, row) => Math.max(widestSoFar, (row.endAt - row.startAt) / 1000),
+                    widest,
+                );
+            },
             convertDuration(
                 {
                     hours: 1,
@@ -193,23 +218,25 @@ function groupBucketRows({
         string,
         Map<string, {latestStartAt: number; pointValues: Map<number, number>}>
     >();
-    rows.forEach((row) => {
-        const sourceBuckets = getOrSetFromMap(bucketsBySource, row.sourceId, () => new Map());
-        const buckets = sourceBuckets.get(row.apiKeyId);
-        const pointValues = buckets?.pointValues || new Map<number, number>();
-        if (!buckets || row.startAt > buckets.latestStartAt) {
-            sourceBuckets.set(row.apiKeyId, {
-                latestStartAt: row.startAt,
-                pointValues,
-            });
-        }
-        if (row.startAt >= firstAt) {
-            const at = alignDown({
-                at: row.startAt,
-                periodMs,
-            });
-            pointValues.set(at, (pointValues.get(at) ?? 0) + readBucketValue(row));
-        }
+    batches.forEach((rows) => {
+        rows.forEach((row) => {
+            const sourceBuckets = getOrSetFromMap(bucketsBySource, row.sourceId, () => new Map());
+            const buckets = sourceBuckets.get(row.apiKeyId);
+            const pointValues = buckets?.pointValues || new Map<number, number>();
+            if (!buckets || row.startAt > buckets.latestStartAt) {
+                sourceBuckets.set(row.apiKeyId, {
+                    latestStartAt: row.startAt,
+                    pointValues,
+                });
+            }
+            if (row.startAt >= firstAt) {
+                const at = alignDown({
+                    at: row.startAt,
+                    periodMs,
+                });
+                pointValues.set(at, (pointValues.get(at) ?? 0) + readBucketValue(row));
+            }
+        });
     });
     return {
         periodSeconds,
@@ -219,16 +246,45 @@ function groupBucketRows({
     };
 }
 
+function hasApiKeyListingChanged({
+    savedKeys,
+    apiKeys,
+}: Readonly<{
+    savedKeys: ReadonlyArray<Readonly<ProviderApiKey>>;
+    apiKeys: ReadonlyArray<Readonly<ProviderApiKey>>;
+}>) {
+    const savedById = new Map(
+        savedKeys.map((key) => {
+            return [
+                key.apiKeyId,
+                key,
+            ];
+        }),
+    );
+    if (
+        apiKeys.some((key) => {
+            const saved = savedById.get(key.apiKeyId);
+            return (
+                !saved ||
+                saved.name !== key.name ||
+                saved.hint !== key.hint ||
+                saved.isActive !== key.isActive
+            );
+        })
+    ) {
+        return true;
+    }
+    const listedIds = new Set(apiKeys.map(({apiKeyId}) => apiKeyId));
+    return savedKeys.some(({apiKeyId, isActive}) => isActive && !listedIds.has(apiKeyId));
+}
+
 /** Synced key usage, and how far each source's sync has gotten. */
 export function createKeyUsageStore(prismaClient: PrismaClient) {
     const apiKeyReads = createSingleFlight(() => {
         return prismaClient.apiKey.findMany({
             select: {
                 sourceId: true,
-                apiKeyId: true,
-                name: true,
-                hint: true,
-                isActive: true,
+                ...apiKeyMetadataSelect,
             },
             orderBy: [
                 {
@@ -290,7 +346,7 @@ export function createKeyUsageStore(prismaClient: PrismaClient) {
             return cached.grouping;
         }
         const grouping = groupBucketRows({
-            rows: check.isLengthExactly(batches, 1) ? batches[0] : batches.flat(),
+            batches,
             startAt,
             endAt,
         });
@@ -338,14 +394,16 @@ export function createKeyUsageStore(prismaClient: PrismaClient) {
     function readSyncStates(sourceIds: ReadonlyArray<string>) {
         const ids = removeDuplicates(sourceIds).toSorted();
         return syncStateReads.run(JSON.stringify(ids), async () => {
-            const states = await prismaClient.sourceSyncState.findMany({
-                where: {
-                    sourceId: {
-                        in: ids,
-                    },
-                },
-                select: syncStateSelect,
-            });
+            const states = ids.length
+                ? await prismaClient.sourceSyncState.findMany({
+                      where: {
+                          sourceId: {
+                              in: ids,
+                          },
+                      },
+                      select: syncStateSelect,
+                  })
+                : [];
             const bySource = new Map<string, (typeof states)[number]>();
             let dataRefreshedAt =
                 states.length && states.length === ids.length ? Infinity : undefined;
@@ -401,34 +459,47 @@ export function createKeyUsageStore(prismaClient: PrismaClient) {
             sourceId: string;
             apiKeys: ReadonlyArray<Readonly<ProviderApiKey>>;
         }>) {
-            await prismaClient.$transaction([
-                prismaClient.apiKey.updateMany({
-                    where: {
-                        sourceId,
-                    },
-                    data: {
-                        isActive: false,
-                    },
-                }),
-                ...apiKeys.map((apiKey) => {
-                    return prismaClient.apiKey.upsert({
+            const savedKeys = await prismaClient.apiKey.findMany({
+                where: {
+                    sourceId,
+                },
+                select: apiKeyMetadataSelect,
+            });
+            if (
+                hasApiKeyListingChanged({
+                    savedKeys,
+                    apiKeys,
+                })
+            ) {
+                await prismaClient.$transaction([
+                    prismaClient.apiKey.updateMany({
                         where: {
-                            sourceId_apiKeyId: {
-                                sourceId,
-                                apiKeyId: apiKey.apiKeyId,
-                            },
-                        },
-                        create: {
-                            ...apiKey,
                             sourceId,
                         },
-                        update: apiKey,
-                        select: {
-                            id: true,
+                        data: {
+                            isActive: false,
                         },
-                    });
-                }),
-            ]);
+                    }),
+                    ...apiKeys.map((apiKey) => {
+                        return prismaClient.apiKey.upsert({
+                            where: {
+                                sourceId_apiKeyId: {
+                                    sourceId,
+                                    apiKeyId: apiKey.apiKeyId,
+                                },
+                            },
+                            create: {
+                                ...apiKey,
+                                sourceId,
+                            },
+                            update: apiKey,
+                            select: {
+                                id: true,
+                            },
+                        });
+                    }),
+                ]);
+            }
             apiKeyReads.discard();
             keyLabelReads.discardAll();
         },
@@ -555,14 +626,25 @@ export function createKeyUsageStore(prismaClient: PrismaClient) {
                 startAt,
                 endAt,
             });
-            return {
-                series: keys.map(({sourceId, apiKeyId}) => {
-                    const syncState = syncStates.bySource.get(sourceId);
-                    const knownThrough = Math.min(
+            function readSourceMetadata(sourceId: string) {
+                const syncState = syncStates.bySource.get(sourceId);
+                return {
+                    knownThrough: Math.min(
                         endAt,
                         syncState?.dataRefreshedAt ?? syncState?.syncedAt ?? startAt,
-                    );
-                    const buckets = bucketsBySource.get(sourceId)?.get(apiKeyId);
+                    ),
+                    labels: labelsBySource.get(sourceId),
+                    buckets: bucketsBySource.get(sourceId),
+                };
+            }
+            return {
+                series: keys.map(({sourceId, apiKeyId}) => {
+                    const {
+                        knownThrough,
+                        labels,
+                        buckets: sourceBuckets,
+                    } = readSourceMetadata(sourceId);
+                    const buckets = sourceBuckets?.get(apiKeyId);
                     const latestBucketStart = buckets?.latestStartAt;
                     const fillEndAt =
                         latestBucketStart == undefined
@@ -575,7 +657,7 @@ export function createKeyUsageStore(prismaClient: PrismaClient) {
                                   }) + periodMs,
                               );
                     return {
-                        label: labelsBySource.get(sourceId)?.get(apiKeyId) || apiKeyId,
+                        label: labels?.get(apiKeyId) || apiKeyId,
                         points: createArray(
                             Math.max(0, Math.ceil((fillEndAt - firstAt) / periodMs)),
                             (index) => {
