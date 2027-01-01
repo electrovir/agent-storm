@@ -41,13 +41,14 @@ const keptComment = {
     line: 2,
     body: 'kept',
 };
+const sentComment = {
+    id: 'sent',
+    path: 'a.ts',
+    line: 1,
+    body: 'sent',
+};
 const comments = [
-    {
-        id: 'sent',
-        path: 'a.ts',
-        line: 1,
-        body: 'sent',
-    },
+    sentComment,
     keptComment,
 ];
 
@@ -61,9 +62,7 @@ const entryParams = {
     author: 'someone',
     originFolder: undefined,
     verdict: ManualReviewVerdict.Approve,
-    sentCommentIds: [
-        'sent',
-    ],
+    sentCommentsById: Map.groupBy([sentComment], ({id}) => id),
 } as const;
 
 describe('trust gate', () => {
@@ -154,6 +153,28 @@ describe(toStoredReviewEntry.name, () => {
                 comments,
             },
         );
+    });
+
+    it('keeps a draft edited while its earlier version was posting', () => {
+        const editedComment = {
+            ...sentComment,
+            body: 'edited while posting',
+        };
+        const entry = toStoredReviewEntry({
+            ...entryParams,
+            stored: {
+                ...entryParams.stored,
+                comments: [
+                    editedComment,
+                    keptComment,
+                ],
+            },
+            state: reviewState,
+        });
+        assert.deepEquals(entry.comments, [
+            editedComment,
+            keptComment,
+        ]);
     });
 });
 

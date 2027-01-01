@@ -1,4 +1,9 @@
-import {ManualReviewStatus, ManualReviewVerdict, type PullRequestRef} from '@agent-storm/common';
+import {
+    ManualReviewStatus,
+    ManualReviewVerdict,
+    type PullRequestRef,
+    type ReviewComment,
+} from '@agent-storm/common';
 import {check} from '@augment-vir/assert';
 import {
     extractErrorMessage,
@@ -230,7 +235,7 @@ export async function readManualReviewTrust(
 
 /**
  * The state file's entry for a review after it reports `state`. A failed post records `verdict` to
- * retry, and any other state after a submit removes the diff comments that were sent.
+ * retry. A successful post removes the versions of the diff comments that were sent.
  */
 export function toStoredReviewEntry({
     stored,
@@ -239,7 +244,7 @@ export function toStoredReviewEntry({
     author,
     originFolder,
     verdict,
-    sentCommentIds,
+    sentCommentsById,
 }: Readonly<{
     stored: Readonly<UnknownObject> | undefined;
     state: Readonly<ReviewState>;
@@ -248,7 +253,7 @@ export function toStoredReviewEntry({
     author: string;
     originFolder: string | undefined;
     verdict: ManualReviewVerdict | undefined;
-    sentCommentIds: ReadonlyArray<string> | undefined;
+    sentCommentsById: ReadonlyMap<string, ReadonlyArray<Readonly<ReviewComment>>> | undefined;
 }>) {
     const entry = checkValidShape(stored, manualReviewEntryShape) ? stored : undefined;
     return {
@@ -264,9 +269,11 @@ export function toStoredReviewEntry({
         originFolder,
         failedVerdict: state.status === ReviewStatus.PostFailed ? verdict : undefined,
         comments:
-            verdict && state.status !== ReviewStatus.PostFailed
-                ? entry?.comments?.filter((comment) => {
-                      return !sentCommentIds?.includes(comment.id);
+            sentCommentsById && state.status !== ReviewStatus.PostFailed
+                ? entry?.comments?.filter(({id, path, line, body}) => {
+                      return !sentCommentsById.get(id)?.some((sent) => {
+                          return sent.path === path && sent.line === line && sent.body === body;
+                      });
                   })
                 : entry?.comments,
     };
@@ -279,7 +286,6 @@ export function toStoredReviewEntry({
 async function runTrustedReview<T>({
     folder,
     verdict,
-    sentCommentIds,
     run,
     ...ref
 }: Readonly<
@@ -287,8 +293,6 @@ async function runTrustedReview<T>({
         folder: string;
         /** Set for a submit, so a failed post records which verdict to retry. */
         verdict?: ManualReviewVerdict | undefined;
-        /** Diff pane comments sent with a submit, removed once the review posts. */
-        sentCommentIds?: ReadonlyArray<string> | undefined;
         run: (
             params: Readonly<{
                 runInProcess: (
@@ -320,6 +324,10 @@ async function runTrustedReview<T>({
     return await trackReviewRun({
         prUrl: subject.url,
         async run() {
+            const sentComments = verdict ? subject.entry?.comments : undefined;
+            const sentCommentsById = sentComments?.length
+                ? Map.groupBy(sentComments, ({id}) => id)
+                : undefined;
             return await run({
                 entry: subject.entry,
                 originFolder: subject.originFolder,
@@ -342,7 +350,7 @@ async function runTrustedReview<T>({
                                         author: subject.author,
                                         originFolder: subject.originFolder,
                                         verdict,
-                                        sentCommentIds,
+                                        sentCommentsById,
                                     });
                                 },
                             });
@@ -445,11 +453,9 @@ export async function submitManualReview({
         verdict: ManualReviewVerdict;
     }
 >) {
-    const comments = (await findReviewEntry(params))?.comments || [];
     await runTrustedReview({
         ...params,
         verdict,
-        sentCommentIds: comments.map((comment) => comment.id),
         async run({runInProcess, entry}) {
             await runInProcess({
                 repoDir: entry?.folder || toReviewFolder(params),
@@ -457,12 +463,13 @@ export async function submitManualReview({
                     method: ManualReviewProcessMethod.Submit,
                     options: {
                         verdict: forgeVerdicts[verdict],
-                        extraComments: comments.map((comment) => {
-                            return {
-                                ...comment,
-                                line: comment.line || undefined,
-                            };
-                        }),
+                        extraComments:
+                            entry?.comments?.map((comment) => {
+                                return {
+                                    ...comment,
+                                    line: comment.line || undefined,
+                                };
+                            }) || [],
                     },
                 },
             });
