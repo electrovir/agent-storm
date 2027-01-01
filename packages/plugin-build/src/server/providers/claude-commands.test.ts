@@ -1,16 +1,28 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
-import {mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {mkdtempSync, rmSync} from 'node:fs';
+import {mkdir, mkdtemp, readdir, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {ComposerCommandKind, ComposerCommandSource} from '../../build-api.js';
-import {
+
+/** The data folder is read when the modules load, so it's set before they're imported. */
+const dataDir = mkdtempSync(join(tmpdir(), 'claude-commands-data-'));
+process.env.AGENT_STORM_DATA_DIR = dataDir;
+process.once('exit', () => {
+    rmSync(dataDir, {
+        recursive: true,
+        force: true,
+    });
+});
+const {
     classifyClaudeCommands,
     dispatchClaudeSkillMentions,
     findHiddenRepoSkills,
+    linkAgentsSkillsDirs,
     pointToHiddenRepoSkills,
     readClaudeCommandOrigins,
-} from './claude-commands.js';
+} = await import('./claude-commands.js');
 
 async function writeFiles(root: string, files: ReadonlyArray<string>) {
     await Promise.all(
@@ -32,6 +44,7 @@ describe(readClaudeCommandOrigins.name, () => {
             await writeFiles(home, [
                 'repo/.claude/skills/deploy/SKILL.md',
                 'repo/.claude/skills/not-a-skill/notes.md',
+                'repo/.agents/skills/publish/SKILL.md',
                 'repo/.claude/commands/tools/lint.md',
                 '.claude/skills/review/SKILL.md',
                 '.claude/commands/standup.md',
@@ -66,6 +79,7 @@ describe(readClaudeCommandOrigins.name, () => {
                 {
                     repoSkills: [
                         'deploy',
+                        'publish',
                     ],
                     repoCommands: [
                         'tools:lint',
@@ -90,6 +104,46 @@ describe(readClaudeCommandOrigins.name, () => {
                         'agent-storm:open-pr',
                     ],
                 },
+            );
+        } finally {
+            await rm(home, {
+                recursive: true,
+                force: true,
+            });
+        }
+    });
+});
+
+describe(linkAgentsSkillsDirs.name, () => {
+    it('links each .agents/skills folder above cwd as a .claude/skills folder, again without failing', async () => {
+        const home = await mkdtemp(join(tmpdir(), 'claude-commands-'));
+        try {
+            await writeFiles(home, [
+                'repo/.agents/skills/publish/SKILL.md',
+                'repo/packages/app/.claude/skills/deploy/SKILL.md',
+            ]);
+            const cwd = join(home, 'repo', 'packages', 'app');
+            await linkAgentsSkillsDirs({
+                cwd,
+                home,
+            });
+            const linkDirs = await linkAgentsSkillsDirs({
+                cwd,
+                home,
+            });
+
+            assert.deepEquals(linkDirs, [
+                join(dataDir, 'claude-agents-skills', home, 'repo'),
+            ]);
+            assert.deepEquals(
+                await Promise.all(
+                    linkDirs.map((linkDir) => readdir(join(linkDir, '.claude', 'skills'))),
+                ),
+                [
+                    [
+                        'publish',
+                    ],
+                ],
             );
         } finally {
             await rm(home, {

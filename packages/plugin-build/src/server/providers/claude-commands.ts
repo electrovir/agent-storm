@@ -1,7 +1,8 @@
 // cspell:word pingdotgg
 import {type SlashCommand} from '@anthropic-ai/claude-agent-sdk';
-import {getObjectTypedEntries, removeDuplicates} from '@augment-vir/common';
-import {access, readdir, readFile} from 'node:fs/promises';
+import {awaitedFilter, getObjectTypedEntries, removeDuplicates} from '@augment-vir/common';
+import {hasErrorCode, userDataDir} from 'agent-storm-util';
+import {access, mkdir, readdir, readFile, symlink} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {dirname, join} from 'node:path';
 import {defineShape, parseJsonWithShape, recordShape} from 'object-shape-tester';
@@ -84,6 +85,58 @@ function listRepoFolders({cwd, home}: Readonly<{cwd: string; home: string}>): st
 }
 
 /**
+ * A repo folder's skills folders: Claude Code's own, and the `.agents/skills` that Codex and
+ * Antigravity read, which Claude Code sees through {@link linkAgentsSkillsDirs}.
+ */
+function listSkillsDirs(folder: string) {
+    return [
+        join(folder, '.claude', 'skills'),
+        join(folder, '.agents', 'skills'),
+    ];
+}
+
+/**
+ * Claude Code reads repo skills only from `.claude/skills`, but reads that folder in each
+ * additional directory too. So each `.agents/skills` in `cwd` or a folder above it is linked in as
+ * the `.claude/skills` of a folder of Agent Storm's, and those folders are returned for a session
+ * to add as additional directories. Claude Code lists a skill it reaches both ways once.
+ */
+export async function linkAgentsSkillsDirs({cwd, home}: Readonly<{cwd: string; home: string}>) {
+    const repoFolders = await awaitedFilter(
+        listRepoFolders({
+            cwd,
+            home,
+        }),
+        (folder) => {
+            return access(join(folder, '.agents', 'skills')).then(
+                () => true,
+                () => false,
+            );
+        },
+    );
+    return Promise.all(
+        repoFolders.map(async (folder) => {
+            const linkDir = join(userDataDir, 'claude-agents-skills', folder);
+            await mkdir(join(linkDir, '.claude'), {
+                recursive: true,
+            });
+            try {
+                await symlink(
+                    join(folder, '.agents', 'skills'),
+                    join(linkDir, '.claude', 'skills'),
+                );
+            } catch (error) {
+                /** The link's path names its target, so an existing link already points there. */
+                if (!hasErrorCode(error, 'EEXIST')) {
+                    throw error;
+                }
+            }
+            return linkDir;
+        }),
+    );
+}
+
+/**
  * Finds where the commands and skills a Claude session in `cwd` can see are defined. `configDir` is
  * Claude Code's config folder, `~/.claude` unless `CLAUDE_CONFIG_DIR` moves it.
  */
@@ -135,7 +188,9 @@ export async function readClaudeCommandOrigins({
         pluginCommands,
         agentStormSkills,
     ] = await Promise.all([
-        Promise.all(repoFolders.map((folder) => readSkillNames(join(folder, '.claude', 'skills')))),
+        Promise.all(
+            repoFolders.flatMap(listSkillsDirs).map((skillsDir) => readSkillNames(skillsDir)),
+        ),
         Promise.all(
             repoFolders.map((folder) => readCommandNames(join(folder, '.claude', 'commands'))),
         ),
@@ -198,15 +253,16 @@ export async function findHiddenRepoSkills({
             listRepoFolders({
                 cwd,
                 home,
-            }).map(async (folder) => {
-                const skillsDir = join(folder, '.claude', 'skills');
-                return (await readSkillNames(skillsDir)).map((name) => {
-                    return {
-                        name,
-                        path: join(skillsDir, name, 'SKILL.md'),
-                    };
-                });
-            }),
+            })
+                .flatMap(listSkillsDirs)
+                .map(async (skillsDir) => {
+                    return (await readSkillNames(skillsDir)).map((name) => {
+                        return {
+                            name,
+                            path: join(skillsDir, name, 'SKILL.md'),
+                        };
+                    });
+                }),
         ),
     ]);
     return removeDuplicates(

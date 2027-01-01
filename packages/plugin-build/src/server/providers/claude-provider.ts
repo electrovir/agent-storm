@@ -68,6 +68,7 @@ import {
     findClaudeConfigDir,
     findHiddenRepoSkills,
     hasSkillOrRepoSkillMention,
+    linkAgentsSkillsDirs,
     pointToHiddenRepoSkills,
     readClaudeCommandOrigins,
 } from './claude-commands.js';
@@ -932,6 +933,10 @@ export async function createClaudeProvider(
                     cwd,
                     env: createClaudeEnv(undefined),
                     plugins: agentStormPlugins,
+                    additionalDirectories: await linkAgentsSkillsDirs({
+                        cwd,
+                        home: homedir(),
+                    }),
                 },
             });
             try {
@@ -1310,6 +1315,10 @@ export async function createClaudeProvider(
                 };
             }
 
+            const agentsSkillsDirs = await linkAgentsSkillsDirs({
+                cwd,
+                home: homedir(),
+            });
             const claudeQuery = query({
                 prompt: messages,
                 options: {
@@ -1362,9 +1371,12 @@ export async function createClaudeProvider(
                     ...(tools
                         ? {
                               allowedTools: tools.allowedTools,
-                              additionalDirectories: tools.additionalDirectories,
                           }
                         : {}),
+                    additionalDirectories: [
+                        ...(tools?.additionalDirectories || []),
+                        ...agentsSkillsDirs,
+                    ],
                     /** Agent Storm's `ask_user` asks instead, without a cap on how many questions. */
                     disallowedTools: [
                         'AskUserQuestion',
