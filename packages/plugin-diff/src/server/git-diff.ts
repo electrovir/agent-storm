@@ -31,8 +31,14 @@ import {
 } from 'agent-storm-util';
 import {convertDuration} from 'date-vir';
 import {execFile} from 'node:child_process';
-import {createReadStream} from 'node:fs';
-import {constants as fileSystemConstants, lstat, readFile, realpath, rm} from 'node:fs/promises';
+import {
+    constants as fileSystemConstants,
+    lstat,
+    open,
+    readlink,
+    realpath,
+    rm,
+} from 'node:fs/promises';
 import {dirname, isAbsolute, relative, resolve} from 'node:path';
 import {buffer as readStreamBuffer} from 'node:stream/consumers';
 import {finished} from 'node:stream/promises';
@@ -1040,15 +1046,34 @@ async function readWorkingBuffer({
     byteLimit,
 }: Readonly<{path: string; byteLimit: number | undefined}>) {
     try {
-        if (byteLimit == undefined) {
-            return await readFile(path);
+        await using file =
+            !fileSystemConstants.O_NOFOLLOW && (await lstat(path)).isSymbolicLink()
+                ? undefined
+                : await open(
+                      path,
+                      fileSystemConstants.O_RDONLY | fileSystemConstants.O_NOFOLLOW,
+                  ).catch((error: unknown) => {
+                      if (hasErrorCode(error, 'ELOOP')) {
+                          return undefined;
+                      }
+                      throw ensureError(error);
+                  });
+        if (!file) {
+            /** Git stores the target path as the symlink's blob. */
+            return await readlink(path, {
+                encoding: 'buffer',
+            });
+        } else if (byteLimit == undefined) {
+            return await file.readFile();
+        } else {
+            /** The stream includes its end offset, giving us one byte to detect an oversized file. */
+            return await readStreamBuffer(
+                file.createReadStream({
+                    autoClose: false,
+                    end: byteLimit,
+                }),
+            );
         }
-        /** The stream includes its end offset, giving us one byte to detect an oversized file. */
-        return await readStreamBuffer(
-            createReadStream(path, {
-                end: byteLimit,
-            }),
-        );
     } catch (error) {
         /** Git reports a tracked file replaced by a directory as deleted. */
         if (
@@ -1915,7 +1940,9 @@ async function readHunkFileMode({
     }
 
     const fileStats = await lstat(newFilePath);
-    if (!fileStats.isFile() || !(fileStats.mode & fileSystemConstants.S_IXUSR)) {
+    if (fileStats.isSymbolicLink()) {
+        return '120000';
+    } else if (!fileStats.isFile() || !(fileStats.mode & fileSystemConstants.S_IXUSR)) {
         return defaultFileMode;
     }
     const fileModeSetting = await runGitText(folder, [
@@ -1996,7 +2023,9 @@ async function buildSideHunkPatch({
                   path,
                   committedPath: side === GitDiffSide.Staged ? oldPath || path : undefined,
                   newFilePath:
-                      reverse || newBuffer == undefined ? undefined : readPaths.workingPath,
+                      side === GitDiffSide.Unstaged && newBuffer != undefined
+                          ? readPaths.workingPath
+                          : undefined,
               })
             : defaultFileMode,
     ]);

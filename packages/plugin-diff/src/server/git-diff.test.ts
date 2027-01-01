@@ -1088,6 +1088,63 @@ describe(discardUnstagedChanges.name, () => {
 });
 
 describe(moveHunkAcrossIndex.name, () => {
+    it('stages and discards a new symbolic link with its Git file mode', async () => {
+        const folder = await createEmptyRepo();
+        try {
+            const request = {
+                folder,
+                path: 'link.txt',
+                side: GitDiffSide.Unstaged,
+                fromOldLine: 0,
+                toOldLine: 0,
+                fromNewLine: 0,
+                toNewLine: 1,
+            };
+            const target = 'target.txt';
+            const link = join(folder, request.path);
+            await symlink(target, link, 'file');
+            await discardHunkChanges(request);
+            const afterDiscard = await readdir(folder);
+
+            await symlink(target, link, 'file');
+            await moveHunkAcrossIndex(request);
+            const [
+                {stdout: indexEntry},
+                {stdout: staged},
+            ] = await Promise.all([
+                exec('git', [
+                    '-C',
+                    folder,
+                    'ls-files',
+                    '--stage',
+                ]),
+                exec('git', [
+                    '-C',
+                    folder,
+                    'show',
+                    `:${request.path}`,
+                ]),
+            ]);
+            assert.deepEquals(
+                {
+                    afterDiscard,
+                    mode: indexEntry.split(' ')[0],
+                    staged,
+                },
+                {
+                    afterDiscard: ['.git'],
+                    mode: '120000',
+                    staged: target,
+                },
+            );
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+
     (process.platform === 'win32' ? it.skip : it)(
         'stages selected lines from a new executable with its file mode',
         async () => {
@@ -1440,6 +1497,62 @@ const redPngBase64 =
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==';
 
 describe(getDiffFileContents.name, () => {
+    it('reads a changed symbolic link before and after its target disappears', async () => {
+        const folder = await createEmptyRepo();
+        try {
+            const request = {
+                folder,
+                path: 'link.txt',
+                side: GitDiffSide.Unstaged,
+                allowLarge: false,
+            };
+            const link = join(folder, request.path);
+            const originalTarget = 'original.txt';
+            const nextTarget = 'replacement.txt';
+            await symlink(originalTarget, link, 'file');
+            await exec('git', [
+                '-C',
+                folder,
+                'add',
+                '--',
+                request.path,
+            ]);
+
+            await rm(link);
+            await writeFile(join(folder, nextTarget), 'Replacement file contents.');
+            await symlink(nextTarget, link, 'file');
+            const bounded = await getDiffFileContents(request);
+
+            await rm(join(folder, nextTarget));
+            const dangling = await getDiffFileContents({
+                ...request,
+                allowLarge: true,
+            });
+            const expected = {
+                oldContent: originalTarget,
+                newContent: nextTarget,
+                isImage: false,
+                tooLargeOrBinary: false,
+                canShowAnyway: false,
+            };
+            assert.deepEquals(
+                [
+                    bounded,
+                    dangling,
+                ],
+                [
+                    expected,
+                    expected,
+                ],
+            );
+        } finally {
+            await rm(folder, {
+                force: true,
+                recursive: true,
+            });
+        }
+    });
+
     it('detects a working file one byte above the preview limit and can read it in full', async () => {
         const folder = await createEmptyRepo();
         try {
