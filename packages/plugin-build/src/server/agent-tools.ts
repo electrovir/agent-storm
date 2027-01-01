@@ -11,8 +11,6 @@ import {assertValidShape} from 'object-shape-tester';
 import {type JSONSchema, mapSchemaToShape} from 'schema-vir';
 import {
     AiProvider,
-    ApprovalDecision,
-    type ApprovalRequest,
     type buildApi,
     type ChatThreadId,
     ReasoningEffort,
@@ -51,17 +49,6 @@ export type AgentToolContext = Readonly<{
      * the method's secret.
      */
     findAuthMethodName(thread: Readonly<Thread>): Promise<string>;
-    /** Asks the thread's user to approve something and waits, whatever the thread's runtime mode. */
-    requestApproval(
-        params: Readonly<
-            SelectFrom<
-                ApprovalRequest,
-                {threadId: true; title: true; detail: true; reason: true}
-            > & {
-                signal: AbortSignal | undefined;
-            }
-        >,
-    ): Promise<ApprovalDecision>;
     /**
      * Shows `questions` in the thread without waiting for their answers, which reach the thread as
      * the user's next message. Resolves to false, showing nothing, when nobody watches the thread.
@@ -218,11 +205,6 @@ export type AgentTool = Readonly<{
     };
     /** Lets the tool run without asking the user, whatever the thread's runtime mode. */
     isReadOnly: boolean;
-    /**
-     * The tool asks the user itself, in every runtime mode, so providers run it without their own
-     * prompt.
-     */
-    asksForApproval?: boolean | undefined;
     run(
         params: Readonly<{
             /** The id of the thread whose agent called the tool. */
@@ -241,10 +223,7 @@ function defineAgentTool<const Schema extends AgentTool['inputSchema']>({
     run,
     ...tool
 }: Readonly<
-    SelectFrom<
-        AgentTool,
-        {name: true; description: true; isReadOnly: true; asksForApproval: true}
-    > & {
+    SelectFrom<AgentTool, {name: true; description: true; isReadOnly: true}> & {
         inputSchema: Schema;
         run(
             params: Readonly<{
@@ -978,10 +957,8 @@ export const agentTools: ReadonlyArray<AgentTool> = [
             `${MoveToWorktreeOutcome.StartedNewThread}: for a thread that isn't fresh, from any folder, a new thread starts in a new worktree with continuationPrompt as its first message, which this case requires, and this thread stays where it is. Returns its threadId and folder. End your turn.`,
             `${MoveToWorktreeOutcome.StaysInCheckout}: a thread in a plain checkout, while Agent Storm's settings don't allow worktrees of plain checkouts, gets no worktree and does the work right there in this same turn.`,
             "From an AI Chat tab, the move takes the thread whose tabs it's in, along with all its tabs. A tab or thread mid-turn finishes that turn in its old folder.",
-            'Asks the user to approve making a worktree, unless they already asked for one, and fails if they decline.',
         ].join(' '),
         isReadOnly: false,
-        asksForApproval: true,
         inputSchema: {
             type: 'object',
             additionalProperties: false,
@@ -1001,11 +978,6 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                     description:
                         "The new worktree's branch and folder name, made of letters, digits, '.', '_', and '-'. When a fresh thread stays in its worktree, renames that worktree's branch to it while the branch still has a placeholder name and hasn't been pushed. Defaults to a name from this thread's title.",
                 },
-                isRequestedByUser: {
-                    type: 'boolean',
-                    description:
-                        "True when the user's own message asked for a worktree, such as by invoking a worktree skill or saying they want one. Skips asking the user to approve the worktree.",
-                },
                 baseFolder: {
                     type: 'string',
                     description:
@@ -1013,7 +985,7 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 },
             },
         },
-        async run({callerId, input, context, signal}) {
+        async run({callerId, input, context}) {
             const thread = await context.findThread(callerId);
             const folders = await context.listFolders();
             if (
@@ -1137,76 +1109,53 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 throw new Error(
                     `${thread.repoPath} already has a branch or worktree named ${input.branchName}, so that work was started somewhere already. Pass a different branchName.`,
                 );
-            } else {
-                const decision = input.isRequestedByUser
-                    ? ApprovalDecision.Approve
-                    : await context.requestApproval({
-                          threadId: callerId,
-                          title: keepThread
-                              ? 'Move this thread to a new worktree'
-                              : 'Start a new thread in a new worktree',
-                          detail: [
-                              keepThread ? thread.cwd : input.baseFolder || thread.repoPath,
-                              keepThread && input.baseFolder
-                                  ? `, branched from ${input.baseFolder}`
-                                  : '',
-                              input.branchName ? `, on branch ${input.branchName}` : '',
-                          ].join(''),
-                          reason: keepThread
-                              ? 'Makes a new git worktree of this folder, on a new branch, and moves this thread into it.'
-                              : 'Leaves this thread where it is and starts a new thread in a new git worktree on a new branch.',
-                          signal,
-                      });
-                if (decision === ApprovalDecision.Decline) {
-                    throw new Error('The user declined making a new worktree.');
-                } else if (keepThread) {
-                    context.runAfterTurn(callerId, async () => {
-                        const {thread: movedThread} = await context.calls.moveToWorktree({
-                            threadId: thread.id,
-                            folder: input.baseFolder,
-                            branchName: input.branchName,
-                        });
-                        if (input.continuationPrompt) {
-                            await context.calls.sendMessage({
-                                threadId: callerId,
-                                text: [
-                                    `This thread moved to a new worktree at ${movedThread.cwd}. Work there, using paths under that folder.`,
-                                    input.continuationPrompt,
-                                ].join('\n\n'),
-                            });
-                        }
-                    });
-                    return {
-                        outcome: MoveToWorktreeOutcome.MovesAfterTurn,
-                        message:
-                            'This thread moves to a new worktree when your turn ends. End your turn now.',
-                    };
-                } else {
-                    const {thread: newThread} = await context.calls.createThread({
-                        folder: input.baseFolder || thread.repoPath,
-                        provider: thread.provider,
-                        customProviderId: thread.customProviderId,
-                        model: thread.model,
-                        effort: thread.effort,
-                        /** Fast mode costs more, so it stays with the thread it was turned on in. */
-                        speedTier: null,
-                        isUltracodeEnabled: false,
-                        runtimeMode: thread.runtimeMode,
-                        text: input.continuationPrompt || '',
-                        isInWorktree: true,
+            } else if (keepThread) {
+                context.runAfterTurn(callerId, async () => {
+                    const {thread: movedThread} = await context.calls.moveToWorktree({
+                        threadId: thread.id,
+                        folder: input.baseFolder,
                         branchName: input.branchName,
-                        isStartAwaited: true,
-                        isSidebarThread: true,
                     });
-                    return {
-                        outcome: MoveToWorktreeOutcome.StartedNewThread,
-                        threadId: newThread.id,
-                        folder: newThread.cwd,
-                        message: newThread.worktreeBranch
-                            ? `Thread ${newThread.id} started in a new worktree at ${newThread.cwd} with continuationPrompt as its first message, and does the work there. End your turn now.`
-                            : `Thread ${newThread.id} started with continuationPrompt as its first message, but making its worktree failed, so it works in ${newThread.cwd}. Tell the user, then end your turn.`,
-                    };
-                }
+                    if (input.continuationPrompt) {
+                        await context.calls.sendMessage({
+                            threadId: callerId,
+                            text: [
+                                `This thread moved to a new worktree at ${movedThread.cwd}. Work there, using paths under that folder.`,
+                                input.continuationPrompt,
+                            ].join('\n\n'),
+                        });
+                    }
+                });
+                return {
+                    outcome: MoveToWorktreeOutcome.MovesAfterTurn,
+                    message:
+                        'This thread moves to a new worktree when your turn ends. End your turn now.',
+                };
+            } else {
+                const {thread: newThread} = await context.calls.createThread({
+                    folder: input.baseFolder || thread.repoPath,
+                    provider: thread.provider,
+                    customProviderId: thread.customProviderId,
+                    model: thread.model,
+                    effort: thread.effort,
+                    /** Fast mode costs more, so it stays with the thread it was turned on in. */
+                    speedTier: null,
+                    isUltracodeEnabled: false,
+                    runtimeMode: thread.runtimeMode,
+                    text: input.continuationPrompt || '',
+                    isInWorktree: true,
+                    branchName: input.branchName,
+                    isStartAwaited: true,
+                    isSidebarThread: true,
+                });
+                return {
+                    outcome: MoveToWorktreeOutcome.StartedNewThread,
+                    threadId: newThread.id,
+                    folder: newThread.cwd,
+                    message: newThread.worktreeBranch
+                        ? `Thread ${newThread.id} started in a new worktree at ${newThread.cwd} with continuationPrompt as its first message, and does the work there. End your turn now.`
+                        : `Thread ${newThread.id} started with continuationPrompt as its first message, but making its worktree failed, so it works in ${newThread.cwd}. Tell the user, then end your turn.`,
+                };
             }
         },
     }),
@@ -1696,5 +1645,5 @@ export const agentTools: ReadonlyArray<AgentTool> = [
 
 /** The tools that run without asking. */
 export const unpromptedAgentToolNames = agentTools
-    .filter((tool) => tool.isReadOnly || tool.asksForApproval)
+    .filter((tool) => tool.isReadOnly)
     .map((tool) => tool.name);

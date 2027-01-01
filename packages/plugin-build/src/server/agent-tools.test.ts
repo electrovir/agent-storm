@@ -12,7 +12,6 @@ import {type PartialWithUndefined, selectFrom, type SelectFrom} from '@augment-v
 import {describe, it} from '@augment-vir/test';
 import {
     AiProvider,
-    ApprovalDecision,
     type buildApi,
     type ChatThreadId,
     type ProviderModel,
@@ -367,13 +366,6 @@ function createTestContext(
                 request,
             });
             return Promise.resolve();
-        },
-        requestApproval({signal, ...request}) {
-            requests.push({
-                call: 'requestApproval',
-                request,
-            });
-            return Promise.resolve(ApprovalDecision.Approve);
         },
         askQuestions(request) {
             requests.push({
@@ -1622,7 +1614,7 @@ describe('set_watch_mode', () => {
 });
 
 describe('move_to_worktree', () => {
-    it('asks the user, moves only once the turn ends, then sends the continuation prompt', async () => {
+    it('moves only once the turn ends, then sends the continuation prompt', async () => {
         const {context, requests, afterTurnActions} = createTestContext();
         await runTool({
             name: 'move_to_worktree',
@@ -1640,11 +1632,8 @@ describe('move_to_worktree', () => {
                 callsAfterTurn: requests.map(({call}) => call),
             },
             {
-                callsDuringTurn: [
-                    'requestApproval',
-                ],
+                callsDuringTurn: [],
                 callsAfterTurn: [
-                    'requestApproval',
                     'moveToWorktree',
                     'sendMessage',
                 ],
@@ -1658,7 +1647,6 @@ describe('move_to_worktree', () => {
             name: 'move_to_worktree',
             input: {
                 isFreshThread: false,
-                isRequestedByUser: true,
                 continuationPrompt: 'Fix the login page.',
             },
             context,
@@ -1685,7 +1673,6 @@ describe('move_to_worktree', () => {
             name: 'move_to_worktree',
             input: {
                 isFreshThread: true,
-                isRequestedByUser: true,
                 continuationPrompt: 'Fix the login page.',
             },
             context: {
@@ -1715,7 +1702,6 @@ describe('move_to_worktree', () => {
             name: 'move_to_worktree',
             input: {
                 isFreshThread: true,
-                isRequestedByUser: true,
             },
             context,
         });
@@ -1734,7 +1720,6 @@ describe('move_to_worktree', () => {
             name: 'move_to_worktree',
             input: {
                 isFreshThread: true,
-                isRequestedByUser: true,
                 baseFolder: '/repos/example-stacked',
                 branchName: 'eng-12-fix-login',
             },
@@ -1771,35 +1756,12 @@ describe('move_to_worktree', () => {
                 name: 'move_to_worktree',
                 input: {
                     isFreshThread: true,
-                    isRequestedByUser: true,
                     baseFolder: '/repos/unknown',
                 },
                 context,
             }),
             {
                 matchMessage: "isn't a worktree",
-            },
-        );
-        assert.isEmpty(afterTurnActions);
-    });
-
-    it('stays put when the user declines', async () => {
-        const {context, afterTurnActions} = createTestContext();
-        await assert.throws(
-            runTool({
-                name: 'move_to_worktree',
-                input: {
-                    isFreshThread: true,
-                },
-                context: {
-                    ...context,
-                    requestApproval() {
-                        return Promise.resolve(ApprovalDecision.Decline);
-                    },
-                },
-            }),
-            {
-                matchMessage: 'declined',
             },
         );
         assert.isEmpty(afterTurnActions);
@@ -1812,7 +1774,6 @@ describe('move_to_worktree', () => {
                 name: 'move_to_worktree',
                 input: {
                     isFreshThread: true,
-                    isRequestedByUser: true,
                     branchName: 'someone/eng-12-fix-login',
                 },
                 context,
@@ -1831,7 +1792,6 @@ describe('move_to_worktree', () => {
                 name: 'move_to_worktree',
                 input: {
                     isFreshThread: true,
-                    isRequestedByUser: true,
                     branchName: 'eng-12-fix-login',
                 },
                 context: {
@@ -1895,7 +1855,6 @@ describe('move_to_worktree', () => {
         assert.deepEquals(
             requests.map(({call}) => call),
             [
-                'requestApproval',
                 'moveToWorktree',
                 'sendMessage',
             ],
@@ -2068,7 +2027,6 @@ describe('move_to_worktree', () => {
                 name: 'move_to_worktree',
                 input: {
                     isFreshThread: true,
-                    isRequestedByUser: true,
                     continuationPrompt: 'Fix the login page.',
                     baseFolder: '/repos/example-stacked',
                 },
@@ -2109,7 +2067,6 @@ describe('move_to_worktree', () => {
                         name: 'move_to_worktree',
                         input: {
                             isFreshThread: true,
-                            isRequestedByUser: true,
                             continuationPrompt: 'Fix the login page.',
                         },
                         context: createWorktreeContext({
@@ -2132,7 +2089,6 @@ describe('move_to_worktree', () => {
                 name: 'move_to_worktree',
                 input: {
                     isFreshThread: false,
-                    isRequestedByUser: true,
                     continuationPrompt: 'Fix the login page.',
                     branchName: 'eng-12-fix-login',
                 },
@@ -2214,7 +2170,6 @@ describe('move_to_worktree', () => {
                         name: 'move_to_worktree',
                         input: {
                             isFreshThread: true,
-                            isRequestedByUser: true,
                             continuationPrompt: 'Fix the login page.',
                         },
                         context: createWorktreeContext(worktree).context,
@@ -2242,7 +2197,6 @@ describe('move_to_worktree', () => {
             assert.deepEquals(
                 requests.map(({call}) => call),
                 [
-                    'requestApproval',
                     'createThread',
                 ],
             );
@@ -2255,7 +2209,6 @@ describe('move_to_worktree', () => {
                     name: 'move_to_worktree',
                     input: {
                         isFreshThread: false,
-                        isRequestedByUser: true,
                     },
                     context,
                 }),

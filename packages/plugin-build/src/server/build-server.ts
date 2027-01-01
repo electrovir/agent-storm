@@ -5085,18 +5085,6 @@ export default definePluginServer({
                 async findAuthMethodName(thread) {
                     return (await resolveAuthMethod(thread))?.name || '';
                 },
-                async requestApproval({threadId, signal, ...request}) {
-                    const {decision} = await openThreadRequest({
-                        threadId,
-                        request: {
-                            ...request,
-                            kind: ApprovalKind.Permission,
-                            questions: [],
-                        },
-                        signal,
-                    });
-                    return decision;
-                },
                 async askQuestions({threadId, questions}) {
                     if (await store.isThreadUnattended(threadId)) {
                         return false;

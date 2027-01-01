@@ -97,7 +97,7 @@ export async function startAgentToolServer({
                 inputSchema: tool.inputSchema,
                 /** Codex asks the user before any tool without this hint. */
                 annotations: {
-                    readOnlyHint: tool.isReadOnly || !!tool.asksForApproval,
+                    readOnlyHint: tool.isReadOnly,
                 },
             };
         }),
