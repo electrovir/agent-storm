@@ -120,27 +120,27 @@ export async function readAwsCredentialRevision(
     }
 }
 
-const expiredSsoRetryInterval = {
+const awsCredentialRetryInterval = {
     milliseconds: 60 * 60 * 1000,
 } as const satisfies AnyDuration;
 
-export type AwsSignInCheck = Readonly<{
+export type AwsCredentialCheck = Readonly<{
     credentialRevision: string | undefined;
     checkedAt: number;
 }>;
 
-export function isExpiredSsoRetryPaused({
+export function isAwsCredentialRetryPaused({
     lastCheck,
     currentCheck,
 }: Readonly<{
-    lastCheck: AwsSignInCheck | undefined;
-    currentCheck: AwsSignInCheck;
+    lastCheck: AwsCredentialCheck | undefined;
+    currentCheck: AwsCredentialCheck;
 }>) {
     return (
         !!lastCheck &&
         currentCheck.credentialRevision != undefined &&
         lastCheck.credentialRevision === currentCheck.credentialRevision &&
         currentCheck.checkedAt >= lastCheck.checkedAt &&
-        currentCheck.checkedAt - lastCheck.checkedAt < expiredSsoRetryInterval.milliseconds
+        currentCheck.checkedAt - lastCheck.checkedAt < awsCredentialRetryInterval.milliseconds
     );
 }

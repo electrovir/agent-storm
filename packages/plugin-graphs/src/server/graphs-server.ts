@@ -16,13 +16,14 @@ import {GraphsNotificationName, graphsNotificationTypes} from '../notification-t
 import {parseCloudWatchDashboard} from '../util/cloudwatch-dashboard.js';
 import {anthropicAdminProvider} from './anthropic-admin.js';
 import {
-    type AwsSignInCheck,
-    isExpiredSsoRetryPaused,
+    type AwsCredentialCheck,
+    isAwsCredentialRetryPaused,
     readAwsCredentialRevision,
     readAwsProfiles,
 } from './aws-profiles.js';
 import {startAwsSignIn} from './aws-sign-in.js';
 import {
+    AwsCredentialTimeoutError,
     AwsSignInError,
     readCloudWatchPanelData,
     testCloudWatchConnection,
@@ -86,7 +87,7 @@ function toPublicSource(
               problem: string | null;
           }>
         | undefined,
-    signedOutProfiles: ReadonlyMap<string, AwsSignInCheck | undefined>,
+    signedOutProfiles: ReadonlyMap<string, AwsCredentialCheck | undefined>,
 ) {
     return {
         id: source.id,
@@ -118,7 +119,8 @@ export default definePluginServer({
         const storage = createGraphsStorage(dataDir);
 
         /** Signed-out profiles, with the last background check if it found an expired SSO session. */
-        const signedOutProfiles = new Map<string, AwsSignInCheck | undefined>();
+        const signedOutProfiles = new Map<string, AwsCredentialCheck | undefined>();
+        const timedOutCredentialChecks = new Map<string, AwsCredentialCheck>();
         /** How to approve each running `aws sso login`, by profile, so a second request reuses it. */
         const awsSignIns = new Map<string, Promise<AwsApproval>>();
         const awsSignInNotification = {
@@ -170,7 +172,7 @@ export default definePluginServer({
         }: Readonly<{
             profile: string;
             read: () => Promise<Result>;
-            backgroundCheck?: AwsSignInCheck | undefined;
+            backgroundCheck?: AwsCredentialCheck | undefined;
         }>) {
             try {
                 const result = await read();
@@ -210,19 +212,28 @@ export default definePluginServer({
                 (source) => source.kind === GraphsSourceKind.CloudWatch,
             );
             if (!sources.length) {
+                timedOutCredentialChecks.clear();
                 return;
             }
             const backgroundCheck = {
                 checkedAt: Date.now(),
-                credentialRevision: sources.some(
-                    ({awsProfile}) => awsProfile && signedOutProfiles.get(awsProfile),
-                )
-                    ? await readAwsCredentialRevision()
-                    : undefined,
+                credentialRevision:
+                    timedOutCredentialChecks.size ||
+                    sources.some(({awsProfile}) => awsProfile && signedOutProfiles.get(awsProfile))
+                        ? await readAwsCredentialRevision()
+                        : undefined,
             };
             const checkedConnections = new Set<string>();
             await Promise.all(
                 sources.map(async (source) => {
+                    const connection = JSON.stringify([
+                        source.awsProfile,
+                        source.region,
+                    ]);
+                    if (checkedConnections.has(connection)) {
+                        return;
+                    }
+                    checkedConnections.add(connection);
                     const wasSignedOut =
                         !!source.awsProfile && signedOutProfiles.has(source.awsProfile);
                     try {
@@ -232,21 +243,18 @@ export default definePluginServer({
                         });
                         if (
                             access.profile !== forceProfile &&
-                            isExpiredSsoRetryPaused({
-                                lastCheck: signedOutProfiles.get(access.profile),
-                                currentCheck: backgroundCheck,
+                            [
+                                signedOutProfiles.get(access.profile),
+                                timedOutCredentialChecks.get(connection),
+                            ].some((lastCheck) => {
+                                return isAwsCredentialRetryPaused({
+                                    lastCheck,
+                                    currentCheck: backgroundCheck,
+                                });
                             })
                         ) {
                             return;
                         }
-                        const connection = JSON.stringify([
-                            access.profile,
-                            access.region,
-                        ]);
-                        if (checkedConnections.has(connection)) {
-                            return;
-                        }
-                        checkedConnections.add(connection);
                         await trackAwsSignIn({
                             profile: access.profile,
                             backgroundCheck,
@@ -254,7 +262,13 @@ export default definePluginServer({
                                 await testCloudWatchConnection(access);
                             },
                         });
+                        timedOutCredentialChecks.delete(connection);
                     } catch (error) {
+                        if (error instanceof AwsCredentialTimeoutError) {
+                            timedOutCredentialChecks.set(connection, backgroundCheck);
+                        } else {
+                            timedOutCredentialChecks.delete(connection);
+                        }
                         if (
                             wasSignedOut &&
                             error instanceof AwsSignInError &&
@@ -268,6 +282,11 @@ export default definePluginServer({
                     }
                 }),
             );
+            timedOutCredentialChecks.forEach((_lastCheck, connection) => {
+                if (!checkedConnections.has(connection)) {
+                    timedOutCredentialChecks.delete(connection);
+                }
+            });
         }
 
         const sync = createKeyUsageSync({

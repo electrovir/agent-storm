@@ -45,6 +45,15 @@ export function toCloudWatchAccess({
 
 export type CloudWatchAccess = ReturnType<typeof toCloudWatchAccess>;
 
+/** The credential lookup passed its deadline before CloudWatch received a request. */
+export class AwsCredentialTimeoutError extends Error {
+    public override readonly name = 'AwsCredentialTimeoutError';
+
+    constructor(profile: string) {
+        super(`Reading AWS profile '${profile}' credentials timed out.`);
+    }
+}
+
 /** Thrown when an AWS profile's credentials are missing or expired, so its user must sign in again. */
 export class AwsSignInError extends Error {
     public override readonly name = 'AwsSignInError';
@@ -103,7 +112,7 @@ export function toCredentialLookupError({
 }: Readonly<{error: unknown; profile: string}>) {
     const message = extractErrorMessage(error);
     if (error instanceof PromiseTimeoutError) {
-        return new Error(`Reading AWS profile '${profile}' credentials timed out.`);
+        return new AwsCredentialTimeoutError(profile);
     } else if (networkFailureCodes.some((code) => message.includes(code))) {
         return new Error(`Couldn't reach AWS to read profile '${profile}' credentials: ${message}`);
     } else {

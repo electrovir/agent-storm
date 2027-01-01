@@ -6,6 +6,7 @@ import {createUtcFullDate, toJsDate} from 'date-vir';
 import {mock} from 'node:test';
 import {ChartAxis, CloudWatchQueryKind, type CloudWatchQuery} from '../graphs-api.js';
 import {
+    AwsCredentialTimeoutError,
     AwsSignInError,
     readCloudWatchPanelData,
     toAwsSignInError,
@@ -59,7 +60,7 @@ describe(toCredentialLookupError.name, () => {
         assert.isFalse(result instanceof AwsSignInError);
     });
 
-    it('reports a timed out lookup as a plain error', () => {
+    it('identifies a timed out lookup without marking the profile signed out', () => {
         const result = toCredentialLookupError({
             error: new PromiseTimeoutError({
                 seconds: 15,
@@ -67,6 +68,7 @@ describe(toCredentialLookupError.name, () => {
             profile: 'fake-profile',
         });
 
+        assert.instanceOf(result, AwsCredentialTimeoutError);
         assert.isFalse(result instanceof AwsSignInError);
     });
 });

@@ -5,7 +5,7 @@ import {mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {
-    isExpiredSsoRetryPaused,
+    isAwsCredentialRetryPaused,
     parseAwsProfiles,
     readAwsCredentialRevision,
 } from './aws-profiles.js';
@@ -90,7 +90,7 @@ describe(readAwsCredentialRevision.name, () => {
     });
 });
 
-describe(isExpiredSsoRetryPaused.name, () => {
+describe(isAwsCredentialRetryPaused.name, () => {
     it('waits only while the credentials are unchanged and the last check is recent', () => {
         const lastCheck = {
             credentialRevision: 'revision-1',
@@ -124,7 +124,7 @@ describe(isExpiredSsoRetryPaused.name, () => {
                     checkedAt: 2000,
                 },
             ].map((currentCheck) => {
-                return isExpiredSsoRetryPaused({
+                return isAwsCredentialRetryPaused({
                     lastCheck,
                     currentCheck,
                 });
