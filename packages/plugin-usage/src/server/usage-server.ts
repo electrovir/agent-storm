@@ -104,6 +104,7 @@ export default definePluginServer({
             planLimits: Record<string, PlanLimits>;
             planHistoryRevision: string;
             visiblePlanLimitKeys: ReadonlySet<string> | undefined;
+            cachedVisiblePlanLimits: PlanLimits[] | undefined;
             /**
              * Each Agent Storm auth method's color and its custom provider's color and logo, by
              * auth method key, as the Build plugin last synced them. Kept out of the database since
@@ -182,6 +183,7 @@ export default definePluginServer({
             ),
             planHistoryRevision: randomUUID(),
             visiblePlanLimitKeys: undefined,
+            cachedVisiblePlanLimits: undefined,
             syncedLooks: {},
             planReads: {},
             planReadTimers: {},
@@ -229,9 +231,17 @@ export default definePluginServer({
         }
 
         function listPlanLimits() {
-            return getObjectTypedValues(state.planLimits).filter(({authMethodKey}) => {
-                return state.visiblePlanLimitKeys?.has(authMethodKey) ?? true;
-            });
+            state.cachedVisiblePlanLimits ||= getObjectTypedValues(state.planLimits).filter(
+                ({authMethodKey}) => {
+                    return state.visiblePlanLimitKeys?.has(authMethodKey) ?? true;
+                },
+            );
+            return state.cachedVisiblePlanLimits;
+        }
+
+        function setLatestPlanLimits(planLimits: Readonly<PlanLimits>) {
+            state.planLimits[planLimits.authMethodKey] = planLimits;
+            state.cachedVisiblePlanLimits = undefined;
         }
 
         const planHistoryReads = createKeyedSingleFlight<
@@ -350,7 +360,7 @@ export default definePluginServer({
                     overageSpentUsd,
                     recordedAt: checkedAt,
                 });
-                state.planLimits[authMethodKey] = {
+                setLatestPlanLimits({
                     provider,
                     authMethodKey,
                     planName,
@@ -360,9 +370,9 @@ export default definePluginServer({
                     resetCredits: resetCredits || state.planLimits[authMethodKey]?.resetCredits,
                     problem: undefined,
                     checkedAt,
-                };
+                });
             } catch (error) {
-                state.planLimits[authMethodKey] = {
+                setLatestPlanLimits({
                     provider,
                     authMethodKey,
                     planName: undefined,
@@ -370,7 +380,7 @@ export default definePluginServer({
                     ...state.planLimits[authMethodKey],
                     problem: extractErrorMessage(error),
                     checkedAt,
-                };
+                });
             }
             emitPlanLimits();
         }
@@ -456,14 +466,12 @@ export default definePluginServer({
                 return {
                     ...usage,
                     ...plans,
-                    groups: access
-                        ? usage.groups.filter(({repoPath}) => {
-                              return canAccessFolder({
-                                  access,
-                                  repoPath,
-                              });
-                          })
-                        : usage.groups,
+                    groups: usage.groups.filter(({repoPath}) => {
+                        return canAccessFolder({
+                            access,
+                            repoPath,
+                        });
+                    }),
                     authMethods: usage.authMethods.map((authMethod) => {
                         return {
                             ...authMethod,
@@ -510,6 +518,7 @@ export default definePluginServer({
                             ...loginReadProviders.map(toLoginPlanKey),
                             ...authMethods.map(({id}) => id),
                         ]);
+                        state.cachedVisiblePlanLimits = undefined;
                         state.syncedLooks = arrayToObject(
                             authMethods,
                             ({id, color, customProviderColor, customProviderLogoDataUrl}) => {
@@ -551,10 +560,10 @@ export default definePluginServer({
                             }
                             const latest = state.planLimits[savedAuthMethodId];
                             if (!latest || latest.checkedAt <= planLimits.checkedAt) {
-                                state.planLimits[savedAuthMethodId] = {
+                                setLatestPlanLimits({
                                     ...planLimits,
                                     authMethodKey: savedAuthMethodId,
-                                };
+                                });
                             }
                             emitPlanLimits();
                         });

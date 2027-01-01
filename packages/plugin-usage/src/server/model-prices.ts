@@ -6,6 +6,7 @@ import {
     getObjectTypedKeys,
     getOrSetFromMap,
     mapObjectValues,
+    removeDuplicates,
     typedObjectFromEntries,
 } from '@augment-vir/common';
 import {writeFileAtomically} from 'agent-storm-util';
@@ -164,11 +165,11 @@ function findModelPriceChanges({
     const withoutSuffix =
         model.endsWith(']') && model.includes('[') ? model.slice(0, model.lastIndexOf('[')) : model;
     const withoutDate = withoutSuffix.replace(/-\d{8}$/, '');
-    const names = [
+    const names = removeDuplicates([
         model,
         withoutSuffix,
         withoutDate,
-    ];
+    ]);
     const hostName = customProviderBaseUrl
         ? URL.parse(customProviderBaseUrl)?.hostname.split('.').at(-2)
         : undefined;

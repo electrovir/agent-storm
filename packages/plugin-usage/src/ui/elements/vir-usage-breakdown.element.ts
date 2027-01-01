@@ -55,7 +55,7 @@ export type UsageBreakdownRow = Readonly<
     }>
 >;
 
-export function toGroupBreakdownRow(group: Readonly<UsageGroup>) {
+function toGroupBreakdownRow(group: Readonly<UsageGroup>): UsageBreakdownRow {
     return {
         name: findGroupName(group),
         location: findGroupLocation(group),
@@ -86,7 +86,7 @@ export function renderCost(
 export const VirUsageBreakdown = defineAppElement<{
     /** Heads the column of each row's `name`. */
     nameHeader: string;
-    rows: ReadonlyArray<UsageBreakdownRow>;
+    rows: ReadonlyArray<UsageBreakdownRow | Readonly<UsageGroup>>;
     /** Leaves room for a dot before every row's `name`, so names line up whether or not one shows. */
     hasColorDots?: boolean | undefined;
 }>()({
@@ -181,7 +181,8 @@ export const VirUsageBreakdown = defineAppElement<{
                 </thead>
                 <tbody>
                     ${(isCollapsed ? inputs.rows.slice(0, collapsedRowCount) : inputs.rows).map(
-                        (row) => {
+                        (entry) => {
+                            const row = 'repoPath' in entry ? toGroupBreakdownRow(entry) : entry;
                             return html`
                                 <tr>
                                     ${hasSourceColumn

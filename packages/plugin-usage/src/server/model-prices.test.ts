@@ -270,6 +270,59 @@ describe('findModelPriceChange for a custom provider', () => {
             },
         );
     });
+
+    it('reads each distinct model alias once when no price matches', () => {
+        const model = 'fixture-model[1m]';
+        const readHistory = mock.fn(Reflect.get);
+        const hostedHistory = new Proxy<ModelPriceHistory>(
+            {
+                'example/known-model': [
+                    {
+                        effectiveAt: 0,
+                        price: raisedPrice,
+                    },
+                ],
+            },
+            {
+                get: readHistory,
+            },
+        );
+        const priceChange = findModelPriceChange({
+            history: hostedHistory,
+            model,
+            customProviderBaseUrl: 'https://api.example.test/v1',
+            occurredAt: 1500,
+        });
+
+        assert.deepEquals(
+            {
+                priceChange,
+                readNames: readHistory.mock.calls.map(
+                    ({
+                        arguments: [
+                            ,
+                            name,
+                        ],
+                    }) => name,
+                ),
+            },
+            {
+                priceChange: undefined,
+                readNames: [
+                    `example/${model}`,
+                    'example/fixture-model',
+                    model,
+                    'fixture-model',
+                    `gemini/${model}`,
+                    'gemini/fixture-model',
+                    `anthropic/${model}`,
+                    'anthropic/fixture-model',
+                    `openai/${model}`,
+                    'openai/fixture-model',
+                ],
+            },
+        );
+    });
 });
 
 describe(findPriceChanges.name, () => {

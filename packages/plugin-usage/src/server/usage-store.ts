@@ -10,15 +10,17 @@ import {
     groupArrayBy,
     mapObjectValues,
     omitObjectKeys,
+    pickObjectKeys,
     type SelectFrom,
 } from '@augment-vir/common';
 import {getNowInUtcTimezone, toUtcIsoString} from 'date-vir';
 import {
     assertValidShape,
     defineShape,
+    enumShape,
     intersectShape,
+    nullableShape,
     pickShape,
-    tupleShape,
 } from 'object-shape-tester';
 import {
     type AuthMethodInfo,
@@ -59,12 +61,36 @@ const latestPlanLimitRowsShape = defineShape([
     ),
 ]);
 
-const threadCostRowsShape = tupleShape(
-    defineShape({
+const threadCostRowsShape = defineShape([
+    {
+        requestIndex: 0n,
         costUsd: 0,
         unpricedCount: 0n,
-    }),
-);
+    },
+]);
+
+const unpricedUsageGroupsShape = defineShape([
+    {
+        model: '',
+        speed: enumShape(UsageSpeed),
+        authMethodKey: '',
+        customProviderBaseUrl: nullableShape(''),
+    },
+]);
+
+const savedAuthMethodMetadataRowsShape = defineShape([
+    {
+        key: '',
+        name: nullableShape(''),
+        customProviderName: nullableShape(''),
+        customProviderBaseUrl: nullableShape(''),
+    },
+]);
+
+type ThreadCostRequest = Parameters<UsageServerExports['readThreadsCost']>[0];
+
+/** Keeps the compound query below SQLite's SELECT and bind limits. */
+const maxThreadCostBatchSize = 100;
 
 type SummedRow = Readonly<{
     isPlanCovered: boolean;
@@ -95,6 +121,15 @@ const summedFields = {
     },
 } as const;
 
+const usageGroupFields = [
+    'origin',
+    'provider',
+    'repoPath',
+    'folder',
+    'threadId',
+    'prUrl',
+] as const;
+
 function addRowToTotals(totals: Readonly<UsageTotals> | undefined, row: SummedRow): UsageTotals {
     return {
         inputTokens: (totals?.inputTokens || 0) + (row._sum.inputTokens || 0),
@@ -108,13 +143,11 @@ function addRowToTotals(totals: Readonly<UsageTotals> | undefined, row: SummedRo
 }
 
 /** Highest real cost first, then highest cost. */
-function sortByCost<Entry extends Readonly<{totals: UsageTotals}>>(entries: ReadonlyArray<Entry>) {
-    return entries.toSorted((first, second) => {
-        return (
-            second.totals.realCostUsd - first.totals.realCostUsd ||
-            second.totals.costUsd - first.totals.costUsd
-        );
-    });
+function compareByCost(
+    {totals: first}: Readonly<{totals: UsageTotals}>,
+    {totals: second}: Readonly<{totals: UsageTotals}>,
+) {
+    return second.realCostUsd - first.realCostUsd || second.costUsd - first.costUsd;
 }
 
 /** The `AuthMethodInfo` key standing for a provider's own login. */
@@ -152,6 +185,51 @@ function toCustomProviderBaseUrls(
 
 /** Reads and writes the usage database. */
 export function createUsageStore(prismaClient: PrismaClient) {
+    const threadCostBatch: {
+        pending:
+            | Readonly<{
+                  requests: ThreadCostRequest[];
+                  reading: Promise<typeof threadCostRowsShape.runtimeType>;
+              }>
+            | undefined;
+    } = {
+        pending: undefined,
+    };
+
+    /** Groups reads waiting to start, without sharing the results of a query already running. */
+    function startThreadCostBatch() {
+        const requests: ThreadCostRequest[] = [];
+        const reading = Promise.resolve().then(async () => {
+            if (threadCostBatch.pending?.requests === requests) {
+                threadCostBatch.pending = undefined;
+            }
+            const queries = requests.map(({threadIds, since}, index) => {
+                const selectedThreadIds = check.isLengthExactly(threadIds, 1)
+                    ? Prisma.sql`${threadIds[0]}`
+                    : Prisma.sql`SELECT "value" FROM json_each(${JSON.stringify(threadIds)})`;
+                return Prisma.sql`
+                    SELECT
+                        CAST(${index} AS INTEGER) AS "requestIndex",
+                        COALESCE(SUM("costUsd"), 0.0) AS "costUsd",
+                        COUNT(*) - COUNT("costUsd") AS "unpricedCount"
+                    FROM "UsageRecord"
+                    WHERE "threadId" IN (${selectedThreadIds})
+                        AND "occurredAt" >= ${since}
+                `;
+            });
+            const rows = await prismaClient.$queryRaw`
+                ${Prisma.join(queries, ' UNION ALL ')}
+                ORDER BY "requestIndex"
+            `;
+            assertValidShape(rows, threadCostRowsShape);
+            return rows;
+        });
+        return {
+            requests,
+            reading,
+        };
+    }
+
     async function readModelPriceHistory(): Promise<ModelPriceHistory> {
         const changes = await prismaClient.modelPriceChange.findMany({
             orderBy: {
@@ -258,9 +336,12 @@ export function createUsageStore(prismaClient: PrismaClient) {
     }
 
     /** Each custom provider auth method's base URL, by its key. */
-    async function readCustomProviderBaseUrls() {
+    async function readCustomProviderBaseUrls(authMethodKey?: string | undefined) {
         const rows = await prismaClient.knownAuthMethod.findMany({
             where: {
+                ...(authMethodKey != undefined && {
+                    key: authMethodKey,
+                }),
                 customProviderBaseUrl: {
                     not: null,
                 },
@@ -322,27 +403,27 @@ export function createUsageStore(prismaClient: PrismaClient) {
                 return false;
             }
             const didBaseUrlChange = await prismaClient.$transaction(async (transaction) => {
-                const rows = await transaction.knownAuthMethod.findMany({
-                    select: {
-                        key: true,
-                        name: true,
-                        customProviderName: true,
-                        customProviderBaseUrl: true,
-                    },
-                });
-                const rowsByKey = new Map(
-                    rows.map((row) => {
-                        return [
-                            row.key,
-                            row,
-                        ];
-                    }),
-                );
                 const lastById = new Map(
                     authMethods.map((authMethod) => {
                         return [
                             authMethod.id,
                             authMethod,
+                        ];
+                    }),
+                );
+                const rows = await transaction.$queryRaw`
+                    SELECT "key", "name", "customProviderName", "customProviderBaseUrl"
+                    FROM "KnownAuthMethod"
+                    WHERE "key" IN (
+                        SELECT "value" FROM json_each(${JSON.stringify(Array.from(lastById.keys()))})
+                    )
+                `;
+                assertValidShape(rows, savedAuthMethodMetadataRowsShape);
+                const rowsByKey = new Map(
+                    rows.map((row) => {
+                        return [
+                            row.key,
+                            row,
                         ];
                     }),
                 );
@@ -457,7 +538,9 @@ export function createUsageStore(prismaClient: PrismaClient) {
                     };
                 }),
             );
-            const customProviderBaseUrls = await readCustomProviderBaseUrls();
+            const customProviderBaseUrls = await readCustomProviderBaseUrls(
+                check.isLengthExactly(keyedRecords, 1) ? keyedRecords[0].authMethodKey : undefined,
+            );
             await prismaClient.$transaction(
                 keyedRecords.map(({record, authMethodKey}) => {
                     const occurredAt = record.occurredAt ?? Date.now();
@@ -558,29 +641,19 @@ export function createUsageStore(prismaClient: PrismaClient) {
                 },
             );
         },
-        async readThreadsCost({
-            threadIds,
-            since,
-        }: Readonly<{threadIds: ReadonlyArray<string>; since: number}>) {
-            if (!threadIds.length) {
+        async readThreadsCost(request: ThreadCostRequest) {
+            if (!request.threadIds.length) {
                 return {
                     costUsd: 0,
                     hasUnpricedTokens: false,
                 };
             }
-            const selectedThreadIds = check.isLengthExactly(threadIds, 1)
-                ? Prisma.sql`${threadIds[0]}`
-                : Prisma.sql`SELECT "value" FROM json_each(${JSON.stringify(threadIds)})`;
-            const rows = await prismaClient.$queryRaw`
-                SELECT
-                    COALESCE(SUM("costUsd"), 0.0) AS "costUsd",
-                    COUNT(*) - COUNT("costUsd") AS "unpricedCount"
-                FROM "UsageRecord"
-                WHERE "threadId" IN (${selectedThreadIds})
-                    AND "occurredAt" >= ${since}
-            `;
-            assertValidShape(rows, threadCostRowsShape);
-            const [totals] = rows;
+            const batch = (threadCostBatch.pending ||= startThreadCostBatch());
+            const index = batch.requests.push(request) - 1;
+            if (batch.requests.length === maxThreadCostBatchSize) {
+                threadCostBatch.pending = undefined;
+            }
+            const totals = assertWrap.isDefined((await batch.reading)[index]);
             return {
                 costUsd: totals.costUsd,
                 hasUnpricedTokens: totals.unpricedCount > 0n,
@@ -747,24 +820,27 @@ export function createUsageStore(prismaClient: PrismaClient) {
         },
         /** Prices the records saved before a price for their model was known. */
         async estimateMissingCosts(history: Readonly<ModelPriceHistory>) {
-            const models = await prismaClient.usageRecord.groupBy({
-                by: [
-                    'model',
-                    'speed',
-                    'authMethodKey',
-                ],
-                where: {
-                    costUsd: null,
-                },
-            });
-            const customProviderBaseUrls = await readCustomProviderBaseUrls();
-            await awaitedForEach(models, async ({model, speed, authMethodKey}) => {
+            const groups = await prismaClient.$queryRaw`
+                SELECT
+                    "unpriced"."model",
+                    "unpriced"."speed",
+                    "unpriced"."authMethodKey",
+                    "method"."customProviderBaseUrl"
+                FROM (
+                    SELECT DISTINCT "model", "speed", "authMethodKey"
+                    FROM "UsageRecord"
+                    WHERE "costUsd" IS NULL
+                ) AS "unpriced"
+                LEFT JOIN "KnownAuthMethod" AS "method"
+                    ON "method"."key" = "unpriced"."authMethodKey"
+            `;
+            assertValidShape(groups, unpricedUsageGroupsShape);
+            await awaitedForEach(groups, async ({authMethodKey, ...modelGroup}) => {
                 await awaitedForEach(
                     listPricePeriods({
+                        ...modelGroup,
                         history,
-                        model,
-                        customProviderBaseUrl: customProviderBaseUrls.get(authMethodKey),
-                        speed: assertWrap.isEnumValue(speed, UsageSpeed),
+                        customProviderBaseUrl: modelGroup.customProviderBaseUrl || undefined,
                     }),
                     async ({startsAt, endsAt, price, speedMultiplier}) => {
                         /** Prisma can't set a column from an expression over other columns. */
@@ -778,7 +854,8 @@ export function createUsageStore(prismaClient: PrismaClient) {
                                     + "cacheWriteTokens" * ${price.cacheWrite}
                                 ),
                                 "isCostEstimated" = true
-                            WHERE "costUsd" IS NULL AND "model" = ${model} AND "speed" = ${speed}
+                            WHERE "costUsd" IS NULL
+                                AND "model" = ${modelGroup.model} AND "speed" = ${modelGroup.speed}
                                 AND "authMethodKey" = ${authMethodKey}
                                 AND "occurredAt" >= ${startsAt} AND "occurredAt" < ${endsAt}
                         `;
@@ -876,30 +953,45 @@ export function createUsageStore(prismaClient: PrismaClient) {
                     recordedAt: 'asc',
                 },
                 select: {
-                    provider: true,
                     authMethodKey: true,
                     windowId: true,
                     label: true,
                     usedPercent: true,
                     recordedAt: true,
+                    provider: true,
                 },
             });
-            return rows.map((row): PlanLimitPoint => {
-                return {
-                    ...omitObjectKeys(row, [
-                        'provider',
-                    ]),
-                    provider: assertWrap.isEnumValue(row.provider, UsageProvider),
-                };
-            });
+            if (
+                rows.every((row): row is typeof row & {provider: UsageProvider} => {
+                    return check.isEnumValue(row.provider, UsageProvider);
+                })
+            ) {
+                return rows satisfies PlanLimitPoint[];
+            }
+            throw new Error('Stored plan-limit history contains an unknown usage provider.');
         },
         /** Each auth method's latest plan-limit reading, by auth method key. */
         async readLatestPlanLimits() {
+            /** Walk the composite index backward so each step skips a login's older readings. */
             const rows = await prismaClient.$queryRaw`
-                WITH "latest" AS (
-                    SELECT "authMethodKey", MAX("recordedAt") AS "recordedAt"
-                    FROM "PlanLimitSnapshot"
-                    GROUP BY "authMethodKey"
+                WITH RECURSIVE "latest"("authMethodKey", "recordedAt") AS (
+                    SELECT "authMethodKey", "recordedAt"
+                    FROM (
+                        SELECT "authMethodKey", "recordedAt"
+                        FROM "PlanLimitSnapshot"
+                        ORDER BY "authMethodKey" DESC, "recordedAt" DESC
+                        LIMIT 1
+                    )
+                    UNION ALL
+                    SELECT "nextSnapshot"."authMethodKey", "nextSnapshot"."recordedAt"
+                    FROM "latest"
+                    JOIN "PlanLimitSnapshot" AS "nextSnapshot" ON "nextSnapshot"."rowid" = (
+                        SELECT "rowid"
+                        FROM "PlanLimitSnapshot"
+                        WHERE "authMethodKey" < "latest"."authMethodKey"
+                        ORDER BY "authMethodKey" DESC, "recordedAt" DESC
+                        LIMIT 1
+                    )
                 )
                 SELECT
                     "snapshot"."provider", "snapshot"."authMethodKey", "snapshot"."windowId",
@@ -973,20 +1065,10 @@ export function createUsageStore(prismaClient: PrismaClient) {
             });
             const authMethods = authMethodRows.map(toAuthMethodInfo);
             const customProviderBaseUrls = toCustomProviderBaseUrls(authMethodRows);
-            function toGroupKey(row: (typeof rows)[number]) {
-                return {
-                    origin: row.origin,
-                    provider: row.provider,
-                    repoPath: row.repoPath,
-                    folder: row.folder,
-                    threadId: row.threadId,
-                    prUrl: row.prUrl,
-                };
-            }
             const groups = new Map<
                 string,
                 {
-                    key: ReturnType<typeof toGroupKey>;
+                    key: Pick<(typeof rows)[number], (typeof usageGroupFields)[number]>;
                     totals: UsageTotals;
                     fastTotals: UsageTotals | undefined;
                     latestLabel: {day: string; text: string} | undefined;
@@ -1021,12 +1103,11 @@ export function createUsageStore(prismaClient: PrismaClient) {
                 }
             >();
             rows.forEach((row) => {
-                const groupKey = toGroupKey(row);
-                const groupId = JSON.stringify(groupKey);
+                const groupId = JSON.stringify(usageGroupFields.map((field) => row[field]));
                 const group = groups.get(groupId);
                 const latestLabel = group?.latestLabel;
                 groups.set(groupId, {
-                    key: groupKey,
+                    key: group?.key || pickObjectKeys(row, usageGroupFields),
                     totals: addRowToTotals(group?.totals, row),
                     fastTotals:
                         row.speed === UsageSpeed.Standard
@@ -1067,6 +1148,7 @@ export function createUsageStore(prismaClient: PrismaClient) {
                     totals: addRowToTotals(daily?.totals, row),
                 });
             });
+            const modelPriceAt = Date.now();
             const modelPriceDays = new Map<number, ReturnType<typeof toLocalDay>>();
             return {
                 authMethods,
@@ -1079,56 +1161,52 @@ export function createUsageStore(prismaClient: PrismaClient) {
                         totals,
                     };
                 }).sort((first, second) => first.day.localeCompare(second.day)),
-                groups: sortByCost(
-                    Array.from(
-                        groups.values(),
-                        ({key, totals, fastTotals, latestLabel}): UsageGroup => {
-                            return {
-                                ...omitObjectKeys(key, [
-                                    'origin',
-                                    'provider',
-                                ]),
-                                origin: key.origin
-                                    ? assertWrap.isEnumValue(key.origin, ThreadOrigin)
-                                    : undefined,
-                                provider: assertWrap.isEnumValue(key.provider, UsageProvider),
-                                label: latestLabel?.text,
-                                totals,
-                                fastTotals,
-                            };
-                        },
-                    ),
-                ),
-                models: sortByCost(
-                    Array.from(
-                        modelTotals.values(),
-                        ({provider, model, totals, customProviderBaseUrl}): ModelUsage => {
-                            const priceChange = findModelPriceChange({
-                                history,
-                                model,
-                                customProviderBaseUrl,
-                                occurredAt: Date.now(),
-                            });
-                            return {
-                                provider: assertWrap.isEnumValue(provider, UsageProvider),
-                                model,
-                                totals,
-                                price: priceChange
-                                    ? {
-                                          ...priceChange.price,
-                                          sinceDay: priceChange.effectiveAt
-                                              ? getOrSetFromMap(
-                                                    modelPriceDays,
-                                                    priceChange.effectiveAt,
-                                                    () => toLocalDay(priceChange.effectiveAt),
-                                                )
-                                              : undefined,
-                                      }
-                                    : undefined,
-                            };
-                        },
-                    ),
-                ),
+                groups: Array.from(
+                    groups.values(),
+                    ({key, totals, fastTotals, latestLabel}): UsageGroup => {
+                        return {
+                            ...omitObjectKeys(key, [
+                                'origin',
+                                'provider',
+                            ]),
+                            origin: key.origin
+                                ? assertWrap.isEnumValue(key.origin, ThreadOrigin)
+                                : undefined,
+                            provider: assertWrap.isEnumValue(key.provider, UsageProvider),
+                            label: latestLabel?.text,
+                            totals,
+                            fastTotals,
+                        };
+                    },
+                ).sort(compareByCost),
+                models: Array.from(
+                    modelTotals.values(),
+                    ({provider, model, totals, customProviderBaseUrl}): ModelUsage => {
+                        const priceChange = findModelPriceChange({
+                            history,
+                            model,
+                            customProviderBaseUrl,
+                            occurredAt: modelPriceAt,
+                        });
+                        return {
+                            provider: assertWrap.isEnumValue(provider, UsageProvider),
+                            model,
+                            totals,
+                            price: priceChange
+                                ? {
+                                      ...priceChange.price,
+                                      sinceDay: priceChange.effectiveAt
+                                          ? getOrSetFromMap(
+                                                modelPriceDays,
+                                                priceChange.effectiveAt,
+                                                () => toLocalDay(priceChange.effectiveAt),
+                                            )
+                                          : undefined,
+                                  }
+                                : undefined,
+                        };
+                    },
+                ).sort(compareByCost),
             };
         },
     };

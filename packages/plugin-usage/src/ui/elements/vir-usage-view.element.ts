@@ -16,7 +16,7 @@ import {
     getOrSetFromMap,
     type SelectFrom,
 } from '@augment-vir/common';
-import {convertDuration, toSimpleDatePartString} from 'date-vir';
+import {convertDuration, getNowInUserTimezone, toSimpleDatePartString} from 'date-vir';
 import {css, guard, html, listen, nothing} from 'element-vir';
 import {
     LucideLoaderIcon,
@@ -63,7 +63,7 @@ import {
 import {usageClient} from '../../util/usage-client.js';
 import {VirUsageApiKeys} from './vir-usage-api-keys.element.js';
 import {VirUsageBarChart} from './vir-usage-bar-chart.element.js';
-import {renderCost, toGroupBreakdownRow, VirUsageBreakdown} from './vir-usage-breakdown.element.js';
+import {renderCost, VirUsageBreakdown} from './vir-usage-breakdown.element.js';
 import {
     renderProviderLogo,
     toAuthMethodColorStyle,
@@ -93,6 +93,48 @@ const fastTotalsByAuthEntries = new WeakMap<
     ReturnType<typeof sumFastTotals>
 >();
 
+const authMethodDisplayByList = new WeakMap<
+    ReadonlyArray<Readonly<AuthMethodInfo>>,
+    ReturnType<typeof createAuthMethodDisplay>
+>();
+
+function createAuthMethodDisplay(authMethods: ReadonlyArray<Readonly<AuthMethodInfo>>) {
+    const visibleAuthMethods = authMethods.filter(({isHidden}) => !isHidden);
+    return {
+        visibleAuthMethods,
+        usageSources: listUsageSources(authMethods),
+        dropdown: ViraDropdown.assign({
+            options: authMethods.map((authMethod) => {
+                return {
+                    value: authMethod.key,
+                    label: authMethod.label,
+                    labelTemplate: html`
+                        <span
+                            style=${css`
+                                display: inline-flex;
+                                align-items: center;
+                                gap: 8px;
+                            `}
+                        >
+                            ${renderProviderLogo({
+                                provider: authMethod.provider,
+                                logoDataUrl: authMethod.customProviderLogoDataUrl,
+                            })}
+                            <span style=${toAuthMethodColorStyle(authMethod.color)}>
+                                ${authMethod.label}
+                            </span>
+                        </span>
+                    `,
+                };
+            }),
+            selected: visibleAuthMethods.map(({key}) => key),
+            isMultiSelect: true,
+            placeholder: 'No auth methods',
+            selectionPrefix: 'Auth:',
+        }),
+    };
+}
+
 function sumFastTotals(daily: ReadonlyArray<Readonly<DailyUsage>>) {
     const fastDaily = daily.filter(({speed}) => speed !== UsageSpeed.Standard);
     return fastDaily.length ? sumTotals(fastDaily) : undefined;
@@ -103,6 +145,19 @@ function sumDayTotals(daily: ReadonlyArray<Readonly<DailyUsage>>) {
         totals: sumTotals(daily),
         fast: sumFastTotals(daily),
     };
+}
+
+function renderDailySourceColumns(sources: ReadonlyArray<UsageSource>) {
+    return sources.flatMap(({label}) => {
+        return [
+            html`
+                <th>${label} token cost</th>
+            `,
+            html`
+                <th>${label} tokens</th>
+            `,
+        ];
+    });
 }
 
 function renderDailyRows({
@@ -236,9 +291,8 @@ type UsagePlansSnapshot = Readonly<
 >;
 type UsageSnapshot = Readonly<
     Omit<UsageRead, keyof UsagePlansRead> & {
-        /** The range this was loaded for, which can lag behind `range`. */
-        dayCount: number;
-        sinceDay: string;
+        /** The loaded spending range, oldest day first. */
+        days: ReadonlyArray<string>;
         plans: UsagePlansSnapshot;
     }
 >;
@@ -330,7 +384,7 @@ function preparePlanRead({
 }>) {
     const planHistorySince = findRangeStart(dayCount);
     const cachedPlans =
-        usage?.dayCount === dayCount && usage.plans.planHistorySince <= planHistorySince
+        usage?.days.length === dayCount && usage.plans.planHistorySince <= planHistorySince
             ? usage.plans
             : undefined;
     return {
@@ -372,7 +426,8 @@ async function loadUsage({state, updateState}: UsageLoad) {
         return;
     }
     const range = state.range;
-    const dayCount = countRangeDays(range);
+    const today = getNowInUserTimezone();
+    const dayCount = countRangeDays(range, today);
     const isLatestRead = startLatestRequest(signal, latestUsageReads);
     const acceptPlanRead = startPlanRead(signal);
     /** A range picked while this loaded has its own load, which this mustn't undo. */
@@ -380,7 +435,7 @@ async function loadUsage({state, updateState}: UsageLoad) {
         return isLatestRead() && state.range === range;
     }
     try {
-        const sinceDay = toSimpleDatePartString(findFirstRecentDay(dayCount));
+        const sinceDay = toSimpleDatePartString(findFirstRecentDay(dayCount, today));
         const {cachedPlans, request} = preparePlanRead({
             dayCount,
             usage: state.usage,
@@ -393,13 +448,13 @@ async function loadUsage({state, updateState}: UsageLoad) {
             },
         );
         if (isCurrent()) {
-            const currentPlans = state.usage?.dayCount === dayCount ? state.usage.plans : undefined;
+            const currentPlans =
+                state.usage?.days.length === dayCount ? state.usage.plans : undefined;
             const shouldUpdatePlans = acceptPlanRead() || !currentPlans;
             updateState({
                 usage: {
                     ...usage,
-                    dayCount,
-                    sinceDay,
+                    days: listRecentDays(dayCount, today),
                     plans: shouldUpdatePlans
                         ? toUsagePlansSnapshot({
                               response: {
@@ -437,9 +492,10 @@ async function loadUsagePlans({
         return;
     }
     const range = state.range;
-    const dayCount = countRangeDays(range);
-    const sinceDay = toSimpleDatePartString(findFirstRecentDay(dayCount));
-    if (state.usage?.dayCount !== dayCount || state.usage.sinceDay !== sinceDay) {
+    const today = getNowInUserTimezone();
+    const dayCount = countRangeDays(range, today);
+    const sinceDay = toSimpleDatePartString(findFirstRecentDay(dayCount, today));
+    if (state.usage?.days.length !== dayCount || state.usage.days[0] !== sinceDay) {
         await reloadUsage();
         return;
     }
@@ -453,8 +509,8 @@ async function loadUsagePlans({
         const currentUsage = state.usage;
         if (
             state.range === range &&
-            currentUsage.dayCount === dayCount &&
-            currentUsage.sinceDay === sinceDay &&
+            currentUsage.days.length === dayCount &&
+            currentUsage.days[0] === sinceDay &&
             acceptPlanRead()
         ) {
             updateState({
@@ -708,14 +764,19 @@ export const VirUsageView = defineAppElement<{
             });
         }
         const usage = state.usage;
-        const loadedDayCount = usage?.dayCount ?? countRangeDays(state.range);
-        const days = usage ? listRecentDays(loadedDayCount) : [];
+        const days = usage?.days || [];
+        const loadedDayCount = usage ? days.length : countRangeDays(state.range);
         const daily = usage?.daily || [];
         const totals = sumTotals(daily);
         const authMethods = usage?.authMethods || [];
-        const visibleAuthMethods = authMethods.filter(({isHidden}) => !isHidden);
+        const authMethodDisplay = usage
+            ? getOrSetFromMap(authMethodDisplayByList, authMethods, () => {
+                  return createAuthMethodDisplay(authMethods);
+              })
+            : undefined;
+        const visibleAuthMethods = authMethodDisplay?.visibleAuthMethods || [];
         const dailyByAuthMethod = groupDailyByAuthMethod(visibleAuthMethods.length ? daily : []);
-        const usageSources = listUsageSources(authMethods);
+        const usageSources = authMethodDisplay?.usageSources || [];
         const loadError = state.loadError || state.planLoadError;
         /** Shown in each section in place of its contents until the first load finishes. */
         const loading = loadError
@@ -945,7 +1006,7 @@ export const VirUsageView = defineAppElement<{
                                           authMethods,
                                           daily,
                                           state.isDark,
-                                          ...days,
+                                          days,
                                       ],
                                       renderApiKeyCards,
                                   )}
@@ -953,43 +1014,10 @@ export const VirUsageView = defineAppElement<{
                           `
                         : loading}
                 </section>
-                ${usage
+                ${authMethodDisplay
                     ? html`
                           <div class="filters">
-                              <${ViraDropdown.assign({
-                                  options: authMethods.map((authMethod) => {
-                                      return {
-                                          value: authMethod.key,
-                                          label: authMethod.label,
-                                          labelTemplate: html`
-                                              <span
-                                                  style=${css`
-                                                      display: inline-flex;
-                                                      align-items: center;
-                                                      gap: 8px;
-                                                  `}
-                                              >
-                                                  ${renderProviderLogo({
-                                                      provider: authMethod.provider,
-                                                      logoDataUrl:
-                                                          authMethod.customProviderLogoDataUrl,
-                                                  })}
-                                                  <span
-                                                      style=${toAuthMethodColorStyle(
-                                                          authMethod.color,
-                                                      )}
-                                                  >
-                                                      ${authMethod.label}
-                                                  </span>
-                                              </span>
-                                          `,
-                                      };
-                                  }),
-                                  selected: visibleAuthMethods.map(({key}) => key),
-                                  isMultiSelect: true,
-                                  placeholder: 'No auth methods',
-                                  selectionPrefix: 'Auth:',
-                              })}
+                              <${authMethodDisplay.dropdown}
                                   ${listen(
                                       ViraDropdown.events.selectedValuesChange,
                                       async (event) => {
@@ -1104,7 +1132,7 @@ export const VirUsageView = defineAppElement<{
                                       authMethods,
                                       state.chartedCost,
                                       state.isDark,
-                                      ...days,
+                                      days,
                                   ],
                                   renderCharts,
                               )}
@@ -1116,15 +1144,8 @@ export const VirUsageView = defineAppElement<{
                                               <tr>
                                                   <th>Day</th>
                                                   <th>Real cost</th>
-                                                  ${usageSources.flatMap((source) => {
-                                                      return [
-                                                          html`
-                                                              <th>${source.label} token cost</th>
-                                                          `,
-                                                          html`
-                                                              <th>${source.label} tokens</th>
-                                                          `,
-                                                      ];
+                                                  ${guard([usageSources], () => {
+                                                      return renderDailySourceColumns(usageSources);
                                                   })}
                                                   <th>Fast cost</th>
                                               </tr>
@@ -1134,7 +1155,7 @@ export const VirUsageView = defineAppElement<{
                                                   [
                                                       daily,
                                                       authMethods,
-                                                      ...days,
+                                                      days,
                                                   ],
                                                   () => {
                                                       return renderDailyRows({
@@ -1208,7 +1229,7 @@ export const VirUsageView = defineAppElement<{
                               return html`
                                   <${VirUsageBreakdown.assign({
                                       nameHeader: 'Where',
-                                      rows: usage.groups.map(toGroupBreakdownRow),
+                                      rows: usage.groups,
                                   })}></${VirUsageBreakdown}>
                               `;
                           })

@@ -210,6 +210,100 @@ describe('readThreadsCost', () => {
             );
         });
     });
+
+    it('batches concurrent costs with independent thread lists and cutoffs', async () => {
+        await withUsageStore(async ({store}) => {
+            await store.recordUsages(
+                [
+                    {
+                        ...baseRecord,
+                        dedupeKey: 'priced',
+                        costUsd: 2,
+                    },
+                    {
+                        ...baseRecord,
+                        dedupeKey: 'other-thread',
+                        threadId: 'thread-2',
+                        occurredAt: speedPriceChangesAt + 1,
+                        costUsd: 3,
+                    },
+                    {
+                        ...baseRecord,
+                        dedupeKey: 'unpriced',
+                        model: 'unknown-model',
+                        occurredAt: speedPriceChangesAt - 1,
+                    },
+                ],
+                prices,
+            );
+
+            await startPerfTrace(async ({spans}) => {
+                const totals = await Promise.all([
+                    store.readThreadsCost({
+                        threadIds: [
+                            'thread-1',
+                            'thread-2',
+                            'thread-1',
+                        ],
+                        since: speedPriceChangesAt,
+                    }),
+                    store.readThreadsCost({
+                        threadIds: ['thread-1'],
+                        since: speedPriceChangesAt - 1,
+                    }),
+                    store.readThreadsCost({
+                        threadIds: ['missing-thread'],
+                        since: speedPriceChangesAt,
+                    }),
+                    store.readThreadsCost({
+                        threadIds: ['thread-1'],
+                        since: speedPriceChangesAt + 1,
+                    }),
+                ]);
+                assert.deepEquals(totals, [
+                    {
+                        costUsd: 5,
+                        hasUnpricedTokens: false,
+                    },
+                    {
+                        costUsd: 2,
+                        hasUnpricedTokens: true,
+                    },
+                    {
+                        costUsd: 0,
+                        hasUnpricedTokens: false,
+                    },
+                    {
+                        costUsd: 0,
+                        hasUnpricedTokens: false,
+                    },
+                ]);
+                assert.isLengthExactly(spans, 1);
+            });
+
+            await store.recordUsages(
+                [
+                    {
+                        ...baseRecord,
+                        dedupeKey: 'after-the-batch',
+                        costUsd: 4,
+                    },
+                ],
+                prices,
+            );
+            assert.deepEquals(
+                await store.readThreadsCost({
+                    threadIds: ['thread-1'],
+                    since: speedPriceChangesAt,
+                }),
+                {
+                    costUsd: 6,
+                    hasUnpricedTokens: false,
+                },
+            );
+        });
+    });
+
     it('counts each matching thread once in a large list', async () => {
         await withUsageStore(async ({store}) => {
             await store.recordUsages(
@@ -247,6 +341,34 @@ describe('readThreadsCost', () => {
                     hasUnpricedTokens: true,
                 },
             );
+        });
+    });
+
+    it('keeps large bursts of concurrent totals within the SQLite compound query limit', async () => {
+        await withUsageStore(async ({store}) => {
+            await store.recordUsages(
+                [
+                    {
+                        ...baseRecord,
+                        dedupeKey: 'burst-usage',
+                        costUsd: 2,
+                    },
+                ],
+                prices,
+            );
+            await startPerfTrace(async ({spans}) => {
+                const totals = await createArray(501, (index) => {
+                    return store.readThreadsCost({
+                        threadIds: ['thread-1'],
+                        since: speedPriceChangesAt + (index % 2),
+                    });
+                });
+                assert.deepEquals(
+                    totals.map(({costUsd}) => costUsd),
+                    createArray(501, (index) => (index % 2 ? 0 : 2)),
+                );
+                assert.isLengthExactly(spans, 6);
+            });
         });
     });
 });
@@ -384,9 +506,16 @@ describe('estimateMissingCosts', () => {
             await store.recordUsages(records, {});
             await startPerfTrace(async ({spans}) => {
                 await store.estimateMissingCosts(prices);
-                assert.isLengthExactly(
-                    spans.filter(({name}) => name === 'sqlite UPDATE UsageRecord'),
-                    5,
+                assert.deepEquals(
+                    {
+                        reads: spans.filter(({name}) => name.startsWith('sqlite SELECT')).length,
+                        updates: spans.filter(({name}) => name === 'sqlite UPDATE UsageRecord')
+                            .length,
+                    },
+                    {
+                        reads: 1,
+                        updates: 5,
+                    },
                 );
             });
             assert.deepEquals(
@@ -1322,6 +1451,57 @@ describe('readUsage', () => {
                             realCostUsd: 0,
                         },
                     },
+                ],
+            );
+        });
+    });
+    it('keeps punctuation and missing thread IDs distinct in spending groups', async () => {
+        await withUsageStore(async ({store}) => {
+            const first = {
+                ...baseRecord,
+                repoPath: '/repo,/checkouts',
+                folder: '/branch',
+                threadId: undefined,
+            };
+            const second = {
+                ...first,
+                repoPath: '/repo',
+                folder: '/checkouts,/branch',
+            };
+            await store.recordUsages(
+                [
+                    {
+                        ...first,
+                        dedupeKey: 'first',
+                        costUsd: 5,
+                    },
+                    {
+                        ...second,
+                        dedupeKey: 'second',
+                        costUsd: 4,
+                    },
+                    {
+                        ...second,
+                        threadId: 'null',
+                        dedupeKey: 'third',
+                        costUsd: 3,
+                    },
+                    {
+                        ...first,
+                        dedupeKey: 'repeat',
+                        speed: UsageSpeed.Standard,
+                        costUsd: 1,
+                    },
+                ],
+                prices,
+            );
+            const {groups} = await store.readUsage('2000-01-01', prices);
+            assert.deepEquals(
+                groups.map(({totals}) => totals.realCostUsd),
+                [
+                    6,
+                    4,
+                    3,
                 ],
             );
         });
