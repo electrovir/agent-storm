@@ -39,20 +39,17 @@ export async function uploadDroppedFiles(files: ReadonlyArray<File>): Promise<st
 /**
  * Browsers don't agree on whether dragged files land in `dataTransfer.files` or
  * `dataTransfer.items`. The macOS screenshot-thumbnail drag in particular tends to surface the file
- * only through `items` (kind === 'file'). Collect from both, dedupe by reference.
+ * only through `items` (kind === 'file'). Usually both hold the same files, as separate `File`
+ * objects, so read `items` only when `files` is empty.
  */
 export function collectDroppedFiles(transfer: DataTransfer): File[] {
-    const seen = new Set<File>();
-    Array.from(transfer.files).forEach((file) => seen.add(file));
-    Array.from(transfer.items).forEach((item) => {
-        if (item.kind === 'file') {
-            const file = item.getAsFile();
-            if (file) {
-                seen.add(file);
-            }
-        }
+    if (transfer.files.length) {
+        return Array.from(transfer.files);
+    }
+    return Array.from(transfer.items).flatMap((item) => {
+        const file = item.kind === 'file' ? item.getAsFile() : null;
+        return file ? [file] : [];
     });
-    return Array.from(seen);
 }
 
 type UploadErrorState = {

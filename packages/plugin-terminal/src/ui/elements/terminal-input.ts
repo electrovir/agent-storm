@@ -197,7 +197,7 @@ function attachFileDrop({element, send, reportError}: TerminalInputParams) {
         // No URI list: this is an in-memory blob (screenshot, dragged image from
         // a webpage, etc.). The browser sometimes exposes those via
         // `dataTransfer.files`, sometimes only via `dataTransfer.items` with
-        // kind === 'file'. Collect from both and dedupe.
+        // kind === 'file'; collectDroppedFiles handles both.
         const files = collectDroppedFiles(event.dataTransfer);
         if (files.length === 0) {
             reportError('Drop carried no file or path the browser would expose.');
