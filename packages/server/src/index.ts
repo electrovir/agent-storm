@@ -116,7 +116,7 @@ import fastify, {type FastifyInstance} from 'fastify';
 import {appendFileSync, renameSync, statSync} from 'node:fs';
 import {appendFile, mkdir, stat} from 'node:fs/promises';
 import {EndpointAccess, findRouteAccess, isRequestAllowed, isRouteAllowed} from './access.js';
-import {addSavedRepo, hasSavedRepoPath, loadAppStateSnapshot, updateAppState} from './app-state.js';
+import {hasSavedRepoPath, loadAppStateSnapshot, updateAppState} from './app-state.js';
 import {initAuth, removeSetupCode, verifySetupCode} from './auth.js';
 import {startConfigBackupLoop} from './config-backup.js';
 import {
@@ -148,10 +148,12 @@ import {
 } from './file-paths.js';
 import {
     ActivityKind,
+    addRepo,
     addRepoActivity,
     forgetActivity,
     loadFolderActivity,
     recordActivity,
+    touchRepo,
 } from './folder-activity.js';
 import {
     findFolderRepoPath,
@@ -1055,21 +1057,7 @@ const pushTestImplementation = implementor.implementEndpoint(pushTestEndpoint, {
 
 const addRepoImplementation = implementor.implementEndpoint(addRepoEndpoint, {
     async [HttpMethod.Post]({requestData, context}) {
-        const {path, isNew} = await addSavedRepo(requestData.path);
-        /**
-         * Re-adding a saved repo stamps it as used and no longer hidden, so the sidebar shows it
-         * again.
-         */
-        recordActivity({
-            kind: ActivityKind.Repo,
-            path,
-            user: context.user,
-        });
-        forgetActivity({
-            kind: ActivityKind.Hidden,
-            path,
-            user: context.user,
-        });
+        const {isNew} = await addRepo(requestData.path, requireUser(context));
         /**
          * Re-enumerate folder targets now so the new repo shows up in `/folders` immediately
          * instead of waiting for the next background sweep (git/PR fields fill in over the next
@@ -1698,16 +1686,7 @@ const touchRepoImplementation = implementor.implementEndpoint(touchRepoEndpoint,
     async [HttpMethod.Post]({requestData, context}) {
         const repoPath = await findOwningRepo(requestData.folder);
         if (repoPath) {
-            recordActivity({
-                kind: ActivityKind.Repo,
-                path: repoPath,
-                user: context.user,
-            });
-            forgetActivity({
-                kind: ActivityKind.Hidden,
-                path: repoPath,
-                user: context.user,
-            });
+            touchRepo(repoPath, requireUser(context));
         }
         return {
             [HttpStatus.Ok]: {

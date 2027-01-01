@@ -242,6 +242,8 @@ export const legacyReviewsDir = resolve(userDataDir, 'reviews');
  */
 export const settingsJsonPath = resolve(userDataDir, 'settings.json');
 
+export const pendingReposDir = resolve(serverStateDir, 'pending-repos');
+
 /** The app's own state, such as the repo list, kept apart from the user's settings. */
 export const appStatePath = resolve(userDataDir, 'state.json');
 

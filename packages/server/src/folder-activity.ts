@@ -19,18 +19,17 @@ import {
     mapEnumToObject,
     mapObjectValues,
     omitObjectKeys,
-    PromiseQueue,
     typedObjectFromEntries,
     wrapInTry,
     type SelectFrom,
 } from '@augment-vir/common';
 import {readFileIfExists} from '@augment-vir/node';
-import {normalizePath, writeFileAtomically} from 'agent-storm-util';
+import {createCoalescedFileWriter, normalizePath, writeFileAtomically} from 'agent-storm-util';
 import {convertDuration, type AnyDuration} from 'date-vir';
 import {rm} from 'node:fs/promises';
 import {isAbsolute} from 'node:path';
 import {checkValidShape, defineShape, parseJsonWithShape} from 'object-shape-tester';
-import {updateAppState} from './app-state.js';
+import {addSavedRepo, updateAppState} from './app-state.js';
 import {appStatePath, folderActivityPath, userActivityPath} from './file-paths.js';
 import {unknownObjectShape} from './unknown-object-shape.js';
 
@@ -81,9 +80,6 @@ const persistDebounce: AnyDuration = {
     seconds: 10,
 };
 
-/** Keeps a slow write from landing after, and overwriting, a newer one. */
-const persistQueue = new PromiseQueue();
-
 const storeState: {
     store: ActivityStore;
     /**
@@ -98,6 +94,13 @@ const storeState: {
     loaded: false,
     persistTimeout: undefined,
 };
+
+const writeActivity = createCoalescedFileWriter({
+    path: userActivityPath,
+    readContents() {
+        return JSON.stringify(storeState.store, undefined, 4);
+    },
+});
 
 function parseTimestamps(value: unknown): Timestamps {
     if (!checkValidShape(value, unknownObjectShape)) {
@@ -238,18 +241,10 @@ function persistStore(): void {
     if (!storeState.loaded) {
         return;
     }
-    const contents = JSON.stringify(storeState.store, undefined, 4);
-    void persistQueue
-        .add(async () => {
-            await writeFileAtomically({
-                path: userActivityPath,
-                contents,
-            });
-        })
-        .catch((error: unknown) => {
-            /** Best-effort: a lost write only costs sort order. */
-            log.warning(`Failed to save folder activity: ${extractErrorMessage(error)}`);
-        });
+    void writeActivity().catch((error: unknown) => {
+        /** Best-effort: a lost write only costs sort order. */
+        log.warning(`Failed to save folder activity: ${extractErrorMessage(error)}`);
+    });
 }
 
 function schedulePersist(): void {
@@ -448,6 +443,28 @@ export function forgetActivity({
         }),
     };
     persistStore();
+}
+
+export function touchRepo(path: string, user: Readonly<PublicUser>) {
+    recordActivity({
+        kind: ActivityKind.Repo,
+        path,
+        user,
+    });
+    forgetActivity({
+        kind: ActivityKind.Hidden,
+        path,
+        user,
+    });
+}
+
+export async function addRepo(path: string, user: Readonly<PublicUser>) {
+    const saved = await addSavedRepo(path);
+    touchRepo(saved.path, user);
+    if (storeState.loaded) {
+        await writeActivity();
+    }
+    return saved;
 }
 
 type SavedRepoPath = Readonly<SelectFrom<SavedRepo, {path: true}>>;

@@ -68,6 +68,7 @@ import {
     type PrInfo,
     type RepoSlug,
 } from './git.js';
+import {processPendingRepos} from './pending-repos.js';
 import {applyPluginPrStatusOverrides} from './plugin-folder-hooks.js';
 import {emptyPaneStatuses, getPaneStatusLookup} from './pty.js';
 import {findRequestUser} from './request-user.js';
@@ -1617,6 +1618,9 @@ async function prepareSweep() {
 }
 
 async function runSweep() {
+    await processPendingRepos(async () => (await getUserStore()).findOldestActiveAdmin()).catch(
+        logSweepFailure,
+    );
     const sweep = await prepareSweep();
     if (!sweep) {
         return;
