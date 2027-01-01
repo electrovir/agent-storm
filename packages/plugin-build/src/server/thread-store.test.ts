@@ -2959,6 +2959,86 @@ describe(createThreadStore.name, () => {
         });
     });
 
+    it("lists a repo's threads with archived ones included", async () => {
+        await withThreadDatabase(async (prismaClient) => {
+            const store = createThreadStore({
+                prismaClient,
+                findRequestUser() {
+                    return undefined;
+                },
+                emit() {},
+            });
+            const checkoutSidebar = await store.createSidebarThread({
+                id: 'sidebar-checkout' satisfies string as SidebarThreadId,
+                repoPath: testThread.repoPath,
+                cwd: testThread.repoPath,
+                title: 'Checkout',
+            });
+            const worktreeSidebar = await store.createSidebarThread({
+                id: 'sidebar-worktree' satisfies string as SidebarThreadId,
+                repoPath: testThread.repoPath,
+                cwd: '/repo-worktree',
+                title: 'Worktree',
+            });
+            await store.createSidebarThread({
+                id: 'sidebar-other-repo' satisfies string as SidebarThreadId,
+                repoPath: '/other-repo',
+                title: 'Other repo',
+            });
+            const checkoutChat = await store.createThread({
+                ...testThread,
+                id: 'chat-checkout' satisfies string as ChatThreadId,
+                sidebarThreadId: checkoutSidebar.id,
+                cwd: testThread.repoPath,
+            });
+            const worktreeChat = await store.createThread({
+                ...testThread,
+                id: 'chat-worktree' satisfies string as ChatThreadId,
+                sidebarThreadId: worktreeSidebar.id,
+                cwd: '/repo-worktree',
+            });
+            await store.archiveSidebarThread(worktreeSidebar.id);
+
+            const {sidebarThreads, threads} = await store.listRepoThreads(testThread.repoPath);
+            assert.deepEquals(
+                [
+                    ...sidebarThreads,
+                    ...threads,
+                ]
+                    .map(({id, cwd, deactivatedAt}) => {
+                        return {
+                            id,
+                            cwd,
+                            isArchived: !!deactivatedAt,
+                        };
+                    })
+                    .toSorted((first, second) => first.id.localeCompare(second.id)),
+                [
+                    {
+                        id: checkoutChat.id,
+                        cwd: testThread.repoPath,
+                        isArchived: false,
+                    },
+                    {
+                        id: worktreeChat.id,
+                        cwd: '/repo-worktree',
+                        isArchived: true,
+                    },
+                    {
+                        id: checkoutSidebar.id,
+                        cwd: testThread.repoPath,
+                        isArchived: false,
+                    },
+                    {
+                        id: worktreeSidebar.id,
+                        cwd: '/repo-worktree',
+                        isArchived: true,
+                    },
+                ],
+            );
+        });
+    });
+
     it('reads a sidebar thread through its latest chat, skipping closed tabs', async () => {
         await withThreadDatabase(async (prismaClient) => {
             const store = createThreadStore({

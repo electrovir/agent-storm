@@ -51,6 +51,7 @@ export const testReviewHost: PluginServerHost = {
     canCreateWorktree: throwUnmocked,
     createWorktree: throwUnmocked,
     deleteWorktree: throwUnmocked,
+    moveRepo: throwUnmocked,
     spawnPane: throwUnmocked,
     sendPaneText: throwUnmocked,
     isPaneRunningCommand: throwUnmocked,

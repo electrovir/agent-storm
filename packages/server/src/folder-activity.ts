@@ -467,6 +467,31 @@ export async function addRepo(path: string, user: Readonly<PublicUser>) {
     return saved;
 }
 
+/** Moves every account's stamps of `from` to `to`, replacing any `to` had. */
+export function moveActivity({from, to}: Readonly<{from: string; to: string}>): void {
+    function move(activity: Activity): Activity {
+        return mapEnumToObject(ActivityKind, (kind) => {
+            const timestamps = activity[kind];
+            const timestamp = timestamps[from];
+            return timestamp == undefined
+                ? timestamps
+                : {
+                      ...omitObjectKeys(timestamps, [
+                          from,
+                      ]),
+                      [to]: timestamp,
+                  };
+        });
+    }
+    storeState.store = {
+        unowned: move(storeState.store.unowned),
+        byUser: mapObjectValues(storeState.store.byUser, (userId, activity) => {
+            return move(activity);
+        }),
+    };
+    persistStore();
+}
+
 type SavedRepoPath = Readonly<SelectFrom<SavedRepo, {path: true}>>;
 
 const canonicalActivityPaths = new WeakMap<SavedRepoPath, string>();

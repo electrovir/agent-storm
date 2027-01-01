@@ -367,6 +367,13 @@ function createTestContext(
             });
             return Promise.resolve();
         },
+        moveRepo(request) {
+            requests.push({
+                call: 'moveRepo',
+                request,
+            });
+            return Promise.resolve();
+        },
         askQuestions(request) {
             requests.push({
                 call: 'askQuestions',

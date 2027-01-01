@@ -24,6 +24,7 @@ const pluginFolderHooks: {
         setWatchMode: [],
         isFolderBusy: [],
         archiveRepoThreads: [],
+        moveRepoThreads: [],
     },
 };
 
@@ -142,6 +143,15 @@ export async function archiveRepoThreads(repoPath: string) {
         throw new Error('The Build plugin must be running to hide a folder.');
     }
     await Promise.all(hooks.map(async (hook) => await hook.archiveRepoThreads?.(repoPath)));
+}
+
+/** Moves the repo's threads to `to` in every running plugin that has them. */
+export async function moveRepoThreads(params: Readonly<{from: string; to: string}>) {
+    await Promise.all(
+        pluginFolderHooks.byMethod.moveRepoThreads.map(
+            async (hook) => await hook.moveRepoThreads?.(params),
+        ),
+    );
 }
 
 /** Turns the folder's watch mode on or off through the first running plugin that has it. */

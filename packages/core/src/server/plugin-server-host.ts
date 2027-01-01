@@ -284,6 +284,11 @@ export type PluginServerHost = Readonly<{
      * included, and closes its panes. Its branch stays.
      */
     deleteWorktree(params: Readonly<{worktreePath: string}>): Promise<void>;
+    /**
+     * Puts `to` in the sidebar in `from`'s place, along with `from`'s threads, tabs, and settings.
+     * Files stay where they are, and `from`'s terminals close. Admins only.
+     */
+    moveRepo(params: Readonly<{from: string; to: string}>): Promise<void>;
     getCurrentBranch(folder: string): Promise<string | null>;
     getRepoSlug(folder: string): Promise<RepoSlug | null>;
     /**
@@ -359,6 +364,11 @@ export type PrStatusOverride = Readonly<{
 export type PluginFolderHooks = Readonly<{
     /** Stops and archives the requesting account's threads across the repo's worktrees. */
     archiveRepoThreads?: ((repoPath: string) => Promise<void>) | undefined;
+    /**
+     * Moves every account's threads in the repo to `to`, each one's AI restarting there after its
+     * turn. Throws, changing nothing, when a thread works in one of the repo's worktrees.
+     */
+    moveRepoThreads?: ((params: Readonly<{from: string; to: string}>) => Promise<void>) | undefined;
     /** Changes the PR status the app shows for a branch, such as to mark a review in progress. */
     overridePrStatus?:
         | ((

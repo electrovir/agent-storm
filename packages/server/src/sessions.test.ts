@@ -13,6 +13,7 @@ import {
     findOrCreateFirstSession,
     forgetFolderSessions,
     getFolderSessions,
+    moveFolderSessions,
     parseSessionStore,
     reconcileFolderSessions,
     removeFolderSession,
@@ -525,6 +526,39 @@ describe(forgetFolderSessions.name, () => {
              */
             assert.isLengthExactly(afterForget.shell, 1);
             assert.strictEquals(afterForget.shell[0].name, '');
+        });
+    });
+});
+
+describe(moveFolderSessions.name, () => {
+    it("gives the new folder the old folder's tabs", async () => {
+        await withTempFolder(async (from) => {
+            await withTempFolder(async (to) => {
+                await renameFolderSession({
+                    folder: from,
+                    kind: PaneKind.Shell,
+                    sessionId: (await getFolderSessions(from)).shell[0]?.id || '',
+                    name: 'moved',
+                });
+                await moveFolderSessions({
+                    from,
+                    to,
+                });
+                assert.deepEquals(
+                    {
+                        from: (await getFolderSessions(from)).shell.map(({name}) => name),
+                        to: (await getFolderSessions(to)).shell.map(({name}) => name),
+                    },
+                    {
+                        from: [
+                            '',
+                        ],
+                        to: [
+                            'moved',
+                        ],
+                    },
+                );
+            });
         });
     });
 });

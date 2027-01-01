@@ -32,6 +32,7 @@ const {
     loadSettings,
     loadUserSettings,
     migrateTerminalClickableLinks,
+    moveFolderSettings,
     parseSettings,
     patchUserSettings,
     saveUserSettings,
@@ -383,6 +384,76 @@ describe('account settings', () => {
                         postWorktreeCmd: 'npm ci',
                     },
                     fileHoldsAccountSetting: false,
+                },
+            );
+        });
+    });
+
+    it("moves a folder's settings in the file and in the account", async () => {
+        await withAdmin(async ({adminId}) => {
+            await saveUserSettings({
+                userId: adminId,
+                settings: {
+                    ...defaultSettings,
+                    folderPostWorktreeCmds: [
+                        {
+                            folder: '/old',
+                            postWorktreeCmd: 'make setup',
+                        },
+                        {
+                            folder: '/other',
+                            postWorktreeCmd: 'make deps',
+                        },
+                    ],
+                    sidebarFolderOrder: [
+                        '/other',
+                        '/old',
+                    ],
+                    accountPluginSettings: {
+                        'build:model-defaults': {
+                            folders: {
+                                '/old': {
+                                    model: 'a-model',
+                                },
+                            },
+                        },
+                    },
+                },
+            });
+            await moveFolderSettings({
+                from: '/old',
+                to: '/new',
+            });
+            assert.deepEquals(
+                selectFrom(await loadUserSettings(adminId), {
+                    folderPostWorktreeCmds: true,
+                    sidebarFolderOrder: true,
+                    accountPluginSettings: true,
+                }),
+                {
+                    folderPostWorktreeCmds: [
+                        {
+                            folder: '/new',
+                            postWorktreeCmd: 'make setup',
+                        },
+                        {
+                            folder: '/other',
+                            postWorktreeCmd: 'make deps',
+                        },
+                    ],
+                    sidebarFolderOrder: [
+                        '/other',
+                        '/new',
+                    ],
+                    accountPluginSettings: {
+                        'build:model-defaults': {
+                            folders: {
+                                '/new': {
+                                    model: 'a-model',
+                                },
+                            },
+                        },
+                    },
                 },
             );
         });

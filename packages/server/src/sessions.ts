@@ -438,6 +438,23 @@ export async function forgetFolderSessions(folderPath: string): Promise<void> {
     persistStore(updated);
 }
 
+/** Moves every account's tabs in folder `from` to folder `to`, replacing any `to` had. */
+export async function moveFolderSessions({from, to}: Readonly<{from: string; to: string}>) {
+    await loadStore();
+    const sessions = storeState.sessions[from];
+    if (!sessions) {
+        return;
+    }
+    const updated = {
+        ...omitObjectKeys(storeState.sessions, [
+            from,
+        ]),
+        [to]: sessions,
+    };
+    storeState.sessions = updated;
+    persistStore(updated);
+}
+
 /** Moves the request user's sessions in pane group `fromScope` into pane group `toScope`. */
 export async function moveFolderSessionScope({
     folder: folderPath,

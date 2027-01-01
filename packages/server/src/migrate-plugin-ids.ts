@@ -17,7 +17,7 @@ import {
     changeAppLayout,
     listUiLayoutOwners,
     readAppLayout,
-    renameFolderStateScopes,
+    renameFolderStates,
 } from './ui-layout.js';
 import {getUserStore} from './users-database.js';
 
@@ -223,9 +223,21 @@ async function migratePluginId(idRename: PluginIdRename) {
     function renameScope(scope: string) {
         return renamePluginId(scope, idRename);
     }
-    await renameFolderStateScopes(renameScope);
+    await renameFolderStates(({folder, scope}) => {
+        return {
+            folder,
+            scope: scope && renameScope(scope),
+        };
+    });
     await renameSessionScopes(renameScope);
-    await (await getUserStore()).renameAccessActivities(renameScope);
+    await (
+        await getUserStore()
+    ).renameAccess((access) => {
+        return {
+            ...access,
+            activities: access.activities?.map(renameScope),
+        };
+    });
 }
 
 /**

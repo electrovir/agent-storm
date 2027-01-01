@@ -15,6 +15,7 @@ import {
     typedObjectFromEntries,
     wrapInTry,
     type PartialWithUndefined,
+    type SelectFrom,
 } from '@augment-vir/common';
 import {hasErrorCode, readFileOrUndefined, writeFileAtomically} from 'agent-storm-util';
 import {createHash} from 'node:crypto';
@@ -518,23 +519,30 @@ export async function pruneFolderStates() {
 }
 
 /**
- * Moves each pane group's state to the scope `renameScope` returns for it, for a plugin whose id
- * changed.
+ * Moves each pane group's state, in every account's layout, to the folder and scope `rename`
+ * returns for it.
  */
-export async function renameFolderStateScopes(renameScope: (scope: string) => string) {
+export async function renameFolderStates(
+    rename: (
+        group: Readonly<
+            SelectFrom<typeof folderStateShape.runtimeType, {folder: true; scope: true}>
+        >,
+    ) => Readonly<SelectFrom<typeof folderStateShape.runtimeType, {folder: true; scope: true}>>,
+) {
     await changeUiLayout(async () => {
         await Promise.all(
             (await listFolderStatesDirs()).map(async (statesDir) => {
                 await Promise.all(
                     (await readFolderStates(statesDir)).map(async (state) => {
-                        const scope = state.scope && renameScope(state.scope);
-                        if (scope === state.scope) {
+                        const {folder, scope} = rename(state);
+                        if (folder === state.folder && scope === state.scope) {
                             return;
                         }
                         await writeFolderState({
                             statesDir,
                             state: {
                                 ...state,
+                                folder,
                                 scope,
                             },
                         });

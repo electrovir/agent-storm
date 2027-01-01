@@ -1313,6 +1313,50 @@ export function createThreadStore({
                 ...sidebarRows.map((row) => toOwnerAudience(toSidebarAudienceRow(row))),
             ];
         },
+        /** Every account's sidebar threads and chats in the repo, archived ones included. */
+        async listRepoThreads(repoPath: string) {
+            const [
+                sidebarThreads,
+                threads,
+            ] = await Promise.all([
+                prismaClient.sidebarThread.findMany({
+                    where: {
+                        repoPath,
+                    },
+                    select: {
+                        id: true,
+                        cwd: true,
+                        updatedAt: true,
+                        deactivatedAt: true,
+                    },
+                }),
+                prismaClient.thread.findMany({
+                    where: {
+                        repoPath,
+                    },
+                    select: {
+                        id: true,
+                        cwd: true,
+                        updatedAt: true,
+                        deactivatedAt: true,
+                    },
+                }),
+            ]);
+            return {
+                sidebarThreads: sidebarThreads.map((sidebarThread) => {
+                    return {
+                        ...sidebarThread,
+                        id: sidebarThread.id satisfies string as SidebarThreadId,
+                    };
+                }),
+                threads: threads.map((thread) => {
+                    return {
+                        ...thread,
+                        id: thread.id satisfies string as ChatThreadId,
+                    };
+                }),
+            };
+        },
         /** A repo's active sidebar threads, and its active chats outside any of them. */
         async listActiveRepoThreads(repoPath: string) {
             const [

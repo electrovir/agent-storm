@@ -45,6 +45,7 @@ import {
     listenToGitInfoChanges,
     removeWorktree,
 } from './git.js';
+import {moveRepo} from './move-repo.js';
 import {rescindNotifications, sendNotification} from './notifications.js';
 import {listenToFirstAdmin} from './ownerless-records.js';
 import {
@@ -186,6 +187,7 @@ export const pluginServerHost = {
     listenToFirstAdmin,
     serveSandboxedPage,
     canCreateWorktree,
+    moveRepo,
     async createWorktree({folder, name, scope}) {
         const normalizedFolder = normalizePath(folder);
         /** Checking out the new worktree runs the repo's hooks and filters. */

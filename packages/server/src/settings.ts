@@ -389,14 +389,26 @@ const legacyAccountPluginSettingKeys = [
     'build:auth-defaults',
 ];
 
-async function loadAccountSettings(userId: PublicUser['id']) {
-    const savedSettings = await (await getUserStore()).readAccountSettings(userId);
+function parseAccountSettings({
+    userId,
+    savedSettings,
+}: Readonly<{
+    userId: PublicUser['id'];
+    savedSettings: Readonly<UnknownObject>;
+}>) {
     const settings = withSettingsDefaults({
         defaults: accountSettingsDefaults,
         saved: savedSettings,
     });
     assertValidShape(settings, accountSettingsShape, {}, `Account ${userId} has invalid settings.`);
     return settings;
+}
+
+async function loadAccountSettings(userId: PublicUser['id']) {
+    return parseAccountSettings({
+        userId,
+        savedSettings: await (await getUserStore()).readAccountSettings(userId),
+    });
 }
 
 const accountSettingsWrites: {
@@ -508,6 +520,84 @@ export async function patchUserSettings({
         },
     });
     return await loadUserSettings(userId);
+}
+
+/**
+ * Moves what the settings file and every account keep for folder `from` to folder `to`: its folder
+ * entries, its place in the sidebar's folder order and groups, and its key in each plugin setting's
+ * `folders` record.
+ */
+export async function moveFolderSettings({from, to}: Readonly<{from: string; to: string}>) {
+    function moveFolder(folder: string) {
+        return folder === from ? to : folder;
+    }
+    function moveEntries<Entry extends Readonly<{folder: string}>>(entries: ReadonlyArray<Entry>) {
+        return entries.map((entry) => {
+            return {
+                ...entry,
+                folder: moveFolder(entry.folder),
+            };
+        });
+    }
+    function movePluginSettings(
+        pluginSettings: Readonly<Record<string, UnknownObject>> | undefined,
+    ) {
+        return (
+            pluginSettings &&
+            mapObjectValues(pluginSettings, (pluginSettingKey, value) => {
+                if (
+                    !checkValidShape(value.folders, unknownObjectShape) ||
+                    !(from in value.folders)
+                ) {
+                    return value;
+                }
+                return {
+                    ...value,
+                    folders: {
+                        ...omitObjectKeys(value.folders, [
+                            from,
+                        ]),
+                        [to]: value.folders[from],
+                    },
+                };
+            })
+        );
+    }
+    await updateSettings((settings) => {
+        return {
+            ...settings,
+            folderPostWorktreeCmds: moveEntries(settings.folderPostWorktreeCmds),
+            folderReviewSkills: moveEntries(settings.folderReviewSkills),
+            folderNotifications:
+                settings.folderNotifications && moveEntries(settings.folderNotifications),
+            pluginSettings: movePluginSettings(settings.pluginSettings),
+        };
+    });
+    const users = await (await getUserStore()).listActiveUsers();
+    await Promise.all(
+        users.map(async (user) => {
+            await updateAccountSettings({
+                userId: user.id,
+                update(savedSettings) {
+                    const settings = parseAccountSettings({
+                        userId: user.id,
+                        savedSettings,
+                    });
+                    return {
+                        ...settings,
+                        sidebarFolderOrder: settings.sidebarFolderOrder?.map(moveFolder),
+                        sidebarFolderGroups: settings.sidebarFolderGroups?.map((group) => {
+                            return {
+                                ...group,
+                                folders: group.folders.map(moveFolder),
+                            };
+                        }),
+                        accountPluginSettings: movePluginSettings(settings.accountPluginSettings),
+                    };
+                },
+            });
+        }),
+    );
 }
 
 /**

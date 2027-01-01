@@ -1,4 +1,10 @@
-import {userAccessShape, UserRole, type PublicUser, type UserSettings} from '@agent-storm/common';
+import {
+    userAccessShape,
+    UserRole,
+    type PublicUser,
+    type UserAccess,
+    type UserSettings,
+} from '@agent-storm/common';
 import {Prisma, PrismaClient} from '@agent-storm/common/src/generated/client.js';
 import {assertWrap, check} from '@augment-vir/assert';
 import {
@@ -493,11 +499,8 @@ export function createUserStore(database: Readonly<PrismaClient>) {
                 }),
             );
         },
-        /**
-         * Renames the activities restricted members are limited to as `renameActivity` returns
-         * them, for a plugin whose id changed.
-         */
-        async renameAccessActivities(renameActivity: (activityId: string) => string) {
+        /** Changes each restricted member's access to what `rename` returns for it. */
+        async renameAccess(rename: (access: Readonly<UserAccess>) => UserAccess) {
             const users = await database.user.findMany({
                 where: {
                     access: {
@@ -514,8 +517,8 @@ export function createUserStore(database: Readonly<PrismaClient>) {
                     assertWrap.isDefined(user.access),
                     userAccessShape,
                 );
-                const activities = access.activities?.map(renameActivity);
-                if (check.deepEquals(activities, access.activities)) {
+                const renamed = rename(access);
+                if (check.deepEquals(renamed, access)) {
                     return;
                 }
                 await database.user.update({
@@ -523,10 +526,7 @@ export function createUserStore(database: Readonly<PrismaClient>) {
                         id: user.id,
                     },
                     data: {
-                        access: JSON.stringify({
-                            ...access,
-                            activities,
-                        }),
+                        access: JSON.stringify(renamed),
                     },
                     select: {
                         id: true,

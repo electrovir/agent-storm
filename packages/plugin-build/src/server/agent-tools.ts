@@ -43,6 +43,7 @@ export type AgentToolContext = Readonly<{
     listFolders: PluginServerHost['listFolders'];
     canCreateWorktree: PluginServerHost['canCreateWorktree'];
     setWatchMode: PluginServerHost['setWatchMode'];
+    moveRepo: PluginServerHost['moveRepo'];
     /**
      * The name of the saved auth method the thread's provider logs in with now, which is its plan
      * login's fallback while that plan is spent. Empty when it logs in without a saved one. Never
@@ -943,6 +944,36 @@ export const agentTools: ReadonlyArray<AgentTool> = [
                 );
             }
             await context.setWatchMode(input);
+            return {
+                ok: true,
+            };
+        },
+    }),
+    defineAgentTool({
+        name: 'move_folder',
+        description:
+            "Puts another folder in the place of one in Agent Storm's sidebar, taking along its threads, their AI Chat tabs and conversations, its terminal tabs, and its settings. No files move. The folder's open terminals close, and each thread's AI restarts in the new folder after its current turn. Refuses a folder with worktrees. Admins only.",
+        isReadOnly: false,
+        inputSchema: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+                from: {
+                    type: 'string',
+                    description: 'A folder from list_folders that has no parentRepoPath.',
+                },
+                to: {
+                    type: 'string',
+                    description: "An existing directory that isn't in the sidebar yet.",
+                },
+            },
+            required: [
+                'from',
+                'to',
+            ],
+        },
+        async run({input, context}) {
+            await context.moveRepo(input);
             return {
                 ok: true,
             };

@@ -5082,6 +5082,7 @@ export default definePluginServer({
                 loadFolderSettings: host.loadFolderSettings,
                 canCreateWorktree: host.canCreateWorktree,
                 setWatchMode: host.setWatchMode,
+                moveRepo: host.moveRepo,
                 async findAuthMethodName(thread) {
                     return (await resolveAuthMethod(thread))?.name || '';
                 },
@@ -5646,6 +5647,43 @@ export default definePluginServer({
             calls,
             exports: pluginExports,
             folderHooks: {
+                async moveRepoThreads({from, to}) {
+                    const {sidebarThreads, threads} = await store.listRepoThreads(from);
+                    if (
+                        [
+                            ...sidebarThreads,
+                            ...threads,
+                        ].some(({cwd, deactivatedAt}) => !deactivatedAt && cwd !== from)
+                    ) {
+                        throw new Error(
+                            `${from} has threads in its worktrees, which can't move without their files.`,
+                        );
+                    }
+                    /**
+                     * Passing `updatedAt` keeps Prisma's `@updatedAt` from counting the move as
+                     * activity. An archived thread can still point at a worktree, which keeps its
+                     * path.
+                     */
+                    await awaitedForEach(sidebarThreads, async ({id, cwd, updatedAt}) => {
+                        await store.updateSidebarThread(id, {
+                            repoPath: to,
+                            cwd: cwd === from ? to : cwd,
+                            updatedAt,
+                        });
+                    });
+                    await awaitedForEach(threads, async ({id, cwd, updatedAt}) => {
+                        await store.updateThread(id, {
+                            repoPath: to,
+                            cwd: cwd === from ? to : cwd,
+                            updatedAt,
+                        });
+                    });
+                    await awaitedForEach(threads, async ({id, deactivatedAt}) => {
+                        if (!deactivatedAt) {
+                            await stopSessionAfterTurn(id);
+                        }
+                    });
+                },
                 async archiveRepoThreads(repoPath) {
                     const {sidebarThreads, standaloneThreads} =
                         await store.listActiveRepoThreads(repoPath);
