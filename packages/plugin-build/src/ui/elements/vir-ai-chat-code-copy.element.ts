@@ -1,4 +1,4 @@
-import {defineAppElement} from '@agent-storm/core/frontend';
+import {defineAppElement, isDebugLogEnabled, logDebug} from '@agent-storm/core/frontend';
 import {wait} from '@augment-vir/common';
 import {css, html, listen} from 'element-vir';
 import {
@@ -41,6 +41,40 @@ export const VirAiChatCodeCopy = defineAppElement()({
                 icon: state.isCopied ? copiedIcon : copyIcon,
             })}
                 ${tooltip('Copy the full code block.')}
+                ${listen('mouseenter', async () => {
+                    const codeBlock = host.closest('.chat-markdown-codeblock');
+                    const pre = codeBlock?.querySelector('pre');
+                    if (!isDebugLogEnabled() || !codeBlock || !pre) {
+                        return;
+                    }
+                    function measure(reason: string) {
+                        logDebug('code-copy-scrollbar', {
+                            reason,
+                            preOffsetHeight: pre?.offsetHeight,
+                            preClientHeight: pre?.clientHeight,
+                            preScrollWidth: pre?.scrollWidth,
+                            preClientWidth: pre?.clientWidth,
+                            blockWidth: codeBlock?.getBoundingClientRect().width,
+                            hostTop: host.getBoundingClientRect().top,
+                            preOverflowX: pre ? getComputedStyle(pre).overflowX : undefined,
+                        });
+                    }
+                    measure('enter');
+                    const observer = new ResizeObserver(() => measure('resize'));
+                    observer.observe(pre);
+                    observer.observe(codeBlock);
+                    await wait({
+                        seconds: 3,
+                    });
+                    measure('end');
+                    observer.disconnect();
+                })}
+                ${listen('pointerdown', () => {
+                    logDebug('code-copy-scrollbar', {
+                        reason: 'pointerdown',
+                        hostTop: host.getBoundingClientRect().top,
+                    });
+                })}
                 ${listen('click', async () => {
                     await navigator.clipboard.writeText(
                         host.closest('.chat-markdown-codeblock')?.querySelector('pre')
