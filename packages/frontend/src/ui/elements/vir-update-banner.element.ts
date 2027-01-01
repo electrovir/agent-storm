@@ -6,6 +6,7 @@ import {
 } from '@agent-storm/common';
 import {
     defineAppElement,
+    defineSetting,
     fetchApi,
     isAdminLoggedIn,
     ScreenSize,
@@ -41,6 +42,21 @@ async function waitForUpdateStatus({
 }
 
 /**
+ * The failed version whose banner was dismissed. Every mounted banner subscribes, since each
+ * activity's sidebar has its own.
+ */
+const dismissedFailedVersion = defineSetting<string | undefined>({
+    key: 'agent-storm:dismissed-failed-update-version',
+    defaultValue: undefined,
+    parse(raw) {
+        return raw || undefined;
+    },
+    serialize(value) {
+        return value || undefined;
+    },
+});
+
+/**
  * Offers the newest Agent Storm release when one is out, installing it and switching to it in
  * place. Renders nothing while up to date or while the update status is unknown.
  */
@@ -59,7 +75,22 @@ export const VirUpdateBanner = defineAppElement<{
             /** Set from clicking the banner until the page reloads into the new version. */
             isUpdating: false,
             error: undefined as string | undefined,
+            /** A newer failed version still shows its banner. */
+            dismissedFailedVersion: dismissedFailedVersion.read(),
+            removeDismissedListener: undefined as (() => void) | undefined,
         };
+    },
+    init({updateState}) {
+        updateState({
+            removeDismissedListener: dismissedFailedVersion.subscribe((version) => {
+                updateState({
+                    dismissedFailedVersion: version,
+                });
+            }),
+        });
+    },
+    cleanup({state}) {
+        state.removeDismissedListener?.();
     },
     hostClasses: {
         'vir-update-banner-mobile'({inputs}) {
@@ -106,6 +137,26 @@ export const VirUpdateBanner = defineAppElement<{
                 &:disabled {
                     cursor: default;
                 }
+            }
+
+            .failed-update-banner {
+                position: relative;
+                padding-inline: 20px;
+            }
+
+            .dismiss-button {
+                position: absolute;
+                top: 50%;
+                right: 2px;
+                transform: translateY(-50%);
+                padding: 0 4px;
+                border: none;
+                background: none;
+                color: inherit;
+                font: inherit;
+                font-size: 14px;
+                line-height: 1;
+                cursor: pointer;
             }
 
             .switch-button {
@@ -225,15 +276,28 @@ export const VirUpdateBanner = defineAppElement<{
                 </div>
             `;
         } else if (updateStatus.failedVersion === latestVersion) {
+            if (state.dismissedFailedVersion === latestVersion) {
+                return nothing;
+            }
             return html`
                 <div
-                    class="update-banner"
+                    class="update-banner failed-update-banner"
                     ${tooltip(
                         'It failed to install or to start, so this version kept running.',
                         sidebarTooltipOptions,
                     )}
                 >
                     update to ${latestVersion} failed
+                    <button
+                        class="dismiss-button"
+                        title="Dismiss"
+                        aria-label="Dismiss"
+                        ${listen('click', () => {
+                            dismissedFailedVersion.write(latestVersion);
+                        })}
+                    >
+                        ×
+                    </button>
                 </div>
             `;
         } else if (updateStatus.preparedVersion === latestVersion) {
