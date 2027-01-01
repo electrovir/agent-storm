@@ -192,30 +192,11 @@ function renderDiff(
             `,
         })}
             ${listen(VirDiffFileHeader.events.openFile, (event) => {
-                const filesPane = params.context.panes.find((pane) => pane.id === filesPaneId);
                 /** A tab whose pane isn't loaded stays in the saved layout as a broken tab. */
-                if (!filesPane) {
+                if (!params.context.panes.some((pane) => pane.id === filesPaneId)) {
                     return;
                 }
                 const filesTabId = findShownTabIdOfKind(params.layout, filesPaneId);
-                const filesTabState =
-                    filesTabId &&
-                    resolveTabState({
-                        tabStateShape: filesTabStateShape,
-                        tabState: params.layout.tabs[filesTabId]?.state,
-                    });
-                if (
-                    filesTabId &&
-                    filesTabState &&
-                    filesTabState.openPath !== event.detail &&
-                    filesPane.confirmClose?.({
-                        tabId: filesTabId,
-                        tabState: filesTabState,
-                        context: params.context,
-                    }) === false
-                ) {
-                    return;
-                }
                 params.writeLayout((current) => {
                     return showFileInFilesTab(current, {
                         path: event.detail,

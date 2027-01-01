@@ -1,133 +1,52 @@
-import {
-    splitFilePath,
-    toAncestorPaths,
-    ViewerFileType,
-    type FilesTabState,
-} from '@agent-storm/common';
+import {splitFilePath, toAncestorPaths, type FilesTabState} from '@agent-storm/common';
 import {
     defineAppElement,
     isDarkMode,
     listenToDarkMode,
     VirSidebarLayout,
 } from '@agent-storm/core/frontend';
-import {
-    buildMarkdownDocument,
-    viewerFrameSandboxes,
-} from '@agent-storm/plugin-build/src/util/viewer-document.js';
-import {
-    extractErrorMessage,
-    extractExtension,
-    getOrSetFromMap,
-    removeDuplicates,
-} from '@augment-vir/common';
+import {toFileIconUrl} from '@agent-storm/plugin-diff/src/util/file-icon.js';
+import {extractErrorMessage, getOrSetFromMap, removeDuplicates} from '@augment-vir/common';
 import {convertDuration} from 'date-vir';
-import {css, defineElementEvent, html, listen, nothing, type HtmlInterpolation} from 'element-vir';
+import {css, defineElementEvent, html, listen, nothing, repeat} from 'element-vir';
 import {
     createSizedIcon,
-    LucideCodeIcon,
-    LucideEyeIcon,
     LucidePanelLeftIcon,
-    LucideSaveIcon,
-    LucideTextWrapIcon,
+    LucideXIcon,
     tooltip,
     ViraButton,
     ViraColorVariant,
     ViraEmphasis,
+    ViraIcon,
     ViraSize,
     viraThemeByKeys,
 } from 'vira';
+import {type FileTree} from '../../files-api.js';
 import {
-    FileContentKind,
-    FileReadStatus,
-    FileWriteStatus,
-    type FileContents,
-    type FileTree,
-} from '../../files-api.js';
+    closeFileTab,
+    isAtOrInside,
+    movePath,
+    openFileTab,
+    resolveFileTabs,
+} from '../../util/file-tabs.js';
 import {toVisibleFolderPaths} from '../../util/file-tree-rows.js';
 import {filesClient} from '../../util/files-client.js';
 import {filesTreeWidth} from '../../util/files-memory.js';
 import {confirmDiscard, unsavedPathsByTabId} from '../../util/unsaved-tabs.js';
-import {VirFilesEditor, type EditorDocument} from './vir-files-editor.element.js';
+import {VirFilesDocument} from './vir-files-document.element.js';
 import {VirFilesTree} from './vir-files-tree.element.js';
 
 const treeToggleIcon = createSizedIcon(LucidePanelLeftIcon, 14);
-const previewIcon = createSizedIcon(LucideEyeIcon, 14);
-const sourceIcon = createSizedIcon(LucideCodeIcon, 14);
-const softWrapIcon = createSizedIcon(LucideTextWrapIcon, 14);
-const saveIcon = createSizedIcon(LucideSaveIcon, 14);
+const closeIcon = createSizedIcon(LucideXIcon, 14);
 const visibleFolderKeysByExpansion = new WeakMap<ReadonlyArray<string>, string>();
-
-enum PreviewKind {
-    Markdown = 'markdown',
-    Html = 'html',
-    Svg = 'svg',
-}
-
-const previewKindsByExtension: Readonly<Record<string, PreviewKind>> = {
-    '.htm': PreviewKind.Html,
-    '.html': PreviewKind.Html,
-    '.markdown': PreviewKind.Markdown,
-    '.md': PreviewKind.Markdown,
-    '.svg': PreviewKind.Svg,
-};
-
-const previewRenderers: Readonly<Record<PreviewKind, (text: string) => HtmlInterpolation>> = {
-    [PreviewKind.Markdown](text) {
-        return html`
-            <iframe
-                class="preview-frame"
-                sandbox=${viewerFrameSandboxes[ViewerFileType.Markdown]}
-                srcdoc=${buildMarkdownDocument(text)}
-            ></iframe>
-        `;
-    },
-    [PreviewKind.Html](text) {
-        return html`
-            <iframe
-                class="preview-frame"
-                sandbox=${viewerFrameSandboxes[ViewerFileType.Html]}
-                srcdoc=${text}
-            ></iframe>
-        `;
-    },
-    [PreviewKind.Svg](text) {
-        return html`
-            <div class="image-frame">
-                <img src=${`data:image/svg+xml;charset=utf-8,${encodeURIComponent(text)}`} alt="" />
-            </div>
-        `;
-    },
-};
-
-const statusMessages: Readonly<Record<FileReadStatus, string>> = {
-    [FileReadStatus.Loaded]: '',
-    [FileReadStatus.Unchanged]: '',
-    [FileReadStatus.NotFound]: 'This file no longer exists.',
-    [FileReadStatus.NotAFile]: 'This path is not a file.',
-    [FileReadStatus.Binary]: "This file isn't text or an image, so there's nothing to show.",
-    [FileReadStatus.TooLarge]: 'This file is too large to open.',
-};
-
-function isEditable(contents: Readonly<FileContents> | undefined): contents is FileContents {
-    return contents?.status === FileReadStatus.Loaded && contents.kind === FileContentKind.Text;
-}
-
-function isSaveShortcut(event: Readonly<KeyboardEvent>) {
-    return (
-        (event.metaKey || event.ctrlKey) &&
-        !event.shiftKey &&
-        !event.altKey &&
-        event.key.toLowerCase() === 's'
-    );
-}
 
 type FilesHost = InstanceType<typeof VirPaneFiles>;
 type FilesUpdateState = (newState: Partial<FilesHost['instanceState']>) => void;
 
 /**
- * A folder's file tree beside an editor for the picked file. While shown, it polls for changes on
- * disk. An unedited file follows those changes, and an edited one asks whether to reload or
- * overwrite.
+ * A folder's file tree beside tabs of the files picked in it, like VS Code's editor: a file opens
+ * in the preview tab until it is edited or double-clicked. While shown, it polls the tree for
+ * changes on disk.
  */
 export const VirPaneFiles = defineAppElement<{
     folder: string;
@@ -147,24 +66,8 @@ export const VirPaneFiles = defineAppElement<{
             /** The folder and visible folders the tree was last read for. */
             treeRequestKey: '',
             pendingTreeRead: undefined as object | undefined,
-            /** The open file and the folder it is in, which `file` and `fileProblem` belong to. */
-            fileTarget: undefined as
-                | Readonly<{
-                      folder: string;
-                      path: string;
-                  }>
-                | undefined,
-            /** The file as last read from or saved to disk. */
-            file: undefined as FileContents | undefined,
-            fileProblem: undefined as string | undefined,
-            pendingFileRead: undefined as object | undefined,
-            /** What the editor holds, which differs from `file.text` while there are unsaved edits. */
-            editorText: '',
-            editorDocument: undefined as EditorDocument | undefined,
-            /** A newer copy on disk that the unsaved edits were not made against. */
-            conflict: undefined as FileContents | undefined,
-            isSaving: false,
-            saveProblem: undefined as string | undefined,
+            /** Open files whose tab last reported unsaved edits. */
+            dirtyPaths: [] as ReadonlyArray<string>,
             /** On mobile the tree takes the whole pane, so it is shown instead of the file. */
             isMobileTreeShown: false,
             isDark: isDarkMode(),
@@ -185,25 +88,15 @@ export const VirPaneFiles = defineAppElement<{
                         !host.instanceInputs.isShown ||
                         document.hidden ||
                         /** The `display: contents` host has no box, so it never counts as visible. */
-                        !host.shadowRoot.querySelector('.files')?.checkVisibility()
+                        !host.shadowRoot.querySelector('.files')?.checkVisibility() ||
+                        host.instanceState.pendingTreeRead
                     ) {
                         return;
                     }
-                    await Promise.all([
-                        host.instanceState.pendingTreeRead
-                            ? undefined
-                            : refreshTree({
-                                  host,
-                                  updateState,
-                              }),
-                        host.instanceState.isSaving || host.instanceState.pendingFileRead
-                            ? undefined
-                            : refreshFile({
-                                  host,
-                                  updateState,
-                                  isForced: false,
-                              }),
-                    ]);
+                    await refreshTree({
+                        host,
+                        updateState,
+                    });
                 },
                 convertDuration(
                     {
@@ -218,14 +111,13 @@ export const VirPaneFiles = defineAppElement<{
     },
     cleanup({state, updateState, host}) {
         state.stopThemeListener?.();
-        /** A remount starts with the file as saved, so the edits are gone either way. */
+        /** A remount starts each file as saved, so the edits are gone either way. */
         unsavedPathsByTabId.delete(host.instanceInputs.tabId);
         clearInterval(state.pollHandle);
-        /** A remount starts both reads again rather than trusting a target they may have left. */
+        /** A remount reads the tree again rather than trusting a read it may have left. */
         updateState({
             treeRequestKey: '',
             pendingTreeRead: undefined,
-            pendingFileRead: undefined,
             pollHandle: undefined,
         });
     },
@@ -265,103 +157,127 @@ export const VirPaneFiles = defineAppElement<{
             flex-grow: 1;
         }
 
-        .toolbar {
+        .strip {
+            display: flex;
+            flex-shrink: 0;
+            align-items: stretch;
+            gap: 4px;
+            min-height: 32px;
+            padding-left: 6px;
+            border-bottom: 1px solid
+                ${viraThemeByKeys.grey['behind-bg'].decoration.background.value};
+
+            & > ${ViraButton} {
+                align-self: center;
+            }
+        }
+
+        .file-tabs {
+            display: flex;
+            flex-grow: 1;
+            min-width: 0;
+            overflow-x: auto;
+            scrollbar-width: none;
+        }
+
+        .file-tab {
             display: flex;
             flex-shrink: 0;
             align-items: center;
-            gap: 4px;
-            min-height: 26px;
-            padding: 4px 6px;
-            border-bottom: 1px solid
-                ${viraThemeByKeys.grey['behind-bg'].decoration.background.value};
-        }
-
-        .breadcrumbs {
-            display: flex;
-            flex-grow: 1;
-            align-items: center;
-            min-width: 0;
-            overflow: hidden;
+            gap: 6px;
+            padding: 0 4px 0 10px;
+            border-left: 1px solid ${viraThemeByKeys.grey['behind-bg'].decoration.background.value};
+            cursor: pointer;
             font-size: 12px;
             white-space: nowrap;
+            user-select: none;
             color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
+
+            &:last-child {
+                border-right: 1px solid
+                    ${viraThemeByKeys.grey['behind-bg'].decoration.background.value};
+            }
+
+            &:hover {
+                background-color: ${viraThemeByKeys.grey['behind-bg'].invisible.background.value};
+            }
+
+            &[data-active] {
+                color: ${viraThemeByKeys.grey.foreground.body.foreground.value};
+                box-shadow: inset 0 -2px 0 ${viraThemeByKeys.blue.foreground.body.foreground.value};
+            }
+
+            &[data-preview] .file-tab-name {
+                font-style: italic;
+            }
+
+            & .file-icon {
+                flex-shrink: 0;
+                width: 16px;
+                height: 16px;
+            }
         }
 
-        .crumb {
-            flex-shrink: 1;
-            min-width: 0;
-            padding: 2px 3px;
-            overflow: hidden;
-            text-overflow: ellipsis;
+        .file-tab-close {
+            display: flex;
+            flex-shrink: 0;
+            align-items: center;
+            justify-content: center;
+            width: 20px;
+            height: 20px;
+            padding: 0;
             appearance: none;
             border: none;
             border-radius: 3px;
             background: none;
             cursor: pointer;
-            font: inherit;
             color: inherit;
 
             &:hover {
-                background-color: ${viraThemeByKeys.grey['behind-bg'].invisible.background.value};
+                background-color: ${viraThemeByKeys.grey['behind-bg'].decoration.background.value};
+            }
+
+            & ${ViraIcon} {
+                visibility: hidden;
             }
         }
 
-        .crumb-file {
-            flex-shrink: 0;
-            padding: 2px 3px;
-            color: ${viraThemeByKeys.grey.foreground.body.foreground.value};
+        .file-tab:hover
+            .file-tab-close
+            ${ViraIcon},
+            .file-tab[data-active]
+            .file-tab-close
+            ${ViraIcon} {
+            visibility: visible;
         }
 
-        .dirty-mark {
-            flex-shrink: 0;
-            color: ${viraThemeByKeys.grey.foreground.body.foreground.value};
+        .dirty-dot {
+            display: none;
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background-color: currentColor;
         }
 
-        .banner {
-            display: flex;
-            flex-shrink: 0;
-            flex-wrap: wrap;
-            align-items: center;
-            gap: 8px;
-            padding: 6px 8px;
-            font-size: 12px;
-            background-color: ${viraThemeByKeys.yellow['behind-bg'].decoration.background.value};
+        /** Like VS Code, an unsaved file's close button is a dot until the pointer is on it. */
+        .file-tab[data-dirty] .file-tab-close:not(:hover) {
+            & ${ViraIcon} {
+                display: none;
+            }
 
-            & span {
-                flex-grow: 1;
+            & .dirty-dot {
+                display: block;
             }
         }
 
-        .error-banner {
-            flex-shrink: 0;
-            padding: 6px 8px;
-            font-size: 12px;
-            color: ${viraThemeByKeys.red.foreground.body.foreground.value};
-        }
-
-        ${VirFilesEditor} {
-            flex-grow: 1;
-        }
-
-        .preview-frame {
-            flex-grow: 1;
-            border: none;
-            background: white;
-        }
-
-        .image-frame {
+        .documents {
             display: flex;
+            flex-direction: column;
             flex-grow: 1;
-            align-items: center;
-            justify-content: center;
             min-height: 0;
-            padding: 12px;
-            overflow: auto;
 
-            & img {
-                max-width: 100%;
-                max-height: 100%;
-                object-fit: contain;
+            &[hidden] {
+                display: none;
             }
         }
 
@@ -377,7 +293,8 @@ export const VirPaneFiles = defineAppElement<{
         }
     `,
     render({inputs, state, updateState, dispatch, events, host}) {
-        const openPath = inputs.tabState.openPath;
+        const tabs = resolveFileTabs(inputs.tabState);
+        const openPath = tabs.openPath;
         const visibleFolderKey = getOrSetFromMap(
             visibleFolderKeysByExpansion,
             inputs.tabState.expandedPaths,
@@ -400,38 +317,13 @@ export const VirPaneFiles = defineAppElement<{
                 updateState,
             });
         }
-        if (state.fileTarget?.folder !== inputs.folder || state.fileTarget.path !== openPath) {
-            updateState({
-                fileTarget: {
-                    folder: inputs.folder,
-                    path: openPath,
-                },
-                file: undefined,
-                fileProblem: undefined,
-                editorText: '',
-                editorDocument: undefined,
-                conflict: undefined,
-                saveProblem: undefined,
-            });
-            if (openPath) {
-                void refreshFile({
-                    host,
-                    updateState,
-                    isForced: true,
-                });
-            }
-        }
 
-        const file = state.file;
-        const isDirty = isEditable(file) && state.editorText !== file.text;
-        if (isDirty) {
-            unsavedPathsByTabId.set(inputs.tabId, openPath);
+        const unsavedPaths = tabs.tabPaths.filter((path) => state.dirtyPaths.includes(path));
+        if (unsavedPaths.length) {
+            unsavedPathsByTabId.set(inputs.tabId, unsavedPaths);
         } else {
             unsavedPathsByTabId.delete(inputs.tabId);
         }
-        const previewKind =
-            previewKindsByExtension[extractExtension(openPath).extension.toLowerCase()];
-        const isPreviewShown = !!previewKind && inputs.tabState.isPreviewShown;
         const isTreeShown = inputs.isMobile
             ? !openPath || state.isMobileTreeShown
             : !inputs.tabState.isTreeHidden;
@@ -444,15 +336,16 @@ export const VirPaneFiles = defineAppElement<{
             );
         }
 
-        function openFile(path: string) {
-            if (path !== openPath && isDirty && !confirmDiscard(openPath)) {
-                return;
-            }
+        function showFile(path: string, isPinned: boolean) {
             updateState({
                 isMobileTreeShown: false,
             });
             changeTabState({
-                openPath: path,
+                ...openFileTab({
+                    tabs,
+                    path,
+                    isPinned,
+                }),
                 expandedPaths: removeDuplicates([
                     ...inputs.tabState.expandedPaths,
                     ...toAncestorPaths(path),
@@ -460,295 +353,138 @@ export const VirPaneFiles = defineAppElement<{
             });
         }
 
-        async function save(isOverwrite: boolean) {
-            if (!isEditable(file) || state.isSaving || (!isDirty && !isOverwrite)) {
+        function closeTab(path: string) {
+            if (unsavedPaths.includes(path) && !confirmDiscard([path])) {
+                return;
+            }
+            updateState({
+                dirtyPaths: state.dirtyPaths.filter((dirtyPath) => dirtyPath !== path),
+            });
+            changeTabState(
+                closeFileTab({
+                    tabs,
+                    path,
+                }),
+            );
+        }
+
+        async function renamePath({path, name}: Readonly<{path: string; name: string}>) {
+            const movedUnsavedPaths = unsavedPaths.filter((unsavedPath) => {
+                return isAtOrInside({
+                    path: unsavedPath,
+                    parentPath: path,
+                });
+            });
+            /** Each file's edits live in an element for its path, which the rename replaces. */
+            if (movedUnsavedPaths.length && !confirmDiscard(movedUnsavedPaths)) {
                 return;
             }
             const {folder} = inputs;
-            const text = state.editorText;
-            updateState({
-                isSaving: true,
-                /** A poll started before the save can still return the old disk text after it. */
-                pendingFileRead: undefined,
-                saveProblem: undefined,
-            });
             try {
-                const result = await filesClient.call('writeFile', {
+                const renamed = await filesClient.call('renamePath', {
                     folder,
-                    path: openPath,
-                    text,
-                    knownModifiedAtMs: file.modifiedAtMs,
-                    isOverwrite,
+                    path,
+                    name,
                 });
-                if (
-                    !isSameTarget(host, {
-                        folder,
-                        path: openPath,
-                    })
-                ) {
+                if (host.instanceInputs.folder !== folder) {
                     return;
                 }
-                if (result.status === FileWriteStatus.Saved) {
-                    updateState({
-                        file: {
-                            ...file,
-                            text,
-                            modifiedAtMs: result.modifiedAtMs,
-                        },
-                        conflict: undefined,
+                function move(oldPath: string) {
+                    return movePath({
+                        path: oldPath,
+                        fromPath: path,
+                        toPath: renamed.path,
                     });
-                } else {
-                    const disk = await filesClient.call('readFile', {
-                        folder,
-                        path: openPath,
-                        knownModifiedAtMs: 0,
-                    });
-                    if (
-                        isSameTarget(host, {
-                            folder,
-                            path: openPath,
-                        })
-                    ) {
-                        updateState({
-                            conflict: disk,
-                        });
-                    }
                 }
+                const current = resolveFileTabs(host.instanceInputs.tabState);
+                updateState({
+                    dirtyPaths: host.instanceState.dirtyPaths.filter((dirtyPath) => {
+                        return !isAtOrInside({
+                            path: dirtyPath,
+                            parentPath: path,
+                        });
+                    }),
+                });
+                changeTabState({
+                    openPath: move(current.openPath),
+                    tabPaths: removeDuplicates(current.tabPaths.map(move)),
+                    previewPath: move(current.previewPath),
+                    expandedPaths: host.instanceInputs.tabState.expandedPaths.map(move),
+                });
+                await refreshTree({
+                    host,
+                    updateState,
+                });
             } catch (error) {
-                updateState({
-                    saveProblem: `Couldn't save: ${extractErrorMessage(error)}`,
-                });
-            } finally {
-                updateState({
-                    isSaving: false,
-                });
+                globalThis.alert(
+                    `Couldn't rename ${splitFilePath(path).name}: ${extractErrorMessage(error)}`,
+                );
             }
         }
 
-        function renderBreadcrumbs() {
-            if (!openPath) {
-                return html`
-                    <span class="breadcrumbs"></span>
-                `;
-            }
+        function renderFileTab(path: string) {
+            const name = splitFilePath(path).name;
             return html`
-                <span class="breadcrumbs">
-                    ${toAncestorPaths(openPath).map((folderPath) => {
-                        return html`
-                            <button
-                                type="button"
-                                class="crumb"
-                                ${tooltip(`Show ${folderPath} in the tree`)}
-                                ${listen('click', () => {
-                                    if (inputs.isMobile) {
-                                        updateState({
-                                            isMobileTreeShown: true,
-                                        });
-                                    }
-                                    changeTabState({
-                                        isTreeHidden: false,
-                                        expandedPaths: removeDuplicates([
-                                            ...inputs.tabState.expandedPaths,
-                                            ...toAncestorPaths(folderPath),
-                                            folderPath,
-                                        ]),
-                                    });
-                                })}
-                            >
-                                ${splitFilePath(folderPath).name}
-                            </button>
-                            <span>/</span>
-                        `;
+                <div
+                    class="file-tab"
+                    role="tab"
+                    tabindex="0"
+                    aria-selected=${path === openPath}
+                    ?data-active=${path === openPath}
+                    ?data-preview=${path === tabs.previewPath}
+                    ?data-dirty=${unsavedPaths.includes(path)}
+                    ${tooltip(path)}
+                    ${listen('click', () => {
+                        showFile(path, false);
                     })}
-                    <span class="crumb-file">${splitFilePath(openPath).name}</span>
-                    ${isDirty
-                        ? html`
-                              <span class="dirty-mark" ${tooltip('Unsaved changes')}>●</span>
-                          `
-                        : nothing}
-                </span>
-            `;
-        }
-
-        function renderToolbar() {
-            const hasText = isEditable(file);
-            return html`
-                <div class="toolbar">
-                    <${ViraButton.assign({
-                        icon: treeToggleIcon,
-                        buttonSize: ViraSize.Small,
-                        buttonEmphasis: ViraEmphasis.Subtle,
-                        color: isTreeShown ? ViraColorVariant.Info : ViraColorVariant.Plain,
+                    ${listen('dblclick', () => {
+                        showFile(path, true);
                     })}
-                        ${tooltip(isTreeShown ? 'Hide the file tree' : 'Show the file tree')}
-                        ${listen('click', () => {
-                            if (inputs.isMobile) {
-                                updateState({
-                                    isMobileTreeShown: !state.isMobileTreeShown,
-                                });
-                            } else {
-                                changeTabState({
-                                    isTreeHidden: !inputs.tabState.isTreeHidden,
-                                });
-                            }
+                    ${listen('mousedown', (event) => {
+                        /** Keeps a middle press from starting the browser's autoscroll. */
+                        if (event.button === 1) {
+                            event.preventDefault();
+                        }
+                    })}
+                    ${listen('auxclick', (event) => {
+                        if (event.button === 1) {
+                            closeTab(path);
+                        }
+                    })}
+                    ${listen('keydown', (event) => {
+                        if (
+                            event.target === event.currentTarget &&
+                            [
+                                'Enter',
+                                ' ',
+                            ].includes(event.key)
+                        ) {
+                            event.preventDefault();
+                            showFile(path, false);
+                        }
+                    })}
+                >
+                    <img class="file-icon" src=${toFileIconUrl(path)} alt="" />
+                    <span class="file-tab-name">${name}</span>
+                    <button
+                        type="button"
+                        class="file-tab-close"
+                        aria-label=${`Close ${name}`}
+                        ${listen('click', (event) => {
+                            event.stopPropagation();
+                            closeTab(path);
                         })}
-                    ></${ViraButton}>
-                    ${renderBreadcrumbs()}
-                    ${hasText && previewKind
-                        ? html`
-                              <${ViraButton.assign({
-                                  icon: isPreviewShown ? sourceIcon : previewIcon,
-                                  buttonSize: ViraSize.Small,
-                                  buttonEmphasis: ViraEmphasis.Subtle,
-                                  color: ViraColorVariant.Plain,
-                              })}
-                                  ${tooltip(
-                                      isPreviewShown ? 'Edit the source' : 'Show it rendered',
-                                  )}
-                                  ${listen('click', () => {
-                                      changeTabState({
-                                          isPreviewShown: !isPreviewShown,
-                                      });
-                                  })}
-                              ></${ViraButton}>
-                          `
-                        : nothing}
-                    ${hasText && !isPreviewShown
-                        ? html`
-                              <${ViraButton.assign({
-                                  icon: softWrapIcon,
-                                  buttonSize: ViraSize.Small,
-                                  buttonEmphasis: ViraEmphasis.Subtle,
-                                  color: inputs.tabState.isSoftWrapped
-                                      ? ViraColorVariant.Info
-                                      : ViraColorVariant.Plain,
-                              })}
-                                  ${tooltip(
-                                      inputs.tabState.isSoftWrapped
-                                          ? 'Long lines wrap. Click to scroll them sideways instead.'
-                                          : 'Long lines scroll sideways. Click to wrap them.',
-                                  )}
-                                  ${listen('click', () => {
-                                      changeTabState({
-                                          isSoftWrapped: !inputs.tabState.isSoftWrapped,
-                                      });
-                                  })}
-                              ></${ViraButton}>
-                          `
-                        : nothing}
-                    ${hasText
-                        ? html`
-                              <${ViraButton.assign({
-                                  icon: saveIcon,
-                                  buttonSize: ViraSize.Small,
-                                  buttonEmphasis: ViraEmphasis.Subtle,
-                                  color: ViraColorVariant.Plain,
-                                  isDisabled: !isDirty || state.isSaving,
-                              })}
-                                  ${tooltip('Save (⌘S)')}
-                                  ${listen('click', async () => {
-                                      await save(false);
-                                  })}
-                              ></${ViraButton}>
-                          `
-                        : nothing}
+                        ${listen('dblclick', (event) => {
+                            event.stopPropagation();
+                        })}
+                    >
+                        <span class="dirty-dot"></span>
+                        <${ViraIcon.assign({
+                            icon: closeIcon,
+                        })}></${ViraIcon}>
+                    </button>
                 </div>
             `;
-        }
-
-        function renderBanners() {
-            const conflict = state.conflict;
-            return html`
-                ${conflict
-                    ? html`
-                          <div class="banner">
-                              <span>
-                                  ${conflict.status === FileReadStatus.NotFound
-                                      ? 'This file was deleted on disk, but you have unsaved changes.'
-                                      : 'This file changed on disk, but you have unsaved changes.'}
-                              </span>
-                              ${isEditable(conflict)
-                                  ? html`
-                                        <${ViraButton.assign({
-                                            text: 'Reload',
-                                            buttonSize: ViraSize.Small,
-                                        })}
-                                            ${tooltip(
-                                                'Discard your changes and load the file from disk',
-                                            )}
-                                            ${listen('click', () => {
-                                                loadIntoEditor({
-                                                    host,
-                                                    updateState,
-                                                    file: conflict,
-                                                });
-                                            })}
-                                        ></${ViraButton}>
-                                    `
-                                  : nothing}
-                              <${ViraButton.assign({
-                                  text: 'Overwrite',
-                                  buttonSize: ViraSize.Small,
-                                  isDisabled: state.isSaving,
-                              })}
-                                  ${tooltip('Save your changes over the file on disk')}
-                                  ${listen('click', async () => {
-                                      await save(true);
-                                  })}
-                              ></${ViraButton}>
-                          </div>
-                      `
-                    : nothing}
-                ${state.saveProblem
-                    ? html`
-                          <div class="error-banner">${state.saveProblem}</div>
-                      `
-                    : nothing}
-            `;
-        }
-
-        function renderFile() {
-            if (!openPath) {
-                return html`
-                    <div class="message">Pick a file from the tree.</div>
-                `;
-            } else if (state.fileProblem) {
-                return html`
-                    <div class="message">${state.fileProblem}</div>
-                `;
-            } else if (!file) {
-                return html`
-                    <div class="message">Loading…</div>
-                `;
-            } else if (file.status !== FileReadStatus.Loaded) {
-                return html`
-                    <div class="message">${statusMessages[file.status]}</div>
-                `;
-            } else if (file.kind === FileContentKind.Image) {
-                return html`
-                    <div class="image-frame">
-                        <img src=${`data:${file.mimeType};base64,${file.contentBase64}`} alt="" />
-                    </div>
-                `;
-            } else if (previewKind && isPreviewShown) {
-                return previewRenderers[previewKind](state.editorText);
-            } else {
-                return state.editorDocument
-                    ? html`
-                          <${VirFilesEditor.assign({
-                              document: state.editorDocument,
-                              isDark: state.isDark,
-                              isSoftWrapped: inputs.tabState.isSoftWrapped,
-                          })}
-                              ${listen(VirFilesEditor.events.textChange, (event) => {
-                                  updateState({
-                                      editorText: event.detail,
-                                  });
-                              })}
-                          ></${VirFilesEditor}>
-                      `
-                    : nothing;
-            }
         }
 
         const treeTemplate = html`
@@ -774,66 +510,143 @@ export const VirPaneFiles = defineAppElement<{
                     });
                 })}
                 ${listen(VirFilesTree.events.fileOpen, (event) => {
-                    openFile(event.detail);
+                    showFile(event.detail, false);
+                })}
+                ${listen(VirFilesTree.events.filePin, (event) => {
+                    showFile(event.detail, true);
+                })}
+                ${listen(VirFilesTree.events.pathRename, async (event) => {
+                    await renamePath(event.detail);
                 })}
             ></${VirFilesTree}>
         `;
 
+        const isMobileTreeOnly = inputs.isMobile && isTreeShown;
+
         return html`
-            <div
-                class="files"
-                ${listen('keydown', async (event) => {
-                    if (isSaveShortcut(event)) {
-                        event.preventDefault();
-                        await save(false);
-                    }
-                })}
-            >
+            <div class="files">
                 <${VirSidebarLayout.assign({
                     widthSetting: filesTreeWidth,
                     isSidebarHidden: inputs.isMobile || !isTreeShown,
                 })}>
                     ${isTreeShown && !inputs.isMobile ? treeTemplate : nothing}
                     <div class="stage">
-                        ${renderToolbar()}
-                        ${inputs.isMobile && isTreeShown
-                            ? treeTemplate
-                            : html`
-                                  ${renderBanners()} ${renderFile()}
-                              `}
+                        <div class="strip">
+                            <${ViraButton.assign({
+                                icon: treeToggleIcon,
+                                buttonSize: ViraSize.Small,
+                                buttonEmphasis: ViraEmphasis.Subtle,
+                                color: isTreeShown ? ViraColorVariant.Info : ViraColorVariant.Plain,
+                            })}
+                                ${tooltip(
+                                    isTreeShown ? 'Hide the file tree' : 'Show the file tree',
+                                )}
+                                ${listen('click', () => {
+                                    if (inputs.isMobile) {
+                                        updateState({
+                                            isMobileTreeShown: !state.isMobileTreeShown,
+                                        });
+                                    } else {
+                                        changeTabState({
+                                            isTreeHidden: !inputs.tabState.isTreeHidden,
+                                        });
+                                    }
+                                })}
+                            ></${ViraButton}>
+                            <div class="file-tabs" role="tablist">
+                                ${tabs.tabPaths.map(renderFileTab)}
+                            </div>
+                        </div>
+                        ${isMobileTreeOnly ? treeTemplate : nothing}
+                        <div class="documents" ?hidden=${isMobileTreeOnly}>
+                            ${openPath
+                                ? nothing
+                                : html`
+                                      <div class="message">Pick a file from the tree.</div>
+                                  `}
+                            ${repeat(
+                                tabs.tabPaths,
+                                (path) => `${inputs.folder}\0${path}`,
+                                (path) => {
+                                    return html`
+                                        <${VirFilesDocument.assign({
+                                            folder: inputs.folder,
+                                            path,
+                                            isShown:
+                                                inputs.isShown &&
+                                                path === openPath &&
+                                                !isMobileTreeOnly,
+                                            isDark: state.isDark,
+                                            isPreviewShown: inputs.tabState.isPreviewShown,
+                                            isSoftWrapped: inputs.tabState.isSoftWrapped,
+                                            isKnownDirty: state.dirtyPaths.includes(path),
+                                        })}
+                                            ?hidden=${path !== openPath}
+                                            ${listen(
+                                                VirFilesDocument.events.tabStateChange,
+                                                (event) => {
+                                                    changeTabState(event.detail);
+                                                },
+                                            )}
+                                            ${listen(
+                                                VirFilesDocument.events.folderReveal,
+                                                (event) => {
+                                                    if (inputs.isMobile) {
+                                                        updateState({
+                                                            isMobileTreeShown: true,
+                                                        });
+                                                    }
+                                                    changeTabState({
+                                                        isTreeHidden: false,
+                                                        expandedPaths: removeDuplicates([
+                                                            ...inputs.tabState.expandedPaths,
+                                                            ...toAncestorPaths(event.detail),
+                                                            event.detail,
+                                                        ]),
+                                                    });
+                                                },
+                                            )}
+                                            ${listen(
+                                                VirFilesDocument.events.dirtyChange,
+                                                (event) => {
+                                                    const otherPaths =
+                                                        host.instanceState.dirtyPaths.filter(
+                                                            (dirtyPath) => dirtyPath !== path,
+                                                        );
+                                                    updateState({
+                                                        dirtyPaths: event.detail
+                                                            ? [
+                                                                  ...otherPaths,
+                                                                  path,
+                                                              ]
+                                                            : otherPaths,
+                                                    });
+                                                    const current = resolveFileTabs(
+                                                        host.instanceInputs.tabState,
+                                                    );
+                                                    /** Like VS Code, editing a preview tab keeps it. */
+                                                    if (
+                                                        event.detail &&
+                                                        current.previewPath === path
+                                                    ) {
+                                                        changeTabState({
+                                                            ...current,
+                                                            previewPath: '',
+                                                        });
+                                                    }
+                                                },
+                                            )}
+                                        ></${VirFilesDocument}>
+                                    `;
+                                },
+                            )}
+                        </div>
                     </div>
                 </${VirSidebarLayout}>
             </div>
         `;
     },
 });
-
-function isSameTarget(host: FilesHost, {folder, path}: Readonly<{folder: string; path: string}>) {
-    return host.instanceInputs.folder === folder && host.instanceInputs.tabState.openPath === path;
-}
-
-/** Puts a file read from disk in the editor, replacing whatever it held. */
-function loadIntoEditor({
-    host,
-    updateState,
-    file,
-}: Readonly<{
-    host: FilesHost;
-    updateState: FilesUpdateState;
-    file: FileContents;
-}>) {
-    updateState({
-        file,
-        conflict: undefined,
-        fileProblem: undefined,
-        editorText: file.text,
-        editorDocument: {
-            path: host.instanceInputs.tabState.openPath,
-            text: file.text,
-            revision: (host.instanceState.editorDocument?.revision ?? 0) + 1,
-        },
-    });
-}
 
 /** Re-reads every folder the tree shows, dropping the answer if a newer read started meanwhile. */
 async function refreshTree({
@@ -866,103 +679,6 @@ async function refreshTree({
         if (host.instanceState.pendingTreeRead === read) {
             updateState({
                 pendingTreeRead: undefined,
-            });
-        }
-    }
-}
-
-/**
- * Reads the open file again. An unforced read skips a file whose modification time hasn't moved.
- * Disk changes replace an unedited file, and become a conflict for an edited one unless the disk
- * now holds exactly the edited text.
- */
-async function refreshFile({
-    host,
-    updateState,
-    isForced,
-}: Readonly<{
-    host: FilesHost;
-    updateState: FilesUpdateState;
-    isForced: boolean;
-}>) {
-    const folder = host.instanceInputs.folder;
-    const path = host.instanceInputs.tabState.openPath;
-    if (!path) {
-        return;
-    }
-    const read = {};
-    updateState({
-        pendingFileRead: read,
-    });
-    const isEdited =
-        isEditable(host.instanceState.file) &&
-        host.instanceState.editorText !== host.instanceState.file.text;
-    const known = isEdited
-        ? host.instanceState.conflict || host.instanceState.file
-        : host.instanceState.file;
-    try {
-        const result = await filesClient.call('readFile', {
-            folder,
-            path,
-            knownModifiedAtMs: isForced || !known ? 0 : known.modifiedAtMs,
-        });
-        if (
-            host.instanceState.pendingFileRead !== read ||
-            !isSameTarget(host, {
-                folder,
-                path,
-            })
-        ) {
-            return;
-        }
-        const {file, editorText} = host.instanceState;
-        const isDirty = isEditable(file) && editorText !== file.text;
-        if (result.status === FileReadStatus.Unchanged) {
-            if (host.instanceState.fileProblem) {
-                updateState({
-                    fileProblem: undefined,
-                });
-            }
-        } else if (!isDirty) {
-            if (isEditable(result)) {
-                loadIntoEditor({
-                    host,
-                    updateState,
-                    file: result,
-                });
-            } else {
-                updateState({
-                    file: result,
-                    fileProblem: undefined,
-                    editorDocument: undefined,
-                });
-            }
-        } else if (isEditable(result) && result.text === editorText) {
-            updateState({
-                file: result,
-                conflict: undefined,
-            });
-        } else {
-            updateState({
-                conflict: result,
-            });
-        }
-    } catch (error) {
-        if (
-            host.instanceState.pendingFileRead === read &&
-            isSameTarget(host, {
-                folder,
-                path,
-            })
-        ) {
-            updateState({
-                fileProblem: extractErrorMessage(error),
-            });
-        }
-    } finally {
-        if (host.instanceState.pendingFileRead === read) {
-            updateState({
-                pendingFileRead: undefined,
             });
         }
     }

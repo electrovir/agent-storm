@@ -12,6 +12,7 @@ import {
     rankSearchMatches,
     readFolderFile,
     readTree,
+    renameFolderPath,
     resolveFolderPath,
     searchFolderFiles,
     writeFolderFile,
@@ -431,6 +432,41 @@ describe(writeFolderFile.name, () => {
             isOverwrite: true,
         });
         assert.strictEquals(await readFile(path, 'utf8'), 'forced');
+    });
+});
+
+describe(renameFolderPath.name, () => {
+    it('renames a file and refuses to overwrite another', async () => {
+        const folder = await createRepo();
+        assert.deepEquals(
+            await renameFolderPath({
+                folder,
+                path: 'src/file2.ts',
+                name: 'two.ts',
+            }),
+            {
+                path: 'src/two.ts',
+            },
+        );
+        assert.strictEquals(await readFile(join(folder, 'src', 'two.ts'), 'utf8'), 'two, edited\n');
+        await assert.throws(
+            renameFolderPath({
+                folder,
+                path: 'src/two.ts',
+                name: 'file10.ts',
+            }),
+        );
+        assert.strictEquals(await readFile(join(folder, 'src', 'file10.ts'), 'utf8'), 'ten\n');
+    });
+    it('refuses a name that would leave the folder', async () => {
+        const folder = await createRepo();
+        await assert.throws(
+            renameFolderPath({
+                folder,
+                path: 'notes.md',
+                name: '../notes.md',
+            }),
+        );
     });
 });
 

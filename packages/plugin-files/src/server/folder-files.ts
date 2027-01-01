@@ -1,6 +1,6 @@
 // cspell:words avif
 
-import {type PluginCallRequest} from '@agent-storm/common';
+import {splitFilePath, type PluginCallRequest} from '@agent-storm/common';
 import {changeFromStatusLetter} from '@agent-storm/plugin-diff/src/server/git-diff.js';
 import {convertByteSize, extractExtension, type AnyByteSize} from '@augment-vir/common';
 import {doesPathContain} from '@augment-vir/node';
@@ -11,7 +11,7 @@ import {
     readFolderGitEnv,
     runCommand,
 } from 'agent-storm-util';
-import {readdir, readFile, stat, writeFile} from 'node:fs/promises';
+import {lstat, readdir, readFile, rename, stat, writeFile} from 'node:fs/promises';
 import {isAbsolute, join, resolve} from 'node:path';
 import {
     FileContentKind,
@@ -435,6 +435,52 @@ export async function writeFolderFile({
     return {
         status: FileWriteStatus.Saved,
         modifiedAtMs: Math.floor(after.mtimeMs),
+    };
+}
+
+/**
+ * Renames a file or folder within its folder. Throws for a name with a slash, or one another entry
+ * already has. A change of case alone is allowed on a case-insensitive disk, where the new name
+ * finds the entry itself.
+ */
+export async function renameFolderPath({
+    folder,
+    path,
+    name,
+}: PluginCallRequest<typeof filesApi, 'renamePath'>) {
+    if (!path || !name || name === '.' || name === '..' || name.includes('/')) {
+        throw new Error(`Invalid name: ${name}`);
+    }
+    const newPath = joinFolderPath({
+        parentPath: splitFilePath(path).folder,
+        name,
+    });
+    const absolutePath = resolveFolderPath({
+        folder,
+        path,
+    });
+    const newAbsolutePath = resolveFolderPath({
+        folder,
+        path: newPath,
+    });
+    const [
+        before,
+        existing,
+    ] = await Promise.all([
+        lstat(absolutePath),
+        lstat(newAbsolutePath).catch((error: unknown) => {
+            if (hasErrorCode(error, 'ENOENT')) {
+                return undefined;
+            }
+            throw error;
+        }),
+    ]);
+    if (existing && (existing.ino !== before.ino || existing.dev !== before.dev)) {
+        throw new Error(`${name} already exists.`);
+    }
+    await rename(absolutePath, newAbsolutePath);
+    return {
+        path: newPath,
     };
 }
 

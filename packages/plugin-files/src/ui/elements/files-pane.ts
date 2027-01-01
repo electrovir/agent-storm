@@ -31,7 +31,7 @@ function renderFiles(params: PaneRenderParams<typeof filesTabStateShape>) {
     `;
 }
 
-/** A tab with the folder's file tree beside an editor for the file picked in it. */
+/** A tab with the folder's file tree beside tabs of editors for the files picked in it. */
 export const filesPane: PaneDefinition<typeof filesTabStateShape> = {
     id: filesPaneId,
     tabStateShape: filesTabStateShape,
@@ -54,7 +54,7 @@ export const filesPane: PaneDefinition<typeof filesTabStateShape> = {
     },
     render: renderFiles,
     confirmClose({tabId}) {
-        const unsavedPath = unsavedPathsByTabId.get(tabId);
-        return !unsavedPath || confirmDiscard(unsavedPath);
+        const unsavedPaths = unsavedPathsByTabId.get(tabId);
+        return !unsavedPaths || confirmDiscard(unsavedPaths);
     },
 };

@@ -102,6 +102,19 @@ const writeResponseShape = defineShape({
     modifiedAtMs: 0,
 });
 
+const renameRequestShape = defineShape({
+    folder: '',
+    /** Folder-relative path of the file or folder to rename. */
+    path: '',
+    /** The new name, which keeps it in the same folder. */
+    name: '',
+});
+
+const renameResponseShape = defineShape({
+    /** Folder-relative path after the rename. */
+    path: '',
+});
+
 const searchRequestShape = defineShape({
     folder: '',
     query: '',
@@ -134,6 +147,11 @@ export const filesApi = definePluginApi({
         writeFile: {
             requestShape: writeRequestShape,
             responseShape: writeResponseShape,
+        },
+        /** Refuses a name that another file or folder already has. */
+        renamePath: {
+            requestShape: renameRequestShape,
+            responseShape: renameResponseShape,
         },
         /**
          * Files whose path contains every whitespace-separated word of the query, from git's list

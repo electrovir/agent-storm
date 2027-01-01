@@ -4,14 +4,19 @@ import {
     type PluginCallRequest,
     type PluginCallResponse,
 } from '@agent-storm/common';
-import {defineAppElement, VirSidebarSearch} from '@agent-storm/core/frontend';
+import {
+    defineAppElement,
+    sidebarContextMenuOffset,
+    sidebarFolderMenuStyles,
+    VirSidebarSearch,
+} from '@agent-storm/core/frontend';
 import {
     changeBadgeColors,
     fileRowBadges,
     fileRowStyles,
 } from '@agent-storm/plugin-diff/src/ui/elements/diff-file-row.js';
 import {toFileIconUrl} from '@agent-storm/plugin-diff/src/util/file-icon.js';
-import {check} from '@augment-vir/assert';
+import {assertWrap, check} from '@augment-vir/assert';
 import {extractErrorMessage, wait} from '@augment-vir/common';
 import {
     asyncProp,
@@ -21,7 +26,10 @@ import {
     html,
     listen,
     nothing,
+    onDomCreated,
+    repeat,
     type AsyncProp,
+    type HtmlInterpolation,
 } from 'element-vir';
 import {
     createSizedIcon,
@@ -29,18 +37,28 @@ import {
     LucideChevronRightIcon,
     LucideFolderIcon,
     LucideFolderOpenIcon,
+    PopoverAnchor,
+    PopoverTrigger,
+    renderMenuItemEntries,
     tooltip,
     ViraIcon,
+    ViraMenuTrigger,
     viraThemeByKeys,
 } from 'vira';
 import {type filesApi, type FileTree} from '../../files-api.js';
-import {buildFileTreeRows, type FileTreeRow} from '../../util/file-tree-rows.js';
+import {buildFileTreeRows, joinFolderPath, type FileTreeRow} from '../../util/file-tree-rows.js';
 import {filesClient} from '../../util/files-client.js';
 
 const expandedIcon = createSizedIcon(LucideChevronDownIcon, 14);
 const collapsedIcon = createSizedIcon(LucideChevronRightIcon, 14);
 const folderIcon = createSizedIcon(LucideFolderIcon, 16);
 const openFolderIcon = createSizedIcon(LucideFolderOpenIcon, 16);
+
+const rowMenuTrigger = ViraMenuTrigger.assign({
+    trigger: PopoverTrigger.ContextMenu,
+    popoverAnchor: PopoverAnchor.Mouse,
+    popoverOffset: sidebarContextMenuOffset,
+});
 
 const rowsByTree = new WeakMap<
     Readonly<FileTree>,
@@ -70,7 +88,8 @@ function readTreeRows(params: Parameters<typeof buildFileTreeRows>[0]) {
 /**
  * A folder's file tree, like VS Code's explorer: folders expand in place, git changes color the
  * file names, and ignored entries are dimmed. Typing in the header's search lists matching files
- * from the whole folder instead.
+ * from the whole folder instead. Right-clicking an entry opens a menu for renaming it or copying
+ * its path.
  */
 export const VirFilesTree = defineAppElement<{
     folder: string;
@@ -84,6 +103,12 @@ export const VirFilesTree = defineAppElement<{
     events: {
         folderToggle: defineElementEvent<string>(),
         fileOpen: defineElementEvent<string>(),
+        /** A double-clicked file, which opens in a tab of its own rather than the preview tab. */
+        filePin: defineElementEvent<string>(),
+        pathRename: defineElementEvent<{
+            path: string;
+            name: string;
+        }>(),
     },
     state() {
         const search: AsyncProp<
@@ -107,6 +132,10 @@ export const VirFilesTree = defineAppElement<{
         return {
             query: '',
             search,
+            /** The entry whose menu is open. */
+            menuPath: '',
+            /** The entry whose name is being edited. */
+            renamePath: '',
         };
     },
     styles: css`
@@ -119,6 +148,12 @@ export const VirFilesTree = defineAppElement<{
         }
 
         ${fileRowStyles}
+        ${sidebarFolderMenuStyles}
+
+        /* A menu trigger is inline by default, which would shrink the row to its content. */
+        ${ViraMenuTrigger} {
+            display: flex;
+        }
 
         .header {
             display: flex;
@@ -158,7 +193,8 @@ export const VirFilesTree = defineAppElement<{
             color: inherit;
             white-space: nowrap;
 
-            &:hover {
+            &:hover,
+            &[data-menu-open] {
                 background-color: ${viraThemeByKeys.grey['behind-bg'].invisible.background.value};
             }
 
@@ -202,12 +238,28 @@ export const VirFilesTree = defineAppElement<{
             color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
         }
 
+        .rename-input {
+            flex-grow: 1;
+            min-width: 0;
+            box-sizing: border-box;
+            padding: 0 4px;
+            border: 1px solid ${viraThemeByKeys.grey.foreground.decoration.foreground.value};
+            border-radius: 4px;
+            outline: none;
+            font: inherit;
+            /** The menu trigger turns off text selection, which Safari also applies to typing. */
+            user-select: text;
+            -webkit-user-select: text;
+            background-color: ${viraThemeByKeys.grey['behind-bg'].body.foreground.value};
+            color: ${viraThemeByKeys.grey.foreground.body.foreground.value};
+        }
+
         .message {
             padding: 8px 12px;
             color: ${viraThemeByKeys.grey.foreground['non-body'].foreground.value};
         }
     `,
-    render({inputs, state, updateState, dispatch, events}) {
+    render({inputs, state, updateState, dispatch, events, host}) {
         const query = state.query.trim();
         state.search.update({
             folder: inputs.folder,
@@ -223,25 +275,209 @@ export const VirFilesTree = defineAppElement<{
             );
         }
 
-        function renderTreeRow(row: FileTreeRow, isSelected: boolean) {
-            const indent = css`
-                padding-left: ${8 + row.depth * 12}px;
-            `;
-            if (row.isFolder) {
-                return html`
-                    <button
-                        type="button"
-                        class="row"
-                        style=${indent}
-                        ?data-ignored=${row.isIgnored}
-                        ${listen('click', () => {
-                            dispatch(
-                                new events.folderToggle({
-                                    detail: row.path,
-                                }),
+        function commitRename(path: string, input: Readonly<HTMLInputElement>) {
+            updateState({
+                renamePath: '',
+            });
+            const name = input.value.trim();
+            if (name && name !== splitFilePath(path).name) {
+                dispatch(
+                    new events.pathRename({
+                        detail: {
+                            path,
+                            name,
+                        },
+                    }),
+                );
+            }
+        }
+
+        /** The entry's name, or an input for a new one while it is being renamed. */
+        function renderName({
+            path,
+            isFolder,
+            name,
+        }: Readonly<{
+            path: string;
+            isFolder: boolean;
+            name: HtmlInterpolation;
+        }>) {
+            if (state.renamePath !== path) {
+                return name;
+            }
+            const oldName = splitFilePath(path).name;
+            return html`
+                <input
+                    class="rename-input"
+                    .value=${oldName}
+                    aria-label="New name"
+                    ${onDomCreated((element) => {
+                        const input = assertWrap.instanceOf(element, HTMLInputElement);
+                        input.focus();
+                        /** Like VS Code, a file's extension starts out of the selection. */
+                        const dotIndex = oldName.lastIndexOf('.');
+                        input.setSelectionRange(
+                            0,
+                            dotIndex > 0 && !isFolder ? dotIndex : oldName.length,
+                        );
+                    })}
+                    ${listen('keydown', (event) => {
+                        event.stopPropagation();
+                        if (event.key === 'Enter') {
+                            commitRename(
+                                path,
+                                assertWrap.instanceOf(event.currentTarget, HTMLInputElement),
                             );
+                        } else if (event.key === 'Escape') {
+                            updateState({
+                                renamePath: '',
+                            });
+                        }
+                    })}
+                    ${listen('blur', (event) => {
+                        if (host.instanceState.renamePath === path) {
+                            commitRename(
+                                path,
+                                assertWrap.instanceOf(event.currentTarget, HTMLInputElement),
+                            );
+                        }
+                    })}
+                    ${listen('click', (event) => {
+                        event.stopPropagation();
+                    })}
+                    ${listen('dblclick', (event) => {
+                        event.stopPropagation();
+                    })}
+                />
+            `;
+        }
+
+        /**
+         * A row inside its right-click menu. `onPress` runs on a click and on Enter or Space, and
+         * F2 renames the entry like in VS Code.
+         */
+        function renderRow({
+            path,
+            isFolder,
+            isSelected,
+            isIgnored,
+            isSearchResult,
+            indent,
+            onPress,
+            content,
+        }: Readonly<{
+            path: string;
+            isFolder: boolean;
+            isSelected: boolean;
+            isIgnored: boolean;
+            isSearchResult: boolean;
+            indent: ReturnType<typeof css> | undefined;
+            onPress: () => void;
+            content: HtmlInterpolation;
+        }>) {
+            const isMenuOpen = state.menuPath === path;
+            return html`
+                <${rowMenuTrigger}
+                    ${listen(ViraMenuTrigger.events.openChange, (event) => {
+                        updateState({
+                            menuPath: event.detail ? path : '',
+                        });
+                    })}
+                >
+                    <div
+                        slot=${ViraMenuTrigger.slotNames['vira-menu-trigger-trigger']}
+                        class="row"
+                        role="button"
+                        tabindex="0"
+                        style=${indent || nothing}
+                        ?data-selected=${isSelected}
+                        ?data-ignored=${isIgnored}
+                        ?data-menu-open=${isMenuOpen}
+                        ?data-sidebar-search-result=${isSearchResult}
+                        ${isSearchResult ? tooltip(path) : nothing}
+                        ${listen('click', onPress)}
+                        ${listen('dblclick', () => {
+                            if (!isFolder) {
+                                dispatch(
+                                    new events.filePin({
+                                        detail: path,
+                                    }),
+                                );
+                            }
+                        })}
+                        ${listen('keydown', (event) => {
+                            if (event.target !== event.currentTarget) {
+                                return;
+                            } else if (event.key === 'F2') {
+                                event.preventDefault();
+                                updateState({
+                                    renamePath: path,
+                                });
+                            } else if (
+                                [
+                                    'Enter',
+                                    ' ',
+                                ].includes(event.key)
+                            ) {
+                                event.preventDefault();
+                                onPress();
+                            }
                         })}
                     >
+                        ${content}
+                    </div>
+                    ${isMenuOpen
+                        ? renderMenuItemEntries([
+                              {
+                                  content: 'Rename',
+                                  onClick() {
+                                      updateState({
+                                          renamePath: path,
+                                      });
+                                  },
+                              },
+                              {
+                                  content: 'Copy path',
+                                  async onClick() {
+                                      await navigator.clipboard.writeText(
+                                          joinFolderPath({
+                                              parentPath: host.instanceInputs.folder,
+                                              name: path,
+                                          }),
+                                      );
+                                  },
+                              },
+                              {
+                                  content: 'Copy relative path',
+                                  async onClick() {
+                                      await navigator.clipboard.writeText(path);
+                                  },
+                              },
+                          ])
+                        : nothing}
+                </${ViraMenuTrigger}>
+            `;
+        }
+
+        function renderTreeRow(row: FileTreeRow, isSelected: boolean) {
+            if (row.isFolder) {
+                return renderRow({
+                    path: row.path,
+                    isFolder: true,
+                    isSelected: false,
+                    isIgnored: row.isIgnored,
+                    isSearchResult: false,
+                    indent: css`
+                        padding-left: ${8 + row.depth * 12}px;
+                    `,
+                    onPress() {
+                        dispatch(
+                            new events.folderToggle({
+                                detail: row.path,
+                            }),
+                        );
+                    },
+                    content: html`
                         <${ViraIcon.assign({
                             icon: row.isExpanded ? expandedIcon : collapsedIcon,
                         })}
@@ -252,68 +488,85 @@ export const VirFilesTree = defineAppElement<{
                         })}
                             class="folder-icon"
                         ></${ViraIcon}>
-                        <span class="file-basename">${row.name}</span>
+                        ${renderName({
+                            path: row.path,
+                            isFolder: true,
+                            name: html`
+                                <span class="file-basename">${row.name}</span>
+                            `,
+                        })}
                         ${row.hasChanges
                             ? html`
                                   <span class="change-dot" ${tooltip('Holds changed files')}></span>
                               `
                             : nothing}
-                    </button>
-                `;
+                    `,
+                });
             }
-            /** Files sit one chevron's width further in, so their icons line up with folders'. */
-            const fileIndent = css`
-                padding-left: ${26 + row.depth * 12}px;
-            `;
-            return html`
-                <button
-                    type="button"
-                    class="row"
-                    style=${fileIndent}
-                    ?data-selected=${isSelected}
-                    ?data-ignored=${row.isIgnored}
-                    ${listen('click', () => {
-                        openFile(row.path);
-                    })}
-                >
+            return renderRow({
+                path: row.path,
+                isFolder: false,
+                isSelected,
+                isIgnored: row.isIgnored,
+                isSearchResult: false,
+                /** Files sit one chevron's width further in, so their icons line up with folders'. */
+                indent: css`
+                    padding-left: ${26 + row.depth * 12}px;
+                `,
+                onPress() {
+                    openFile(row.path);
+                },
+                content: html`
                     <img class="file-icon" src=${toFileIconUrl(row.path)} alt="" />
-                    <span
-                        class="file-basename"
-                        style=${row.change
-                            ? css`
-                                  color: ${changeBadgeColors[row.change]};
-                              `
-                            : nothing}
-                    >
-                        ${row.name}
-                    </span>
+                    ${renderName({
+                        path: row.path,
+                        isFolder: false,
+                        name: html`
+                            <span
+                                class="file-basename"
+                                style=${row.change
+                                    ? css`
+                                          color: ${changeBadgeColors[row.change]};
+                                      `
+                                    : nothing}
+                            >
+                                ${row.name}
+                            </span>
+                        `,
+                    })}
                     ${row.change ? fileRowBadges[row.change] : nothing}
-                </button>
-            `;
+                `,
+            });
         }
 
         function renderSearchRow(path: string, isSelected: boolean) {
             const pathParts = splitFilePath(path);
-            return html`
-                <button
-                    type="button"
-                    class="row"
-                    data-sidebar-search-result
-                    ?data-selected=${isSelected}
-                    ${tooltip(path)}
-                    ${listen('click', () => {
-                        openFile(path);
-                    })}
-                >
+            return renderRow({
+                path,
+                isFolder: false,
+                isSelected,
+                isIgnored: false,
+                isSearchResult: true,
+                indent: undefined,
+                onPress() {
+                    openFile(path);
+                },
+                content: html`
                     <img class="file-icon" src=${toFileIconUrl(path)} alt="" />
-                    <span class="file-basename">${pathParts.name}</span>
+                    ${renderName({
+                        path,
+                        isFolder: false,
+                        name: html`
+                            <span class="file-basename">${pathParts.name}</span>
+                        `,
+                    })}
                     ${pathParts.folder
                         ? html`
                               <span class="result-folder">${pathParts.folder}</span>
                           `
                         : nothing}
-                </button>
-            `;
+                `,
+            });
         }
 
         function renderSearchResults() {
@@ -327,16 +580,22 @@ export const VirFilesTree = defineAppElement<{
                 `;
             } else if (results.paths.length) {
                 return html`
-                    ${results.paths.map((path) => {
-                        const isSelected = path === inputs.openPath;
-                        return guard(
-                            [
-                                path,
-                                isSelected,
-                            ],
-                            () => renderSearchRow(path, isSelected),
-                        );
-                    })}
+                    ${repeat(
+                        results.paths,
+                        (path) => path,
+                        (path) => {
+                            const isSelected = path === inputs.openPath;
+                            return guard(
+                                [
+                                    path,
+                                    isSelected,
+                                    state.menuPath === path,
+                                    state.renamePath === path,
+                                ],
+                                () => renderSearchRow(path, isSelected),
+                            );
+                        },
+                    )}
                     ${results.isTruncated
                         ? html`
                               <div class="message">
@@ -371,16 +630,22 @@ export const VirFilesTree = defineAppElement<{
                 expandedPaths: inputs.expandedPaths,
             });
             return rows.length
-                ? rows.map((row) => {
-                      const isSelected = !row.isFolder && row.path === inputs.openPath;
-                      return guard(
-                          [
-                              row,
-                              isSelected,
-                          ],
-                          () => renderTreeRow(row, isSelected),
-                      );
-                  })
+                ? repeat(
+                      rows,
+                      (row) => row.path,
+                      (row) => {
+                          const isSelected = !row.isFolder && row.path === inputs.openPath;
+                          return guard(
+                              [
+                                  row,
+                                  isSelected,
+                                  state.menuPath === row.path,
+                                  state.renamePath === row.path,
+                              ],
+                              () => renderTreeRow(row, isSelected),
+                          );
+                      },
+                  )
                 : html`
                       <div class="message">This folder is empty.</div>
                   `;

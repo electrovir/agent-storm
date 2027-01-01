@@ -1846,8 +1846,17 @@ export type DiffTabState = typeof diffTabStateShape.runtimeType;
 
 /** A Files tab's own state. */
 export const filesTabStateShape = defineShape({
-    /** Folder-relative path of the open file, `''` for none. */
+    /** Folder-relative path of the shown file, `''` for none. */
     openPath: '',
+    /**
+     * Folder-relative paths of the open files, in tab order. An `openPath` missing from them takes
+     * the preview tab's place, so setting `openPath` alone opens a file.
+     */
+    tabPaths: [
+        '',
+    ],
+    /** The tab the next opened file replaces, like VS Code's preview tab. `''` for none. */
+    previewPath: '',
     /**
      * Folder-relative paths of the expanded folders. A folder inside a collapsed one stays listed,
      * so it is still open when its parent opens again.

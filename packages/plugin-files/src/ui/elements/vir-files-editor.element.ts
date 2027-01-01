@@ -1,6 +1,6 @@
 // cspell:words keymap
 
-import {defineAppElement} from '@agent-storm/core/frontend';
+import {defineAppElement, logDebug} from '@agent-storm/core/frontend';
 import {editorSurfaceTheme} from '@agent-storm/plugin-diff/src/ui/elements/diff-editor-colors.js';
 import {loadSyntaxExtensionsForAsyncProp} from '@agent-storm/plugin-diff/src/util/diff-syntax.js';
 import {defaultKeymap, history, historyKeymap, indentWithTab} from '@codemirror/commands';
@@ -16,7 +16,7 @@ import {
     keymap,
     lineNumbers,
 } from '@codemirror/view';
-import {asyncProp, css, defineElementEvent, html, onDomCreated} from 'element-vir';
+import {asyncProp, css, defineElementEvent, html, listen, onDomCreated} from 'element-vir';
 
 /**
  * The text the editor should show. A new `path` mounts a fresh editor, and a new `revision`
@@ -214,6 +214,16 @@ export const VirFilesEditor = defineAppElement<{
                             ),
                             state.syntax.value,
                             EditorView.updateListener.of((update) => {
+                                if (update.docChanged) {
+                                    logDebug('files-save-probe docChanged', {
+                                        userEvents: update.transactions.map((transaction) => {
+                                            return transaction.annotation(Transaction.userEvent);
+                                        }),
+                                        isRemote: update.transactions.map((transaction) => {
+                                            return !!transaction.annotation(Transaction.remote);
+                                        }),
+                                    });
+                                }
                                 if (
                                     update.docChanged &&
                                     update.transactions.some((transaction) => {
@@ -239,6 +249,12 @@ export const VirFilesEditor = defineAppElement<{
         return html`
             <div
                 class="editor-host"
+                ${listen('beforeinput', (event) => {
+                    logDebug('files-save-probe beforeinput', {
+                        inputType: event.inputType,
+                        dataLength: event.data?.length,
+                    });
+                })}
                 ${onDomCreated((element) => {
                     if (element instanceof HTMLElement && !state.editorParent) {
                         updateState({
