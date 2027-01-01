@@ -10,6 +10,7 @@ import {assertWrap, check} from '@augment-vir/assert';
 import {randomString, type PartialWithUndefined} from '@augment-vir/common';
 import {HttpMethod} from '@rest-vir/api';
 import {checkValidShape, defineShape, optionalShape, unknownShape} from 'object-shape-tester';
+import {serviceWorkerPath} from './service-worker.js';
 
 const pushDataShape = defineShape({
     id: optionalShape('', {
@@ -30,8 +31,6 @@ export enum PushStatus {
     Off = 'off',
     On = 'on',
 }
-
-const serviceWorkerPath = '/service-worker.js';
 
 const device = {
     id: '',

@@ -36,7 +36,26 @@ export function reloadOnce(): void {
         return;
     }
     state.reloading = true;
-    window.location.reload();
+    /**
+     * The service worker answers a load with the page it cached last, so fetching the page first is
+     * what gets the reload the build the server serves now. A fetch that stalls still reloads.
+     */
+    void globalThis
+        .fetch('/', {
+            cache: 'no-store',
+            signal: AbortSignal.timeout(
+                convertDuration(
+                    {
+                        seconds: 10,
+                    },
+                    {
+                        milliseconds: true,
+                    },
+                ).milliseconds,
+            ),
+        })
+        .catch(() => undefined)
+        .finally(() => window.location.reload());
 }
 
 const chunkErrorReloadKey = 'agent-storm-chunk-error-reload';

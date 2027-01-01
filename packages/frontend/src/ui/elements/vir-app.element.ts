@@ -12,7 +12,6 @@ import {
     createPluginRegistry,
     createUiLayout,
     defineAppElement,
-    installChunkErrorReload,
     installClientErrorLog,
     installClientPerfLog,
     isSettingsShortcut,
@@ -47,7 +46,6 @@ import {VirMobileSidebar} from './vir-mobile-sidebar.element.js';
 import {VirNotificationToasts} from './vir-notification-toasts.element.js';
 
 installClientErrorLog();
-installChunkErrorReload();
 installClientPerfLog();
 startUserInputReports();
 

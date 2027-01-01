@@ -75,6 +75,38 @@ function pruneAssetsPlugin(): Plugin {
 }
 
 /**
+ * Lists every file the build puts in the assets dir in a `<meta name="agent-storm-assets">` tag in
+ * the page. `www-static/service-worker.js` caches them all before it serves the page from its
+ * cache, and drops cached files the list no longer has.
+ */
+function assetListPlugin(): Plugin {
+    return {
+        name: 'agent-storm-asset-list',
+        transformIndexHtml: {
+            order: 'post',
+            handler(html, {bundle}) {
+                if (!bundle) {
+                    return;
+                }
+                return [
+                    {
+                        tag: 'meta',
+                        attrs: {
+                            name: 'agent-storm-assets',
+                            content: Object.keys(bundle)
+                                .filter((fileName) => fileName.startsWith(`${assetsDirName}/`))
+                                .map((fileName) => `/${fileName}`)
+                                .join(' '),
+                        },
+                        injectTo: 'head',
+                    },
+                ];
+            },
+        },
+    };
+}
+
+/**
  * Rebuilds when a file in the public dir changes. Each build copies the public dir, but a watch
  * build only watches the files the bundle imports.
  */
@@ -106,6 +138,8 @@ export default defineConfig(
                 /** `start.script.ts` sets this to the folder the server serves while running. */
                 outDir: process.env.AGENT_STORM_FRONTEND_DIR || basePaths.outDir,
                 emptyOutDir: false,
+                /** Keeps `index.css` as written, with the font licenses it carries. */
+                cssMinify: false,
             },
             worker: {
                 ...baseConfig.worker,
@@ -119,6 +153,7 @@ export default defineConfig(
                 ...(baseConfig.plugins || []),
                 precompressPlugin(),
                 pruneAssetsPlugin(),
+                assetListPlugin(),
                 watchPublicDirPlugin(basePaths.staticDir),
             ],
         };
