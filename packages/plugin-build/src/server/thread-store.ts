@@ -1206,11 +1206,11 @@ export function createThreadStore({
             });
             if (!row) {
                 throw new Error(`Thread ${threadId} does not exist.`);
-            }
-            if (row.deactivatedAt) {
+            } else if (row.deactivatedAt) {
                 throw new Error('This chat has been archived.');
+            } else {
+                return assertWrap.isEnumValue(row.status, ThreadStatus);
             }
-            return assertWrap.isEnumValue(row.status, ThreadStatus);
         },
         async hasRunningWork(threadId: ChatThreadId) {
             const {status, backgroundTaskCount} = await prismaClient.thread.findUniqueOrThrow({
