@@ -118,11 +118,9 @@ export function createDiffPaneState() {
         stopRefreshing: undefined as (() => void) | undefined,
         /** How many refreshes the pane has started, which is how each one is numbered. */
         readsStarted: 0,
-        /**
-         * Reads numbered below this are outdated, and their results get dropped instead of shown
-         * over newer ones.
-         */
+        /** Status and file reads numbered below this are outdated. */
         firstCurrentRead: 0,
+        latestReviewDetailsRead: undefined as number | undefined,
         /** Suppresses overlapping refreshes and disables the bulk and hunk buttons mid-write. */
         busy: false,
         /**
@@ -266,16 +264,22 @@ export function createDiffPaneController({
         const pullRequestBaseBranch = inputs.pullRequestBaseBranch;
         const pullRequestHeadBranch = inputs.pullRequestHeadBranch;
         const readNumber = state.readsStarted + 1;
+        const shouldReadReviewDetails = inputs.enableComments && !displayedStatus;
         updateState({
             readsStarted: readNumber,
+            ...(shouldReadReviewDetails && {
+                latestReviewDetailsRead: readNumber,
+            }),
         });
-        function isOutdated() {
+        function isCurrentCheckout() {
             return (
-                state.armedFolder !== folder ||
-                inputs.pullRequestBaseBranch !== pullRequestBaseBranch ||
-                inputs.pullRequestHeadBranch !== pullRequestHeadBranch ||
-                readNumber < state.firstCurrentRead
+                state.armedFolder === folder &&
+                inputs.pullRequestBaseBranch === pullRequestBaseBranch &&
+                inputs.pullRequestHeadBranch === pullRequestHeadBranch
             );
+        }
+        function isOutdated() {
+            return !isCurrentCheckout() || readNumber < state.firstCurrentRead;
         }
 
         async function refreshFiles() {
@@ -357,7 +361,11 @@ export function createDiffPaneController({
 
         async function refreshReviewDetails() {
             const {comments: reviewComments, fileExplanations} = await readReviewDetails(folder);
-            if (readNumber !== state.readsStarted || isOutdated()) {
+            if (
+                readNumber !== state.latestReviewDetailsRead ||
+                !inputs.enableComments ||
+                !isCurrentCheckout()
+            ) {
                 return;
             }
             updateState({
@@ -375,7 +383,7 @@ export function createDiffPaneController({
             });
         }
 
-        if (inputs.enableComments && !displayedStatus) {
+        if (shouldReadReviewDetails) {
             await Promise.all([
                 refreshFiles(),
                 refreshReviewDetails(),
@@ -433,6 +441,7 @@ export function createDiffPaneController({
             updateState({
                 armedFolder: inputs.folder,
                 firstCurrentRead: state.readsStarted + 1,
+                latestReviewDetailsRead: undefined,
                 stopRefreshing() {
                     clearInterval(refreshTimer);
                     document.removeEventListener('visibilitychange', poll);

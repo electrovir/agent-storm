@@ -14,7 +14,7 @@ import {createDiffPaneController, createDiffPaneState} from './diff-pane-control
 import {diffClient} from './diff-pane-requests.js';
 
 describe(createDiffPaneController.name, () => {
-    it('loads a listed file without another Git status request', async () => {
+    it('opens a listed file without restarting or discarding pending review details', async () => {
         const folder = '/fixtures/file-selection';
         const state = {
             ...createDiffPaneState(),
@@ -39,8 +39,29 @@ describe(createDiffPaneController.name, () => {
         const calls = {
             statuses: 0,
             files: [] as string[],
+            reviewDetails: 0,
+        };
+        const firstFileShown = new DeferredPromise<void>();
+        const detailsRead = new DeferredPromise<
+            PluginCallResponse<typeof reviewApi, 'readReviewDetails'>
+        >();
+        const reviewDetails = {
+            comments: [
+                {
+                    id: 'example-comment',
+                    path: 'second.ts',
+                    line: 1,
+                    body: 'A review comment.',
+                },
+            ],
+            fileExplanations: {
+                'second.ts': 'A file explanation.',
+            },
         };
         const originalClient = pickObjectKeys(diffClient, [
+            'call',
+        ]);
+        const originalReviewClient = pickObjectKeys(reviewClient, [
             'call',
         ]);
         Object.assign(diffClient, {
@@ -60,33 +81,64 @@ describe(createDiffPaneController.name, () => {
                 });
             },
         });
+        Object.assign(reviewClient, {
+            call(name: string) {
+                assert.strictEquals(name, 'readReviewDetails');
+                calls.reviewDetails++;
+                return detailsRead.promise;
+            },
+        });
         const controller = createDiffPaneController({
             inputs: {
                 folder,
                 active: true,
+                enableComments: true,
             },
             state,
             updateState(update) {
                 Object.assign(state, update);
+                if (update.fileRead?.request.path === 'first.ts') {
+                    firstFileShown.resolve();
+                }
             },
             saveSelection() {},
         });
+        const refresh = controller.refresh();
         try {
-            await controller.refresh();
+            await wrapPromiseInTimeout(
+                {
+                    seconds: 1,
+                },
+                firstFileShown.promise,
+            );
             await controller.selectFile(toSelectValue(GitDiffSide.Staged, 'second.ts'));
+            detailsRead.resolve(reviewDetails);
+            await refresh;
             assert.deepEquals(
                 {
                     ...calls,
                     openedPath: state.fileRead?.request.path,
+                    ...selectFrom(state, {
+                        reviewComments: true,
+                        fileExplanations: true,
+                    }),
                 },
                 {
                     statuses: 1,
                     files: paths,
+                    reviewDetails: 1,
                     openedPath: 'second.ts',
+                    reviewComments: reviewDetails.comments,
+                    fileExplanations: reviewDetails.fileExplanations,
                 },
             );
         } finally {
+            if (!detailsRead.isSettled) {
+                detailsRead.resolve({});
+            }
+            await refresh;
             Object.assign(diffClient, originalClient);
+            Object.assign(reviewClient, originalReviewClient);
         }
     });
 

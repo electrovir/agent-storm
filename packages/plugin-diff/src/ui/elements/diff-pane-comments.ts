@@ -83,7 +83,7 @@ export function createDiffPaneComments({inputs, state, updateState}: DiffPaneCon
     /**
      * Show the comment list a write returned, unless the pane moved to another folder while it ran.
      * A poll that read the list before the write would otherwise land after it and put the old list
-     * back, so every read already started is marked outdated.
+     * back, so invalidate the pending review read.
      */
     function showWrittenComments({
         folder,
@@ -97,7 +97,7 @@ export function createDiffPaneComments({inputs, state, updateState}: DiffPaneCon
         }
         updateState({
             reviewComments,
-            firstCurrentRead: state.readsStarted + 1,
+            latestReviewDetailsRead: undefined,
         });
     }
 
