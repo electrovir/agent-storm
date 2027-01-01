@@ -38,6 +38,24 @@ export async function resolveThreadLocation({
 
 type StoredAiThread = StoredAiThreads['threads'][number];
 
+const startTimesBySnapshot = new WeakMap<
+    ReadonlyArray<Readonly<StoredAiThread>>,
+    Map<string, number | undefined>
+>();
+
+export function findAiThreadStartedAt({
+    threads,
+    threadId,
+}: Readonly<{
+    threads: ReadonlyArray<Readonly<StoredAiThread>>;
+    threadId: string;
+}>) {
+    const startTimes = getOrSetFromMap(startTimesBySnapshot, threads, () => new Map());
+    return getOrSetFromMap(startTimes, threadId, () => {
+        return threads.findLast((stored) => stored.threadId === threadId)?.startedAt;
+    });
+}
+
 const threadIdsBySnapshot = new WeakMap<
     ReadonlyArray<Readonly<StoredAiThread>>,
     ReadonlyMap<string, ReadonlySet<string>>
@@ -52,24 +70,16 @@ export function listBotAiThreadIds({
     botId: string;
 }>) {
     const threadIds = getOrSetFromMap(threadIdsBySnapshot, threads, () => {
-        const idsByBot = new Map<string, Set<string>>();
-        threads.toReversed().forEach(({botId, threadId}) => {
+        return threads.reduceRight((idsByBot, {botId, threadId}) => {
             getOrSetFromMap(idsByBot, botId, () => new Set<string>()).add(threadId);
-        });
-        return idsByBot;
+            return idsByBot;
+        }, new Map<string, Set<string>>());
     }).get(botId);
     return threadIds
         ? [
               ...threadIds,
           ]
         : [];
-}
-
-function toLaneKey({botId, lane}: Readonly<SelectFrom<StoredAiThread, {botId: true; lane: true}>>) {
-    return JSON.stringify([
-        botId,
-        lane || '',
-    ]);
 }
 
 /** The newest stored thread of one bot lane. An unset lane is the bot's default lane. */
@@ -82,11 +92,10 @@ export function findLaneThread({
     botId: string;
     lane: string | null | undefined;
 }>) {
-    const laneKey = toLaneKey({
-        botId,
-        lane,
+    const laneName = lane || '';
+    return threads.findLast((stored) => {
+        return stored.botId === botId && (stored.lane || '') === laneName;
     });
-    return threads.findLast((stored) => toLaneKey(stored) === laneKey);
 }
 
 /**
@@ -100,17 +109,16 @@ export function pruneAiThreads({
     threads: ReadonlyArray<Readonly<StoredAiThread>>;
     oldestMessageAt: number;
 }>) {
-    const latestIndexByLane = new Map(
-        threads.map((stored, index) => {
-            return [
-                toLaneKey(stored),
-                index,
-            ] as const;
-        }),
-    );
-    return threads.filter((stored, index) => {
+    const latestIndexByBot = new Map<string, Map<string, number>>();
+    threads.forEach(({botId, lane}, index) => {
+        getOrSetFromMap(latestIndexByBot, botId, () => new Map<string, number>()).set(
+            lane || '',
+            index,
+        );
+    });
+    return threads.filter(({botId, lane, startedAt}, index) => {
         return (
-            stored.startedAt > oldestMessageAt || latestIndexByLane.get(toLaneKey(stored)) === index
+            startedAt > oldestMessageAt || latestIndexByBot.get(botId)?.get(lane || '') === index
         );
     });
 }

@@ -2,6 +2,7 @@ import {ThreadOrigin} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {
+    findAiThreadStartedAt,
     findLaneThread,
     listBotAiThreadIds,
     pruneAiThreads,
@@ -112,6 +113,45 @@ const threads = [
     }),
 ];
 
+describe(findAiThreadStartedAt.name, () => {
+    it('uses the last recorded start time from the current history', () => {
+        const threadId = 'default-new';
+        const newHistory = [
+            ...threads,
+            createThread({
+                threadId,
+                startedAt: 0,
+            }),
+        ];
+        assert.deepEquals(
+            [
+                findAiThreadStartedAt({
+                    threads,
+                    threadId,
+                }),
+                findAiThreadStartedAt({
+                    threads: newHistory,
+                    threadId,
+                }),
+                findAiThreadStartedAt({
+                    threads: newHistory,
+                    threadId: 'missing',
+                }),
+                findAiThreadStartedAt({
+                    threads,
+                    threadId,
+                }),
+            ],
+            [
+                3,
+                0,
+                undefined,
+                3,
+            ],
+        );
+    });
+});
+
 describe(listBotAiThreadIds.name, () => {
     it('lists each thread by its latest message for that bot', () => {
         const snapshot = [
@@ -217,6 +257,44 @@ describe(pruneAiThreads.name, () => {
             [
                 'lane-old',
                 'default-new',
+            ],
+        );
+    });
+
+    it('keeps recent messages and the last saved message of each bot lane in order', () => {
+        assert.deepEquals(
+            pruneAiThreads({
+                threads: [
+                    ...threads,
+                    createThread({
+                        threadId: 'recent',
+                        startedAt: 6,
+                    }),
+                    {
+                        ...createThread({
+                            threadId: 'other-bot',
+                            startedAt: 4,
+                        }),
+                        botId: 'bot-b',
+                        lane: null,
+                    },
+                    createThread({
+                        threadId: 'at-cutoff',
+                        startedAt: 5,
+                    }),
+                    createThread({
+                        threadId: 'empty-lane',
+                        startedAt: 4,
+                        lane: '',
+                    }),
+                ],
+                oldestMessageAt: 5,
+            }).map((thread) => thread.threadId),
+            [
+                'lane-old',
+                'recent',
+                'other-bot',
+                'empty-lane',
             ],
         );
     });

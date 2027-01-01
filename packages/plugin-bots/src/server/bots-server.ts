@@ -68,6 +68,7 @@ import {findMissingBotArgs, toBotArgv} from '../util/bot-args.js';
 import {dedupeSpendLimitReports} from '../util/bot-reports.js';
 import {findStartOfDayTimestamp, isSpendLimitBypassed} from '../util/bot-spend-limit.js';
 import {
+    findAiThreadStartedAt,
     findLaneThread,
     listBotAiThreadIds,
     pruneAiThreads,
@@ -244,7 +245,7 @@ export default definePluginServer({
             /** Epoch milliseconds of the last schedule pass. */
             lastScheduleAt: number;
             activeRuns: Map<string, ActiveRun>;
-            questions: PendingQuestion[];
+            questions: ReadonlyArray<PendingQuestion>;
             answers: GivenAnswer[];
             /** Each bot's shell lookup in progress, so two at once don't make two tabs. */
             shellLookups: Map<
@@ -432,6 +433,11 @@ export default definePluginServer({
             });
         }
 
+        const startedThreadIdsByRuns = new WeakMap<
+            ReadonlyArray<Readonly<BotRun>>,
+            ReadonlyArray<string>
+        >();
+
         async function readBotCostToday({
             botId,
             usage,
@@ -439,13 +445,21 @@ export default definePluginServer({
             botId: string;
             usage: UsageServerExports | undefined;
         }>) {
-            return await usage?.readThreadsCost({
+            if (!usage) {
+                return undefined;
+            }
+            const runs = state.runs.get(botId);
+            return await usage.readThreadsCost({
                 threadIds: [
                     ...listBotAiThreadIds({
                         threads: state.aiThreads,
                         botId,
                     }),
-                    ...(state.runs.get(botId) || []).flatMap((stored) => stored.startedThreadIds),
+                    ...(runs
+                        ? getOrSetFromMap(startedThreadIdsByRuns, runs, () => {
+                              return runs.flatMap(({startedThreadIds}) => startedThreadIds);
+                          })
+                        : []),
                 ],
                 since: findStartOfDayTimestamp(),
             });
@@ -659,9 +673,19 @@ export default definePluginServer({
             return missingArgs;
         }
 
+        const waitingBotIdsByQuestions = new WeakMap<
+            ReadonlyArray<PendingQuestion>,
+            ReadonlySet<PendingQuestion['botId']>
+        >();
+
         function findBotState(bot: KnownBot) {
             const lastRun = state.runs.get(bot.botId)?.[0];
-            if (state.questions.some((question) => question.botId === bot.botId)) {
+            if (
+                state.questions.length &&
+                getOrSetFromMap(waitingBotIdsByQuestions, state.questions, () => {
+                    return new Set(state.questions.map(({botId}) => botId));
+                }).has(bot.botId)
+            ) {
                 return BotState.Waiting;
             } else if (state.activeRuns.has(bot.botId)) {
                 return BotState.Running;
@@ -679,11 +703,11 @@ export default definePluginServer({
         async function toBotInfo({
             repo,
             bot,
-            usage,
+            waitForUsage,
         }: Readonly<{
             repo: KnownRepo;
             bot: KnownBot;
-            usage: UsageServerExports | undefined;
+            waitForUsage: () => Promise<UsageServerExports | undefined>;
         }>) {
             const settings = readSettings(bot.botId);
             const maxSpendPerDayUsd = readBotLimits({
@@ -697,7 +721,7 @@ export default definePluginServer({
                           maxSpendPerDayUsd,
                           cost: await readBotCostToday({
                               botId: bot.botId,
-                              usage,
+                              usage: await waitForUsage(),
                           }),
                       });
             return {
@@ -730,7 +754,10 @@ export default definePluginServer({
             folder,
             repoPath,
         }: Readonly<{folder: string; repoPath: string}>) {
-            if (!(await isFolderTrusted(repoPath)) || !(await isFolderTrusted(folder))) {
+            if (
+                !(await isFolderTrusted(repoPath)) ||
+                (folder !== repoPath && !(await isFolderTrusted(folder)))
+            ) {
                 return undefined;
             }
             const config = await readRepoConfig(folder, host.loadFolderSettings);
@@ -1684,9 +1711,10 @@ export default definePluginServer({
                             !!maxAiRunDuration &&
                             isAiRunTimedOut({
                                 maxAiRunDuration,
-                                startedAt: state.aiThreads.findLast(
-                                    (stored) => stored.threadId === threadId,
-                                )?.startedAt,
+                                startedAt: findAiThreadStartedAt({
+                                    threads: state.aiThreads,
+                                    threadId,
+                                }),
                                 now: Date.now(),
                             });
                         const stop = findAiRunStop({
@@ -2292,7 +2320,15 @@ export default definePluginServer({
 
         const calls: PluginCallHandlers<typeof botsApi> = {
             async readState() {
-                const usage = await waitForPlugin(usageExportsKey);
+                const usageRead: {
+                    result: Promise<UsageServerExports | undefined> | undefined;
+                } = {
+                    result: undefined,
+                };
+                function waitForUsage() {
+                    usageRead.result ||= waitForPlugin(usageExportsKey);
+                    return usageRead.result;
+                }
                 const repos = await Promise.all(
                     visibleRepos().map(async (repo) => {
                         const installation = installationFor(repo);
@@ -2314,11 +2350,11 @@ export default definePluginServer({
                             pendingBots,
                             listError: repo.listError,
                             bots: await Promise.all(
-                                installedBots.map(async (bot) => {
-                                    return await toBotInfo({
+                                installedBots.map((bot) => {
+                                    return toBotInfo({
                                         repo,
                                         bot,
-                                        usage,
+                                        waitForUsage,
                                     });
                                 }),
                             ),

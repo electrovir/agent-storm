@@ -176,10 +176,12 @@ async function startTestServer(
     name: string,
     {
         buildReady = Promise.resolve(),
+        usageReady = Promise.resolve(),
         storedBots,
         costUsd,
     }: PartialWithUndefined<{
         buildReady: Promise<void>;
+        usageReady: Promise<void>;
         /** The `bots.json` the server starts with. */
         storedBots: unknown;
         /** What the fake Usage plugin reports for any bot's daily thread cost. */
@@ -335,13 +337,17 @@ async function startTestServer(
         },
     } satisfies Partial<BuildServerExports> as Partial<BuildServerExports> as BuildServerExports;
 
-    const readCostSinceValues: number[] = [];
+    const costReads: Parameters<UsageServerExports['readThreadsCost']>[0][] = [];
+    const usageRequests = {
+        count: 0,
+        first: new DeferredPromise(),
+    };
     const usage =
         costUsd == undefined
             ? undefined
             : ({
-                  readThreadsCost({since}) {
-                      readCostSinceValues.push(since);
+                  readThreadsCost(params) {
+                      costReads.push(params);
                       return Promise.resolve({
                           costUsd,
                           hasUnpricedTokens: false,
@@ -364,6 +370,9 @@ async function startTestServer(
                 await buildReady;
                 return build satisfies BuildServerExports as unknown as Exports;
             } else if (key.pluginId === usageExportsKey.pluginId && usage) {
+                usageRequests.count++;
+                usageRequests.first.resolve();
+                await usageReady;
                 return usage satisfies UsageServerExports as unknown as Exports;
             } else {
                 return undefined;
@@ -401,7 +410,8 @@ async function startTestServer(
         startedThreads,
         notifications,
         typedCommands,
-        readCostSinceValues,
+        costReads,
+        usageRequests,
         readRepo,
         async readBot(botName: string) {
             const botId = createBotId({
@@ -465,6 +475,68 @@ async function startTestServer(
 }
 
 describe('Bots startup', () => {
+    it('serves bots before Usage starts when no spend limits apply', async () => {
+        const usageReady = new DeferredPromise();
+        const test = await startTestServer('waiting-for-usage', {
+            usageReady: usageReady.promise,
+            costUsd: 0,
+        });
+        try {
+            const usageRequested = test.usageRequests.first.promise.then(() => undefined);
+            const repo = assertWrap.isDefined(
+                await Promise.race([
+                    test.readRepo(),
+                    usageRequested,
+                ]),
+                'Bots waited for Usage before returning without spend limits.',
+            );
+            assert.deepEquals(
+                repo.bots.map(({name}) => name),
+                [
+                    aiBot,
+                    otherBot,
+                ],
+            );
+            await awaitedForEach(repo.bots, async ({botId, settings}) => {
+                await test.server.calls.updateBotSettings({
+                    botId,
+                    settings: {
+                        ...settings,
+                        limits: {
+                            maxSpendPerDayUsd: 0,
+                        },
+                    },
+                    env: undefined,
+                });
+            });
+
+            const limitedRepo = test.readRepo();
+            assert.isUndefined(
+                await Promise.race([
+                    limitedRepo,
+                    usageRequested,
+                ]),
+            );
+            usageReady.resolve();
+            const spendBreach = spendBreachMessages.overLimit({
+                costUsd: 0,
+                maxSpendPerDayUsd: 0,
+            });
+            assert.deepEquals(
+                (await limitedRepo).bots.map((bot) => bot.spendBreach),
+                [
+                    spendBreach,
+                    spendBreach,
+                ],
+            );
+            assert.strictEquals(test.usageRequests.count, 1);
+            assert.isLengthExactly(test.costReads, 2);
+        } finally {
+            usageReady.resolve();
+            await test.server.stop?.();
+        }
+    });
+
     it('serves installed bots while Build is still starting', async () => {
         const buildReady = new DeferredPromise();
         const starting = startTestServer('waiting-for-build', {
@@ -871,6 +943,58 @@ describe('bot installations', () => {
 });
 
 describe('active bot runs', () => {
+    it('keeps each bot waiting until its last question is answered or its run ends', async () => {
+        const test = await startTestServer('pending-questions');
+
+        async function readWaitingBots() {
+            return (await test.readRepo()).bots
+                .filter(({state}) => state === BotState.Waiting)
+                .map(({name}) => name)
+                .toSorted();
+        }
+
+        try {
+            const firstRun = await test.startRun(aiBot);
+            const otherRun = await test.startRun(otherBot);
+            const question = {
+                question: 'Continue the run?',
+                options: ['Continue'],
+                isFreeTextAllowed: false,
+            };
+            const finished = {
+                result: BotRunResult.Succeeded,
+            };
+            assert.isEmpty(await readWaitingBots());
+            assert.isTrue((await firstRun('askQuestion', question)).ok);
+            assert.deepEquals(await readWaitingBots(), [aiBot]);
+            const {questions} = await test.server.calls.readState({});
+            const firstQuestion = assertWrap.isDefined(questions[0]);
+
+            assert.isTrue((await firstRun('askQuestion', question)).ok);
+            assert.isTrue((await otherRun('askQuestion', question)).ok);
+            assert.deepEquals(await readWaitingBots(), [
+                aiBot,
+                otherBot,
+            ]);
+
+            await test.server.calls.answerQuestion({
+                questionId: firstQuestion.questionId,
+                answer: 'Continue',
+            });
+            assert.deepEquals(await readWaitingBots(), [
+                aiBot,
+                otherBot,
+            ]);
+
+            assert.isTrue((await firstRun('finishRun', finished)).ok);
+            assert.deepEquals(await readWaitingBots(), [otherBot]);
+            assert.isTrue((await otherRun('finishRun', finished)).ok);
+            assert.isEmpty(await readWaitingBots());
+        } finally {
+            await test.server.stop?.();
+        }
+    });
+
     it('tracks simultaneous runs and restarts each bot independently', async () => {
         const test = await startTestServer('active-runs');
 
@@ -1100,7 +1224,7 @@ describe('spend limit bypass', () => {
                     maxSpendPerDayUsd: 500,
                 }),
             );
-            const lastSince = assertWrap.isDefined(test.readCostSinceValues.at(-1));
+            const lastSince = assertWrap.isDefined(test.costReads.at(-1)).since;
             assert.isTrue(lastSince === startOfDayBefore || lastSince === startOfDayAfter);
 
             const callAgentStorm = await test.startRun(aiBot);
@@ -1133,10 +1257,32 @@ describe('spend limit bypass', () => {
                 text: 'Bypassed try',
                 env: {},
             });
-            assert.isDefined(
+            const aiThreadId = assertWrap.isDefined(
                 assertWrapValidShape(await bypassedResponse.json(), botCalls.startAi.responseShape)
                     .threadId,
             );
+
+            await test.readBot(aiBot);
+            assert.deepEquals(test.costReads.at(-1)?.threadIds, [aiThreadId]);
+            const threadResponse = await callAgentStorm('startThread', {
+                ai: {
+                    provider: BotAiProvider.Claude,
+                    model: '',
+                },
+                text: 'Start another thread while bypassed.',
+                isInWorktree: false,
+            });
+            const startedThreadId = assertWrap.isDefined(
+                assertWrapValidShape(
+                    await threadResponse.json(),
+                    botCalls.startThread.responseShape,
+                ).threadId,
+            );
+            await test.readBot(aiBot);
+            assert.deepEquals(test.costReads.at(-1)?.threadIds, [
+                aiThreadId,
+                startedThreadId,
+            ]);
 
             await test.server.calls.updateBotSettings({
                 botId,
