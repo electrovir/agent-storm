@@ -1,7 +1,15 @@
 // cspell:word unstarted
 import {defineAppElement} from '@agent-storm/core/frontend';
-import {getEnumValues, type SelectFrom} from '@augment-vir/common';
-import {css, defineElementEvent, html, type HtmlInterpolation, listen, nothing} from 'element-vir';
+import {getEnumValues, getOrSetFromMap, type SelectFrom} from '@augment-vir/common';
+import {
+    css,
+    defineElementEvent,
+    guard,
+    html,
+    type HtmlInterpolation,
+    listen,
+    nothing,
+} from 'element-vir';
 import {
     createSizedIcon,
     LucideBoxIcon,
@@ -86,6 +94,11 @@ export function applyPick({
     };
 }
 
+const fieldValuesByIssue = new WeakMap<
+    Parameters<typeof toIssueFieldValues>[0],
+    IssueFieldValues
+>();
+
 export function toIssueFieldValues(
     issue: Readonly<
         SelectFrom<
@@ -94,13 +107,19 @@ export function toIssueFieldValues(
         >
     >,
 ) {
-    return {
+    const cached = fieldValuesByIssue.get(issue);
+    if (cached) {
+        return cached;
+    }
+    const values: IssueFieldValues = {
         state: issue.state,
         priority: issue.priority,
         assignee: issue.assignee || undefined,
         labels: issue.labels,
         project: issue.project || undefined,
     };
+    fieldValuesByIssue.set(issue, values);
+    return values;
 }
 
 /** Where each state category goes in the status menu, as Linear orders it. */
@@ -116,6 +135,15 @@ const stateMenuRanks: Readonly<Record<LinearStateType, number>> = {
 
 const labelIcon = createSizedIcon(LucideTagIcon, 14);
 const projectIcon = createSizedIcon(LucideBoxIcon, 14);
+const labelGroupsByList = new WeakMap<
+    ReadonlyArray<Readonly<LinearLabel>>,
+    ReadonlyArray<
+        readonly [
+            groupName: string,
+            labels: ReadonlyArray<Readonly<LinearLabel>>,
+        ]
+    >
+>();
 
 function renderFaintIcon(icon: ViraIconSvg) {
     return html`
@@ -183,6 +211,11 @@ type PickerParams = Readonly<{
     showsText: boolean;
 }>;
 
+type PickerMenuParams = PickerParams &
+    Readonly<{
+        pick(pick: IssueFieldPick): void;
+    }>;
+
 const fieldPickers: Readonly<
     Record<
         LinearField,
@@ -190,14 +223,15 @@ const fieldPickers: Readonly<
             tooltip: string;
             keepsMenuOpen: boolean;
             renderTrigger(params: PickerParams): HtmlInterpolation;
-            renderMenu(
-                params: PickerParams &
-                    Readonly<{
-                        options: LinearTeamOptions;
-                        pick(pick: IssueFieldPick): void;
-                    }>,
-            ): HtmlInterpolation;
-        }>
+        }> &
+            Readonly<
+                | {renderMenu(params: PickerMenuParams): HtmlInterpolation}
+                | {
+                      renderTeamMenu(
+                          params: PickerMenuParams & Readonly<{options: LinearTeamOptions}>,
+                      ): HtmlInterpolation;
+                  }
+            >
     >
 > = {
     [LinearField.Status]: {
@@ -215,7 +249,7 @@ const fieldPickers: Readonly<
                 ? renderOption(renderStateIcon(values.state), values.state.name)
                 : renderStateIcon(values.state);
         },
-        renderMenu({values, options, pick}) {
+        renderTeamMenu({values, options, pick}) {
             return renderMenuItemEntries(
                 options.states
                     .toSorted((first, second) => {
@@ -288,7 +322,7 @@ const fieldPickers: Readonly<
                 ? renderOption(renderAvatar(values.assignee), values.assignee?.name || 'Unassigned')
                 : renderAvatar(values.assignee);
         },
-        renderMenu({values, options, pick}) {
+        renderTeamMenu({values, options, pick}) {
             return renderMenuItemEntries([
                 {
                     content: renderOption(renderAvatar(undefined), 'No assignee'),
@@ -330,73 +364,75 @@ const fieldPickers: Readonly<
         keepsMenuOpen: true,
         renderTrigger({values, showsText}) {
             if (values.labels.length) {
-                return html`
-                    <span class="tags">${renderLabelTags(values.labels)}</span>
-                `;
+                return guard([values.labels], () => {
+                    return html`
+                        <span class="tags">${renderLabelTags(values.labels)}</span>
+                    `;
+                });
             }
             const icon = renderFaintIcon(labelIcon);
             return showsText ? renderOption(icon, 'Add labels') : icon;
         },
-        renderMenu({values, options, pick}) {
-            const labelGroups = Map.groupBy(options.labels, (label) => label.group?.name || '');
-            return [
-                ...labelGroups,
-            ]
-                .toSorted(([firstName], [secondName]) => {
+        renderTeamMenu({values, options, pick}) {
+            const selectedLabelIds = new Set(values.labels.map(({id}) => id));
+            const labelGroups = getOrSetFromMap(labelGroupsByList, options.labels, () => {
+                const groups = Map.groupBy(options.labels, (label) => label.group?.name || '');
+                return [
+                    ...groups,
+                ].toSorted(([firstName], [secondName]) => {
                     return firstName.localeCompare(secondName);
-                })
-                .map(
-                    ([
-                        groupName,
-                        labels,
-                    ]) => {
-                        return html`
-                            ${groupName
-                                ? html`
-                                      <span class="group-label">${groupName}</span>
-                                  `
-                                : nothing}
-                            ${renderMenuItemEntries(
-                                labels.map((label): ViraMenuItemEntry => {
-                                    return {
-                                        content: renderOption(
-                                            html`
-                                                <span
-                                                    class="label-dot"
-                                                    style=${css`
-                                                        background-color: ${toLinearCssColor(
-                                                            label.color,
-                                                        )};
-                                                    `}
-                                                ></span>
-                                            `,
-                                            label.name,
-                                        ),
-                                        selected: values.labels.some((existing) => {
-                                            return existing.id === label.id;
-                                        }),
-                                        keepOpenAfterInteraction: true,
-                                        onClick() {
-                                            const labels = toggleLabel({
-                                                labels: values.labels,
-                                                label,
-                                            });
-                                            pick({
-                                                changes: {
-                                                    labelIds: labels.map((picked) => picked.id),
-                                                },
-                                                values: {
-                                                    ...values,
-                                                    labels,
-                                                },
-                                            });
-                                        },
-                                    };
-                                }),
-                            )}
-                        `;
-                    },
-                );
+                });
+            });
+            return labelGroups.map(
+                ([
+                    groupName,
+                    labels,
+                ]) => {
+                    return html`
+                        ${groupName
+                            ? html`
+                                  <span class="group-label">${groupName}</span>
+                              `
+                            : nothing}
+                        ${renderMenuItemEntries(
+                            labels.map((label): ViraMenuItemEntry => {
+                                return {
+                                    content: renderOption(
+                                        html`
+                                            <span
+                                                class="label-dot"
+                                                style=${css`
+                                                    background-color: ${toLinearCssColor(
+                                                        label.color,
+                                                    )};
+                                                `}
+                                            ></span>
+                                        `,
+                                        label.name,
+                                    ),
+                                    selected: selectedLabelIds.has(label.id),
+                                    keepOpenAfterInteraction: true,
+                                    onClick() {
+                                        const labels = toggleLabel({
+                                            labels: values.labels,
+                                            label,
+                                        });
+                                        pick({
+                                            changes: {
+                                                labelIds: labels.map((picked) => picked.id),
+                                            },
+                                            values: {
+                                                ...values,
+                                                labels,
+                                            },
+                                        });
+                                    },
+                                };
+                            }),
+                        )}
+                    `;
+                },
+            );
         },
     },
     [LinearField.Project]: {
@@ -411,7 +447,7 @@ const fieldPickers: Readonly<
             const icon = renderFaintIcon(projectIcon);
             return showsText ? renderOption(icon, 'Add to project') : icon;
         },
-        renderMenu({values, options, pick}) {
+        renderTeamMenu({values, options, pick}) {
             return renderMenuItemEntries([
                 {
                     content: renderOption(renderFaintIcon(projectIcon), 'No project'),
@@ -529,35 +565,42 @@ export const VirLinearFieldPicker = defineAppElement<{
             color: ${viraThemeByKeys.grey.foreground.placeholder.foreground.value};
         }
     `,
-    render({inputs, state, updateState, dispatch, events}) {
+    render({host, inputs, state, updateState, dispatch, events}) {
         const picker = fieldPickers[inputs.field];
-        /** Undefined until a picker for the team first opens and loads them. */
-        const teamOptions =
-            inputs.linearState.teamOptions.value[
-                toTeamOptionsKey({
-                    accountId: inputs.accountId,
-                    teamId: inputs.teamId,
-                })
-            ];
         const params: PickerParams = {
             values: inputs.values,
             showsText: !!inputs.showsText,
         };
 
+        function readTeamOptions() {
+            return inputs.linearState.teamOptions.value[toTeamOptionsKey(inputs)];
+        }
+
         function renderMenu() {
             if (!state.isOpen) {
                 return nothing;
-            } else if (teamOptions) {
+            }
+
+            function pick(selection: IssueFieldPick) {
+                dispatch(
+                    new events.pick({
+                        detail: selection,
+                    }),
+                );
+            }
+
+            if ('renderMenu' in picker) {
                 return picker.renderMenu({
                     ...params,
+                    pick,
+                });
+            }
+            const teamOptions = readTeamOptions();
+            if (teamOptions) {
+                return picker.renderTeamMenu({
+                    ...params,
                     options: teamOptions,
-                    pick(pick) {
-                        dispatch(
-                            new events.pick({
-                                detail: pick,
-                            }),
-                        );
-                    },
+                    pick,
                 });
             } else {
                 return html`
@@ -577,12 +620,15 @@ export const VirLinearFieldPicker = defineAppElement<{
                     updateState({
                         isOpen: event.detail,
                     });
-                    if (event.detail) {
+                    if (event.detail && 'renderTeamMenu' in picker && !readTeamOptions()) {
                         await ensureTeamOptions({
                             state: inputs.linearState,
                             accountId: inputs.accountId,
                             teamId: inputs.teamId,
                         });
+                        if (state.isOpen && readTeamOptions()) {
+                            host.requestUpdate();
+                        }
                     }
                 })}
             >

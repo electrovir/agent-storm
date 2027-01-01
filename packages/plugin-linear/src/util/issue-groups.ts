@@ -358,6 +358,15 @@ function toEntries({
     issues: ReadonlyArray<Readonly<LinearIssueRow>>;
     display: Readonly<LinearDisplay>;
 }>) {
+    if (!display.isNested && !display.showsParents) {
+        return issues.map((issue) => {
+            return {
+                kind: IssueEntryKind.Issue,
+                issue,
+                depth: 0,
+            } satisfies IssueEntry;
+        });
+    }
     const issueIds = new Set(issues.map((issue) => issue.id));
     function isNestedUnderParent(issue: Readonly<LinearIssueRow>) {
         return display.isNested && !!issue.parent && issueIds.has(issue.parent.id);

@@ -716,38 +716,35 @@ const maxIssuePages = 5;
 async function readIssuePages({
     readPage,
     request,
-    pageIndex,
+    previousPages = [],
 }: Readonly<{
     readPage: (request: IssuePageRequest) => Promise<IssuePage>;
     request: IssuePageRequest;
-    pageIndex: number;
+    previousPages?: ReadonlyArray<ReadonlyArray<RawIssueRow>> | undefined;
 }>): Promise<{
     issues: RawIssueRow[];
     isTruncated: boolean;
 }> {
     const page = await readPage(request);
-    const isLastPage = !page.pageInfo.hasNextPage || !page.pageInfo.endCursor;
-    if (isLastPage || pageIndex + 1 >= maxIssuePages) {
+    const nextCursor = page.pageInfo.hasNextPage && page.pageInfo.endCursor;
+    const pages = [
+        ...previousPages,
+        page.nodes,
+    ];
+    if (!nextCursor || pages.length >= maxIssuePages) {
         return {
-            issues: page.nodes,
-            isTruncated: !isLastPage,
+            issues: pages.flat(),
+            isTruncated: !!nextCursor,
         };
     }
-    const rest = await readIssuePages({
+    return await readIssuePages({
         readPage,
         request: {
             ...request,
-            after: page.pageInfo.endCursor || undefined,
+            after: nextCursor,
         },
-        pageIndex: pageIndex + 1,
+        previousPages: pages,
     });
-    return {
-        issues: [
-            ...page.nodes,
-            ...rest.issues,
-        ],
-        isTruncated: rest.isTruncated,
-    };
 }
 
 export async function readIssueList({
@@ -781,7 +778,6 @@ export async function readIssueList({
                 filters: toIssueFilters(preferences),
                 sort: toIssueSort(preferences),
             },
-            pageIndex: 0,
         }),
     ]);
     return {
@@ -1097,21 +1093,21 @@ export function toCommentThreads(
     >,
 ) {
     const sorted = comments.toSorted((first, second) => first.createdAtMs - second.createdAtMs);
-    const readIds = sorted.map((comment) => comment.id);
+    const readIds = new Set(sorted.map((comment) => comment.id));
+    const repliesByParentId = Map.groupBy(sorted, (comment) => comment.parentId);
     return sorted
-        .filter((comment) => !readIds.includes(comment.parentId))
+        .filter((comment) => !readIds.has(comment.parentId))
         .map((thread) => {
             return {
                 ...omitObjectKeys(thread, [
                     'parentId',
                 ]),
-                replies: sorted
-                    .filter((reply) => reply.parentId === thread.id)
-                    .map((reply) => {
+                replies:
+                    repliesByParentId.get(thread.id)?.map((reply) => {
                         return omitObjectKeys(reply, [
                             'parentId',
                         ]);
-                    }),
+                    }) || [],
             };
         });
 }

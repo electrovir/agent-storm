@@ -1,6 +1,9 @@
-import {assert} from '@augment-vir/assert';
+import {assert, assertWrap} from '@augment-vir/assert';
+import {createArray} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
-import {deleteComment, toCommentThreads} from './linear-queries.js';
+import {LinearListKind} from '../linear-api.js';
+import {rawIssueRowShape} from './linear-issue-rows.js';
+import {deleteComment, readIssueList, toCommentThreads} from './linear-queries.js';
 
 function createComment({
     id,
@@ -87,6 +90,66 @@ describe(toCommentThreads.name, () => {
                 replies: [],
             },
         ]);
+    });
+});
+
+describe(readIssueList.name, () => {
+    it('preserves issue order and caps a list at five pages', async () => {
+        const emptyConnection = {
+            nodes: [],
+        };
+        const rows = createArray(5, (index) => {
+            return {
+                ...rawIssueRowShape.default,
+                id: `issue-${index}`,
+                identifier: `FIX-${index}`,
+                title: `Issue ${index}`,
+                createdAt: '2026-12-20T00:00:00Z',
+                updatedAt: '2026-12-25T00:00:00Z',
+                labels: emptyConnection,
+                children: emptyConnection,
+                attachments: emptyConnection,
+            };
+        });
+        const originalFetch = globalThis.fetch;
+        let requests = 0;
+        globalThis.fetch = () => {
+            const row = assertWrap.isDefined(rows[requests++]);
+            return Promise.resolve(
+                Response.json({
+                    data: {
+                        issues: {
+                            nodes: [row],
+                            pageInfo: {
+                                hasNextPage: true,
+                                endCursor: `page-${requests}`,
+                            },
+                        },
+                    },
+                }),
+            );
+        };
+        try {
+            const {issues, isTruncated} = await readIssueList({
+                apiKey: 'fixture-key',
+                kind: LinearListKind.Team,
+                id: 'fixture-team',
+            });
+            assert.deepEquals(
+                {
+                    ids: issues.map(({id}) => id),
+                    isTruncated,
+                    requests,
+                },
+                {
+                    ids: rows.map(({id}) => id),
+                    isTruncated: true,
+                    requests: 5,
+                },
+            );
+        } finally {
+            globalThis.fetch = originalFetch;
+        }
     });
 });
 

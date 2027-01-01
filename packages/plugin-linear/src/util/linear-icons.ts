@@ -1,5 +1,5 @@
 // cspell:word unstarted
-import {type SelectFrom} from '@augment-vir/common';
+import {mapObjectValues, type SelectFrom} from '@augment-vir/common';
 import {css, html, svg, type HtmlInterpolation} from 'element-vir';
 import {viraThemeByKeys} from 'vira';
 import {
@@ -146,9 +146,9 @@ function renderPriorityBars(filledCount: number) {
     });
 }
 
-const priorityIcons: Readonly<Record<LinearPriority, () => HtmlInterpolation>> = {
-    [LinearPriority.None]() {
-        return svg`
+const priorityIcons = mapObjectValues(
+    {
+        [LinearPriority.None]: svg`
             <path
                 d="M2.5 7h2M6 7h2M9.5 7h2"
                 stroke="currentColor"
@@ -156,10 +156,8 @@ const priorityIcons: Readonly<Record<LinearPriority, () => HtmlInterpolation>> =
                 stroke-linecap="round"
                 opacity="0.6"
             />
-        `;
-    },
-    [LinearPriority.Urgent]() {
-        return svg`
+        `,
+        [LinearPriority.Urgent]: svg`
             <rect
                 x="1"
                 y="1"
@@ -172,23 +170,20 @@ const priorityIcons: Readonly<Record<LinearPriority, () => HtmlInterpolation>> =
             />
             <path d="M7 3.8v4" stroke="white" stroke-width="1.6" stroke-linecap="round" />
             <circle cx="7" cy="10.2" r="0.9" fill="white" />
+        `,
+        [LinearPriority.High]: renderPriorityBars(3),
+        [LinearPriority.Medium]: renderPriorityBars(2),
+        [LinearPriority.Low]: renderPriorityBars(1),
+    } satisfies Record<LinearPriority, HtmlInterpolation>,
+    (_priority, contents) => {
+        return html`
+            <svg class="linear-icon" viewBox="0 0 14 14">${contents}</svg>
         `;
     },
-    [LinearPriority.High]() {
-        return renderPriorityBars(3);
-    },
-    [LinearPriority.Medium]() {
-        return renderPriorityBars(2);
-    },
-    [LinearPriority.Low]() {
-        return renderPriorityBars(1);
-    },
-};
+);
 
 export function renderPriorityIcon(priority: LinearPriority) {
-    return html`
-        <svg class="linear-icon" viewBox="0 0 14 14">${priorityIcons[priority]()}</svg>
-    `;
+    return priorityIcons[priority];
 }
 
 /** The user's picture, or their initial when they have none. A dashed circle for nobody. */

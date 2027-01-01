@@ -79,6 +79,43 @@ function summarize(groups: ReturnType<typeof groupIssues>) {
 }
 
 describe(groupIssues.name, () => {
+    it('keeps flat rows in list order without indexing issue IDs', () => {
+        const parent = createIssue('ENG-1');
+        const child = createIssue('ENG-2', {
+            parent: toParent(parent),
+        });
+        let parentIdReads = 0;
+        const groups = groupIssues({
+            issues: [
+                child,
+                {
+                    ...parent,
+                    get id() {
+                        parentIdReads++;
+                        return parent.id;
+                    },
+                },
+            ],
+            display: flatIssueDisplay,
+        });
+        assert.deepEquals(summarize(groups), [
+            {
+                title: '',
+                count: 2,
+                subGroups: [
+                    {
+                        title: '',
+                        rows: [
+                            child.identifier,
+                            parent.identifier,
+                        ],
+                    },
+                ],
+            },
+        ]);
+        assert.strictEquals(parentIdReads, 0);
+    });
+
     it('orders state groups like Linear and keeps list order within a group', () => {
         assert.deepEquals(
             summarize(
