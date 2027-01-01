@@ -60,6 +60,7 @@ import {
     getGitInfo,
     getRepoSlug,
     GitHubPollingError,
+    githubRateLimitRetryDelay,
     listenToGitInfoChanges,
     listWorktreeRootChildren,
     prInfoShape,
@@ -242,12 +243,15 @@ function markAutoDisabled({
     resumeAtMs: number | undefined;
 }>): void {
     const wasDisabled = isAutoDisabled();
+    const now = Date.now();
     const backoffMs =
         resumeAtMs == undefined
             ? convertDuration(autoDisableDurationByReason[reason], {
                   milliseconds: true,
               }).milliseconds
-            : Math.max(0, resumeAtMs - Date.now());
+            : resumeAtMs > now
+              ? resumeAtMs - now
+              : githubRateLimitRetryDelay.milliseconds;
     githubPollingState.autoDisable = {
         reason,
         /**
@@ -255,7 +259,7 @@ function markAutoDisabled({
          * resume polling early only to hit the limit again.
          */
         disabledUntilMs: Math.max(
-            Date.now() + backoffMs,
+            now + backoffMs,
             (wasDisabled && githubPollingState.autoDisable?.disabledUntilMs) || 0,
         ),
     };

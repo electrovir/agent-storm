@@ -69,6 +69,8 @@ For runs of failures with no recorded HTTP status, compare their durations and q
 
 Subtract `durationMs` from each GitHub call’s log timestamp to estimate when it started. If several requests from the same poll were already in flight at its first refusal, check where the caller starts them before seeing the shared pause.
 
+For a primary limit refusal, compare the exhausted budget’s reset time with the response timestamp. If the deadline had passed, check whether queued calls still reached GitHub before the shared pause took effect.
+
 For each one, find what sent the requests, and what else was calling the same service in the minutes before it. For GitHub, the `gh-call` entries show both for the last day, except for `gh` commands that chats and bots run themselves, which spend the same limits. Then make agent-storm send less: drop requests nobody needs, merge or share the rest, cache answers, spread bursts out, and let every caller of a service see that it is paused. Wait as long as the service says to, such as in `Retry-After`. More or faster retries are not a fix. Never call the service to reproduce a refusal: test against a simulated response.
 
 A used-up plan, such as "You've hit your 5-hour limit", is not a request-rate problem. Fewer AI tokens is the goal that helps there.

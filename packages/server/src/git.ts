@@ -42,9 +42,7 @@ import {
     tryGit,
 } from 'agent-storm-util';
 import {
-    calculateRelativeDate,
     convertDuration,
-    getNowInUtcTimezone,
     maybeCreateFullDate,
     toTimestamp,
     utcTimezone,
@@ -721,10 +719,10 @@ function looksUnauthenticated(stderr: string): boolean {
     );
 }
 
-/** Fallback when a secondary rate limit has no retry deadline. */
-const secondaryRateLimitWait: AnyDuration = {
-    minutes: 1,
-};
+/** Fallback for a secondary limit without a deadline or when a supplied deadline has elapsed. */
+export const githubRateLimitRetryDelay = {
+    milliseconds: 60_000,
+} as const satisfies AnyDuration;
 
 /**
  * Uses the response that rejected the request, since `gh api rate_limit` can report a different
@@ -740,8 +738,7 @@ export function readRateLimitResumeAtMs(headers: string) {
         return retryAtMs;
     }
     return Number(remaining)
-        ? (retryAtMs ??
-              toTimestamp(calculateRelativeDate(getNowInUtcTimezone(), secondaryRateLimitWait)))
+        ? (retryAtMs ?? Date.now() + githubRateLimitRetryDelay.milliseconds)
         : Math.max(Number(reset) * 1000, retryAtMs ?? 0);
 }
 

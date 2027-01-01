@@ -1,16 +1,80 @@
+import {GitHubPollingDisableReason} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
-import {
+import {convertDuration} from 'date-vir';
+import {mkdtempSync, rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {mock} from 'node:test';
+
+const dataDir = mkdtempSync(join(tmpdir(), 'agent-storm-folder-info-'));
+process.env.AGENT_STORM_DATA_DIR = dataDir;
+process.once('exit', () => {
+    rmSync(dataDir, {
+        recursive: true,
+        force: true,
+    });
+});
+
+const {
     coldRepoPrTtl,
     computeRepoPrRefreshTtlByRepo,
     filterVisibleTargets,
     hotRepoPrTtl,
     isFolderRefreshDue,
-} from './folder-info.js';
+    pauseGitHubForRateLimit,
+    readGitHubPause,
+} = await import('./folder-info.js');
+const {updateAppState} = await import('./app-state.js');
 
 const nowMs = 1_800_000_000_000;
 const minuteMs = 60 * 1000;
 const dayMs = 24 * 60 * minuteMs;
+
+describe(pauseGitHubForRateLimit.name, () => {
+    it('keeps the shared pause active when a refusal carries an expired reset time', async () => {
+        const start = nowMs + 250;
+        const minute = convertDuration(
+            {
+                minutes: 1,
+            },
+            {
+                milliseconds: true,
+            },
+        );
+        mock.timers.enable({
+            apis: ['Date'],
+            now: start,
+        });
+        try {
+            const expiredReset = [
+                'HTTP/2 403',
+                'X-RateLimit-Remaining: 0',
+                `X-RateLimit-Reset: ${Math.floor(start / 1000)}`,
+            ].join('\r\n');
+            await pauseGitHubForRateLimit('The GraphQL budget ran out.', expiredReset);
+            assert.deepEquals(readGitHubPause(), {
+                reason: GitHubPollingDisableReason.RateLimited,
+                resumeAtMs: start + minute.milliseconds,
+            });
+
+            await pauseGitHubForRateLimit(
+                'The GraphQL budget is still exhausted.',
+                `${expiredReset}\r\nRetry-After: 120`,
+            );
+            await pauseGitHubForRateLimit('Another request was refused.', expiredReset);
+            assert.deepEquals(readGitHubPause(), {
+                reason: GitHubPollingDisableReason.RateLimited,
+                resumeAtMs: start + 2 * minute.milliseconds,
+            });
+            mock.timers.setTime(start + 2 * minute.milliseconds);
+            assert.isUndefined(readGitHubPause());
+        } finally {
+            mock.timers.reset();
+            await updateAppState(() => undefined);
+        }
+    });
+});
 
 const repoPath = '/repos/solo';
 const rootPath = '/repos/root';
