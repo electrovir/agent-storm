@@ -26,6 +26,7 @@ import {
     getCachedFolders,
     holdFolderPrStatus,
     listFolderPrStatuses,
+    listWorktreeFolders,
     listenToFolderPrChanges,
     listenToNewFolderPrs,
     pauseGitHubForRateLimit,
@@ -91,6 +92,7 @@ export const pluginServerHost = {
     loadFolderSettings,
     readConfigFileFresh: runSettingsFileInProcess,
     listFolders: getCachedFolders,
+    listWorktreeFolders,
     async unhideThreadRepos(threads) {
         const isHidden = getActivityLookup({
             kind: ActivityKind.Hidden,

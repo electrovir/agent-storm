@@ -1378,7 +1378,7 @@ export const VirAiChatTimeline = defineAppElement<{
                     () => {
                         return items.map((item) => {
                             return html`
-                                <div class="user-entry" data-turn-id=${item.id}>
+                                <div class="user-entry user-turn" data-turn-id=${item.id}>
                                     <h3 hidden>You</h3>
                                     ${guard(
                                         [

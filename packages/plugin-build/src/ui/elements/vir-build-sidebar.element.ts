@@ -143,9 +143,19 @@ const emptySidebarThreadActivity: SidebarThreadActivity = {
     hasUnreadReply: false,
     hasActiveChat: false,
 };
-const chatActivityByList = new WeakMap<
-    BuildState['chats']['value'],
-    ReturnType<typeof collectChatActivity>
+const chatActivityByState = new WeakMap<
+    Readonly<BuildState['chats']>,
+    Readonly<{
+        chats: BuildState['chats']['value'];
+        activity: ReturnType<typeof collectChatActivity>;
+    }>
+>();
+const folderDotsByActivity = new WeakMap<
+    ReturnType<typeof collectChatActivity>['activityBySidebarId'],
+    WeakMap<
+        ReadonlyArray<Readonly<SidebarThread>>,
+        (typeof sidebarStatusDisplays)[ThreadStatus]['folderDot']
+    >
 >();
 /** Skips recollecting the folders with working or asking panes while the pane list is unchanged. */
 const paneActivityByList = new WeakMap<
@@ -209,7 +219,15 @@ function threadFromRowEvent(event: Event) {
     }).instanceInputs.thread;
 }
 
-function collectChatActivity(chats: BuildState['chats']['value']) {
+function collectChatActivity({
+    chats,
+    previousActivity,
+    previousMessageAt,
+}: Readonly<{
+    chats: BuildState['chats']['value'];
+    previousActivity: ReadonlyMap<SidebarThread['id'], SidebarThreadActivity> | undefined;
+    previousMessageAt: ReadonlyMap<SidebarThread['id'], number> | undefined;
+}>) {
     const activityBySidebarId = new Map<SidebarThread['id'], SidebarThreadActivity>();
     const latestChatBySidebarId = new Map<SidebarThread['id'], Readonly<Thread>>();
     const messageAtBySidebarId = new Map<SidebarThread['id'], number>();
@@ -219,16 +237,29 @@ function collectChatActivity(chats: BuildState['chats']['value']) {
             return;
         }
         const existing = activityBySidebarId.get(sidebarThreadId);
-        activityBySidebarId.set(sidebarThreadId, {
-            status:
-                existing && statusPriority[existing.status] > statusPriority[chat.status]
-                    ? existing.status
-                    : chat.status,
-            isAskingQuestion: !!existing?.isAskingQuestion || chat.isAskingQuestion,
-            backgroundTaskCount: (existing?.backgroundTaskCount ?? 0) + chat.backgroundTaskCount,
-            hasUnreadReply: !!existing?.hasUnreadReply || chat.hasUnreadReply,
-            hasActiveChat: true,
-        });
+        const previous = previousActivity?.get(sidebarThreadId);
+        const status =
+            existing && statusPriority[existing.status] > statusPriority[chat.status]
+                ? existing.status
+                : chat.status;
+        const isAskingQuestion = !!existing?.isAskingQuestion || chat.isAskingQuestion;
+        const backgroundTaskCount = (existing?.backgroundTaskCount ?? 0) + chat.backgroundTaskCount;
+        const hasUnreadReply = !!existing?.hasUnreadReply || chat.hasUnreadReply;
+        activityBySidebarId.set(
+            sidebarThreadId,
+            previous?.status === status &&
+                previous.isAskingQuestion === isAskingQuestion &&
+                previous.backgroundTaskCount === backgroundTaskCount &&
+                previous.hasUnreadReply === hasUnreadReply
+                ? previous
+                : {
+                      status,
+                      isAskingQuestion,
+                      backgroundTaskCount,
+                      hasUnreadReply,
+                      hasActiveChat: true,
+                  },
+        );
         const previousLatest = latestChatBySidebarId.get(sidebarThreadId);
         if (!previousLatest || chat.updatedAt > previousLatest.updatedAt) {
             latestChatBySidebarId.set(sidebarThreadId, chat);
@@ -238,11 +269,45 @@ function collectChatActivity(chats: BuildState['chats']['value']) {
             Math.max(messageAtBySidebarId.get(sidebarThreadId) ?? 0, chat.lastUserMessageAt),
         );
     });
+
+    function readMessageTimes() {
+        if (previousMessageAt?.size !== messageAtBySidebarId.size) {
+            return messageAtBySidebarId;
+        }
+        for (const [
+            sidebarThreadId,
+            messageAt,
+        ] of messageAtBySidebarId) {
+            if (!Object.is(previousMessageAt.get(sidebarThreadId), messageAt)) {
+                return messageAtBySidebarId;
+            }
+        }
+        return previousMessageAt;
+    }
+
     return {
         activityBySidebarId,
         latestChatBySidebarId,
-        messageAtBySidebarId,
+        messageAtBySidebarId: readMessageTimes(),
     };
+}
+
+function readChatActivity(chatState: Readonly<BuildState['chats']>) {
+    const chats = chatState.value;
+    const previous = chatActivityByState.get(chatState);
+    if (previous?.chats === chats) {
+        return previous.activity;
+    }
+    const activity = collectChatActivity({
+        chats,
+        previousActivity: previous?.activity.activityBySidebarId,
+        previousMessageAt: previous?.activity.messageAtBySidebarId,
+    });
+    chatActivityByState.set(chatState, {
+        chats,
+        activity,
+    });
+    return activity;
 }
 
 function collectPaneActivity(paneThreads: BuildState['paneThreads']['value']) {
@@ -691,10 +756,7 @@ export const VirBuildSidebar = defineAppElement<{
         const isMobile = inputs.context.screenSize === ScreenSize.Mobile;
         const search = state.search;
         const threads = inputs.buildState.threads.value;
-        const chats = inputs.buildState.chats.value;
-        const chatActivity = getOrSetFromMap(chatActivityByList, chats, () => {
-            return collectChatActivity(chats);
-        });
+        const chatActivity = readChatActivity(inputs.buildState.chats);
         const paneThreads = inputs.buildState.paneThreads.value;
         const paneActivity = getOrSetFromMap(paneActivityByList, paneThreads, () => {
             return collectPaneActivity(paneThreads);
@@ -1219,6 +1281,26 @@ export const VirBuildSidebar = defineAppElement<{
             }
         }
 
+        function findFolderDot(threads: ReadonlyArray<Readonly<SidebarThread>>) {
+            const dotsByThreadList = getOrSetFromMap(
+                folderDotsByActivity,
+                chatActivity.activityBySidebarId,
+                () => new WeakMap(),
+            );
+            return getOrSetFromMap(dotsByThreadList, threads, () => {
+                for (const {id} of threads) {
+                    const dot =
+                        sidebarStatusDisplays[
+                            chatActivity.activityBySidebarId.get(id)?.status || ThreadStatus.Idle
+                        ].folderDot;
+                    if (dot) {
+                        return dot;
+                    }
+                }
+                return undefined;
+            });
+        }
+
         function renderFolder(
             group: Readonly<ThreadRepoGroup>,
             siblings: ReadonlyArray<ThreadRepoGroup>,
@@ -1230,16 +1312,7 @@ export const VirBuildSidebar = defineAppElement<{
             const isCollapsed = collapsedRepoPaths?.has(group.repo.path) ?? false;
             const isDrafting =
                 draftRepoPath === group.repo.path && inputs.route.subPaths[0] === newThreadSubPath;
-            const folderDot = isCollapsed
-                ? group.threads
-                      .map((thread) => {
-                          return sidebarStatusDisplays[
-                              chatActivity.activityBySidebarId.get(thread.id)?.status ||
-                                  ThreadStatus.Idle
-                          ].folderDot;
-                      })
-                      .find(check.isTruthy)
-                : undefined;
+            const folderDot = isCollapsed ? findFolderDot(group.threads) : undefined;
             /** Counted before search filtering. */
             const threadCount = (searchThreadsByRepo?.get(group.repo.path) || group.threads).length;
             const isHidden = !!reposByPath?.get(group.repo.path)?.hiddenAtMs;

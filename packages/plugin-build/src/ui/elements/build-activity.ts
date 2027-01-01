@@ -64,15 +64,24 @@ import {aiChatPane} from './ai-chat-pane.js';
 import {VirAiChat} from './vir-ai-chat.element.js';
 import {VirBuildSidebar} from './vir-build-sidebar.element.js';
 
+const messageCountsByChatList = new WeakMap<
+    BuildState['chats']['value'],
+    ReadonlyMap<SidebarThreadId, number>
+>();
+
 /** The sidebar thread's message count across all of its chats. */
-function countThreadMessages(
-    chats: BuildState['chats']['value'],
-    sidebarThreadId: SidebarThread['id'],
-) {
+function countThreadMessages(chats: BuildState['chats']['value'], threadId: SidebarThreadId) {
+    const messageCounts = getOrSetFromMap(messageCountsByChatList, chats, () => {
+        const counts = new Map<SidebarThreadId, number>();
+        chats.forEach(({sidebarThreadId, userMessageCount}) => {
+            if (sidebarThreadId != undefined) {
+                counts.set(sidebarThreadId, (counts.get(sidebarThreadId) ?? 0) + userMessageCount);
+            }
+        });
+        return counts;
+    });
     return {
-        userMessageCount: chats.reduce((count, chat) => {
-            return count + (chat.sidebarThreadId === sidebarThreadId ? chat.userMessageCount : 0);
-        }, 0),
+        userMessageCount: messageCounts.get(threadId) ?? 0,
     };
 }
 

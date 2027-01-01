@@ -565,6 +565,7 @@ export function toThreadItem({
         {createdAt: Date | number | string; updatedAt: Date | number | string}
     >
 >): ThreadItem {
+    const creationTime = readThreadItemTimestamp(createdAt);
     return {
         id,
         threadId: threadId satisfies string as ChatThreadId,
@@ -578,8 +579,8 @@ export function toThreadItem({
                 : assertWrapValidShape(JSON.parse(imagePaths), storedImagePathsShape),
         kind: assertWrap.isEnumValue(kind, ThreadItemKind),
         status: assertWrap.isEnumValue(status, ThreadItemStatus),
-        createdAt: readThreadItemTimestamp(createdAt),
-        updatedAt: readThreadItemTimestamp(updatedAt),
+        createdAt: creationTime,
+        updatedAt: updatedAt === createdAt ? creationTime : readThreadItemTimestamp(updatedAt),
     };
 }
 
@@ -1421,18 +1422,16 @@ export function createThreadStore({
                     select: readThreadSelect,
                 }),
             ]);
-            /**
-             * A message bumps its chat's row and not the sidebar thread's. The rows are newest
-             * first, so reversing them leaves each sidebar thread's newest chat in the map.
-             */
-            const latestChatUpdates = new Map(
-                chatRows.toReversed().map(({sidebarThreadId, updatedAt}) => {
-                    return [
-                        sidebarThreadId,
-                        updatedAt,
-                    ];
-                }),
-            );
+            /** Messages bump the timestamp on their chat row. */
+            const latestChatUpdates = new Map<
+                (typeof sidebarRows)[number]['id'],
+                (typeof chatRows)[number]['updatedAt']
+            >();
+            chatRows.forEach(({sidebarThreadId, updatedAt}) => {
+                if (sidebarThreadId != undefined && !latestChatUpdates.has(sidebarThreadId)) {
+                    latestChatUpdates.set(sidebarThreadId, updatedAt);
+                }
+            });
             const threads = sidebarRows
                 .map((row) => {
                     return toSidebarThread({

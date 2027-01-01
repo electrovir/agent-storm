@@ -1,12 +1,12 @@
 import {PrReviewNotReadyReason, PrStatus, WatchModeStatus} from '@agent-storm/common';
-import {assert} from '@augment-vir/assert';
+import {assert, assertWrap} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {afterEach} from 'node:test';
 import {
     applyPluginPrStatusOverrides,
     archiveRepoThreads,
+    createPluginWatchModeReader,
     isFolderBusyInPlugins,
-    readPluginWatchMode,
     setPluginFolderHooks,
     setPluginWatchMode,
 } from './plugin-folder-hooks.js';
@@ -196,8 +196,8 @@ describe('plugin folder hooks', () => {
         );
     });
 
-    it('reads Watch status in plugin order with each hook as its receiver', () => {
-        assert.isUndefined(readPluginWatchMode(branch.folder));
+    it('reads Watch status from a snapshot in plugin order with each hook as its receiver', () => {
+        assert.isUndefined(createPluginWatchModeReader());
         const watching = {
             status: WatchModeStatus.Watching,
             message: '',
@@ -218,7 +218,6 @@ describe('plugin folder hooks', () => {
             pluginId: 'first-plugin',
             hooks: firstHooks,
         });
-        assert.deepEquals(readPluginWatchMode(branch.folder), watching);
         const secondHooks = {
             readWatchMode() {
                 assert.strictEquals(this, secondHooks);
@@ -229,11 +228,13 @@ describe('plugin folder hooks', () => {
             pluginId: 'second-plugin',
             hooks: secondHooks,
         });
-        assert.deepEquals(readPluginWatchMode(branch.folder), watching);
+        const readWatchMode = assertWrap.isDefined(createPluginWatchModeReader());
+        assert.deepEquals(readWatchMode(branch.folder), watching);
         setPluginFolderHooks({
             pluginId: 'first-plugin',
             hooks: undefined,
         });
-        assert.deepEquals(readPluginWatchMode(branch.folder), paused);
+        assert.deepEquals(readWatchMode(branch.folder), watching);
+        assert.deepEquals(createPluginWatchModeReader()?.(branch.folder), paused);
     });
 });

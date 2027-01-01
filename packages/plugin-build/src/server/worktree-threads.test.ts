@@ -1,4 +1,3 @@
-import {folderInfoShape} from '@agent-storm/common';
 import {assert} from '@augment-vir/assert';
 import {describe, it} from '@augment-vir/test';
 import {mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
@@ -7,20 +6,19 @@ import {join} from 'node:path';
 import {findUnthreadedWorktrees} from './worktree-threads.js';
 
 describe(findUnthreadedWorktrees.name, () => {
-    it('returns linked worktrees on a branch that no thread runs in', async () => {
+    it('returns linked worktrees that no thread runs in', async () => {
         const root = await mkdtemp(join(tmpdir(), 'worktree-threads-'));
         try {
             const folderPaths = {
                 unthreaded: join(root, 'unthreaded'),
                 threaded: join(root, 'threaded'),
-                detached: join(root, 'detached'),
+                missing: join(root, 'missing'),
                 clone: join(root, 'clone'),
             };
             await Promise.all(
                 [
                     folderPaths.unthreaded,
                     folderPaths.threaded,
-                    folderPaths.detached,
                 ].map(async (folder) => {
                     await mkdir(folder);
                     await writeFile(join(folder, '.git'), 'points at the repo');
@@ -34,14 +32,13 @@ describe(findUnthreadedWorktrees.name, () => {
                 folders: [
                     folderPaths.unthreaded,
                     folderPaths.threaded,
-                    folderPaths.detached,
                     folderPaths.clone,
+                    folderPaths.missing,
                 ].map((path) => {
                     return {
-                        ...folderInfoShape.default,
                         path,
-                        parentRepoPath: root,
-                        branch: path === folderPaths.detached ? undefined : 'some-branch',
+                        name: 'Worktree',
+                        branch: 'some-branch',
                     };
                 }),
                 findFoldersWithSidebarThreads(paths) {
@@ -49,6 +46,7 @@ describe(findUnthreadedWorktrees.name, () => {
                         folderPaths.unthreaded,
                         folderPaths.threaded,
                         folderPaths.clone,
+                        folderPaths.missing,
                     ]);
                     return new Set([
                         folderPaths.threaded,
@@ -68,24 +66,5 @@ describe(findUnthreadedWorktrees.name, () => {
                 force: true,
             });
         }
-    });
-
-    it('skips folders outside a worktree root', async () => {
-        assert.deepEquals(
-            await findUnthreadedWorktrees({
-                folders: [
-                    {
-                        ...folderInfoShape.default,
-                        path: '/repos/app',
-                        branch: 'main',
-                    },
-                ],
-                findFoldersWithSidebarThreads(paths) {
-                    assert.isLengthExactly(paths, 0);
-                    return new Set<string>();
-                },
-            }),
-            [],
-        );
     });
 });

@@ -166,13 +166,19 @@ export async function setPluginWatchMode(params: Readonly<{folder: string; isEna
     throw new Error('No running plugin has watch mode. Turn on the Review plugin.');
 }
 
-/** Each folder uses the first running plugin that has an answer for its Watch mode. */
-export function readPluginWatchMode(folder: string) {
-    for (const hooks of pluginFolderHooks.byMethod.readWatchMode) {
-        const watchMode = hooks.readWatchMode?.(folder);
-        if (watchMode != undefined) {
-            return watchMode;
-        }
+/** Captures the Watch hooks for a folder response. Each folder uses the first answer. */
+export function createPluginWatchModeReader() {
+    const watchHooks = pluginFolderHooks.byMethod.readWatchMode;
+    if (!watchHooks.length) {
+        return undefined;
     }
-    return undefined;
+    return function readWatchMode(folder: string) {
+        for (const hooks of watchHooks) {
+            const watchMode = hooks.readWatchMode?.(folder);
+            if (watchMode != undefined) {
+                return watchMode;
+            }
+        }
+        return undefined;
+    };
 }

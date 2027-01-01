@@ -296,15 +296,47 @@ describe(filterVisibleTargets.name, () => {
         );
     });
 
-    it('reuses the folder list when a restricted member can see every repo', () => {
+    it('reads the allowlist once and reuses the fully visible folder list', () => {
+        let pathReads = 0;
+        const folders = new Proxy(
+            [
+                repoPath,
+                rootPath,
+            ],
+            {
+                get(target, key, receiver) {
+                    if (key === '0' || key === '1') {
+                        pathReads++;
+                    }
+                    return Reflect.get(target, key, receiver);
+                },
+            },
+        );
         assert.strictEquals(
             filterVisibleTargets(targets, {
-                folders: [
-                    repoPath,
-                    rootPath,
-                ],
+                folders,
             }),
             targets,
+        );
+        assert.strictEquals(pathReads, folders.length);
+    });
+
+    it('checks access again when the layout moves between repos', () => {
+        const interleaved = [
+            ...worktreeTargets().toReversed(),
+            soloRepoTarget(),
+            ...worktreeTargets(),
+        ];
+        assert.deepEquals(
+            filterVisibleTargets(interleaved, {
+                folders: [rootPath],
+            }).map(({folder}) => folder),
+            [
+                worktreePath,
+                rootPath,
+                rootPath,
+                worktreePath,
+            ],
         );
     });
 });

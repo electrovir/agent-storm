@@ -48,7 +48,13 @@ export class FrameDecoder {
         if (pending) {
             buffer = pending;
             if (length > pending.length) {
-                buffer = Buffer.alloc(Math.max(length, pending.length * 2));
+                const firstFrameEnd =
+                    this.bufferedLength >= headerSize
+                        ? headerSize + pending.readUInt32BE(1)
+                        : Infinity;
+                buffer = Buffer.alloc(
+                    Math.max(length, Math.min(firstFrameEnd, pending.length * 2)),
+                );
                 pending.copy(buffer, 0, 0, this.bufferedLength);
             }
             chunk.copy(buffer, this.bufferedLength);
@@ -63,9 +69,14 @@ export class FrameDecoder {
                 break;
             }
             if (check.isEnumValue(type, FrameType)) {
+                const payload = buffer.subarray(payloadStart, frameEnd);
                 frames.push({
                     type,
-                    payload: Buffer.from(buffer.subarray(payloadStart, frameEnd)),
+                    /** Copy socket-owned chunks and avoid retaining adjacent frames. */
+                    payload:
+                        pending && offset === 0 && frameEnd === buffer.length
+                            ? payload
+                            : Buffer.from(payload),
                 });
             }
             offset = frameEnd;

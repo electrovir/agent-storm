@@ -169,7 +169,7 @@ describe(recordActivity.name, () => {
 });
 
 describe(addRepoActivity.name, () => {
-    it('projects only saved repos the account can access, in their saved order', () => {
+    it('reads the allowlist once and keeps visible repos in their saved order', () => {
         const repos = [
             {
                 path: '/repo-listed-first',
@@ -181,21 +181,32 @@ describe(addRepoActivity.name, () => {
                 path: '/repo-listed-last',
             },
         ];
-        const restrictedUser = {
-            ...member,
-            access: {
-                folders: [
-                    '/repo-listed-last',
-                    '/repo-listed-first',
-                ],
+        let allowlistReads = 0;
+        const folders = new Proxy(
+            [
+                '/repo-listed-last',
+                '/repo-listed-first',
+            ],
+            {
+                get(target, key, receiver) {
+                    if (key === '0' || key === '1') {
+                        allowlistReads++;
+                    }
+                    return Reflect.get(target, key, receiver);
+                },
             },
-        };
+        );
 
         assert.deepEquals(
             {
                 restricted: addRepoActivity({
                     repos,
-                    user: restrictedUser,
+                    user: {
+                        ...member,
+                        access: {
+                            folders,
+                        },
+                    },
                 }).map(({path}) => path),
                 noFolders: addRepoActivity({
                     repos,
@@ -205,6 +216,7 @@ describe(addRepoActivity.name, () => {
                     repos,
                     user: admin,
                 }).map(({path}) => path),
+                allowlistReads,
             },
             {
                 restricted: [
@@ -213,6 +225,7 @@ describe(addRepoActivity.name, () => {
                 ],
                 noFolders: [],
                 admin: repos.map(({path}) => path),
+                allowlistReads: folders.length,
             },
         );
     });

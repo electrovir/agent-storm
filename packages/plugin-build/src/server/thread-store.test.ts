@@ -2912,6 +2912,32 @@ describe(createThreadStore.name, () => {
                 title: 'second chat',
             });
             await store.markThreadUnread(firstChat.id);
+            await prismaClient.thread.update({
+                where: {
+                    id: firstChat.id,
+                },
+                data: {
+                    updatedAt: '1970-01-01T00:00:00.000Z',
+                },
+                select: {
+                    id: true,
+                },
+            });
+            const beforeClose = await store.listActiveThreadGroups();
+            assert.deepEquals(
+                beforeClose.threads.map((thread) => {
+                    return selectFrom(thread, {
+                        id: true,
+                        updatedAt: true,
+                    });
+                }),
+                [
+                    {
+                        id: sidebar.id,
+                        updatedAt: secondChat.updatedAt,
+                    },
+                ],
+            );
 
             await store.archiveThread(firstChat.id);
             const afterClose = await store.listActiveThreadGroups();

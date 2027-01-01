@@ -7,7 +7,7 @@ import {
     ScreenSize,
     VirSidebarLayout,
 } from '@agent-storm/core/frontend';
-import {css, html, nothing} from 'element-vir';
+import {css, html, noChange, nothing} from 'element-vir';
 import {VirMainTabs} from './vir-main-tabs.element.js';
 import {renderUpdateBanner, VirUpdateBanner} from './vir-update-banner.element.js';
 
@@ -86,18 +86,15 @@ export const VirActivityPanel = defineAppElement<{
             }
         `;
     },
-    render({inputs}) {
-        const definition = inputs.activity;
-        const context = inputs.context;
+    render({inputs: {activity: definition, context, route, isShown}}) {
         const activityState = context.activityStates[definition.id];
-        const route = inputs.route;
         /** An Activity tab has no room for the mobile menu, so it lays out as on desktop. */
         const isMobile = context.screenSize === ScreenSize.Mobile && !context.isInActivityTab;
         const content = definition.render({
             context,
             state: activityState,
             route,
-            isShown: inputs.isShown,
+            isShown,
         });
 
         return html`
@@ -127,10 +124,12 @@ export const VirActivityPanel = defineAppElement<{
                                             state: activityState,
                                             route,
                                         })}
-                                        ${renderUpdateBanner(
-                                            context.screenSize,
-                                            context.folderData.value.live?.updateStatus,
-                                        )}
+                                        ${isShown
+                                            ? renderUpdateBanner(
+                                                  context.screenSize,
+                                                  context.folderData.value.live?.updateStatus,
+                                              )
+                                            : noChange}
                                     </div>
                                 `}
                           ${content}

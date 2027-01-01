@@ -1,5 +1,4 @@
 import {
-    canAccessFolder,
     getMemberAccess,
     isOwnedByUser,
     savedRepoShape,
@@ -509,6 +508,7 @@ export function addRepoActivity({
     if (!repos.length || (access && !access.folders.length)) {
         return [];
     }
+    const allowedRepoPaths = access && new Set(access.folders);
     const visibleActivity = listVisibleActivity(user);
     const readInteractionTimestamp = visibleActivity.length
         ? createActivityTimestampLookup(visibleActivity, ActivityKind.Repo)
@@ -546,14 +546,16 @@ export function addRepoActivity({
         return row;
     }
 
-    return repos
-        .filter((repo) => {
-            return canAccessFolder({
-                access,
-                repoPath: repo.path,
-            });
-        })
-        .map((repo) => readActivityRow(repo, repo.path));
+    return filterMap(
+        repos,
+        (repo) => {
+            const path = repo.path;
+            return !allowedRepoPaths || allowedRepoPaths.has(path)
+                ? readActivityRow(repo, path)
+                : undefined;
+        },
+        check.isDefined,
+    );
 }
 
 /**

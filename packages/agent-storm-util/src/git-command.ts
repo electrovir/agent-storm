@@ -4,6 +4,7 @@ import {check} from '@augment-vir/assert';
 import {
     convertByteSize,
     extractErrorMessage,
+    getObjectTypedEntries,
     HttpStatus,
     removeDuplicates,
     typedObjectFromEntries,
@@ -39,6 +40,50 @@ export const readOnlyGitEnv = {
     ...process.env,
     GIT_OPTIONAL_LOCKS: '0',
 };
+
+function toGitConfigEnv(
+    entries: ReadonlyArray<
+        readonly [
+            string,
+            string,
+        ]
+    >,
+    startIndex = 0,
+) {
+    return {
+        GIT_CONFIG_COUNT: String(startIndex + entries.length),
+        ...typedObjectFromEntries(
+            entries.flatMap(
+                (
+                    [
+                        key,
+                        value,
+                    ],
+                    index,
+                ) => {
+                    const configIndex = startIndex + index;
+                    return [
+                        [
+                            `GIT_CONFIG_KEY_${configIndex}`,
+                            key,
+                        ],
+                        [
+                            `GIT_CONFIG_VALUE_${configIndex}`,
+                            value,
+                        ],
+                    ] as const;
+                },
+            ),
+        ),
+    };
+}
+
+const untrustedGitConfig = getObjectTypedEntries({
+    'core.fsmonitor': 'false',
+    'log.showSignature': 'false',
+    'diff.ignoreSubmodules': 'dirty',
+});
+const untrustedGitConfigEnv = toGitConfigEnv(untrustedGitConfig);
 
 /**
  * {@link readOnlyGitEnv} for git calls in `folder`. For a folder that isn't trusted, it also turns
@@ -82,65 +127,35 @@ export async function readFolderGitEnv(
      * A driver can't be unset through the environment. An empty command turns it off, as long as
      * the driver isn't also marked required.
      */
-    const overrides = [
-        [
-            'core.fsmonitor',
-            'false',
-        ],
-        [
-            'log.showSignature',
-            'false',
-        ],
-        [
-            'diff.ignoreSubmodules',
-            'dirty',
-        ],
-        ...removeDuplicates(filterDrivers).flatMap((driver) => {
-            return [
-                [
-                    `filter.${driver}.clean`,
-                    '',
-                ],
-                [
-                    `filter.${driver}.smudge`,
-                    '',
-                ],
-                [
-                    `filter.${driver}.process`,
-                    '',
-                ],
-                [
-                    `filter.${driver}.required`,
-                    'false',
-                ],
-            ];
-        }),
-    ];
+    const filterConfigEnv = filterDrivers.length
+        ? toGitConfigEnv(
+              removeDuplicates(filterDrivers).flatMap((driver) => {
+                  return [
+                      [
+                          `filter.${driver}.clean`,
+                          '',
+                      ],
+                      [
+                          `filter.${driver}.smudge`,
+                          '',
+                      ],
+                      [
+                          `filter.${driver}.process`,
+                          '',
+                      ],
+                      [
+                          `filter.${driver}.required`,
+                          'false',
+                      ],
+                  ];
+              }),
+              untrustedGitConfig.length,
+          )
+        : undefined;
     return {
         ...readOnlyGitEnv,
-        GIT_CONFIG_COUNT: String(overrides.length),
-        ...typedObjectFromEntries(
-            overrides.flatMap(
-                (
-                    [
-                        key,
-                        value,
-                    ],
-                    index,
-                ) => {
-                    return [
-                        [
-                            `GIT_CONFIG_KEY_${index}`,
-                            key,
-                        ],
-                        [
-                            `GIT_CONFIG_VALUE_${index}`,
-                            value,
-                        ],
-                    ] as const;
-                },
-            ),
-        ),
+        ...untrustedGitConfigEnv,
+        ...filterConfigEnv,
     };
 }
 

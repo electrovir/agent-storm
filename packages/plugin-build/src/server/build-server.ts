@@ -462,6 +462,20 @@ export default definePluginServer({
             });
         }
         const initialProcessIdsRead = readHostedProcessIds();
+        const providerStartup = Promise.all([
+            openClaudeSdk({
+                dataDir,
+                sessionStore: createClaudeSessionStore(prismaClient),
+                tempDir,
+            }),
+            openListingCache(dataDir),
+            openSpeedTierProblemStore(dataDir),
+        ]);
+        /**
+         * Node can report a rejection as unhandled while recovery and notification seeding are
+         * pending.
+         */
+        void providerStartup.catch(() => undefined);
         await refreshThreadAudiences();
         store.removePluginLaunchEnv().catch((error: unknown) => {
             log.warning(
@@ -510,17 +524,6 @@ export default definePluginServer({
         const stopFolderPrListener = host.listenToFolderPrChanges((folder) => {
             threadNotifier.observeFolder(folder);
         });
-        const providerStartup = Promise.all([
-            openClaudeSdk({
-                dataDir,
-                sessionStore: createClaudeSessionStore(prismaClient),
-                tempDir,
-            }),
-            openListingCache(dataDir),
-            openSpeedTierProblemStore(dataDir),
-        ]);
-        /** Node can report a rejection as unhandled while notifications are still loading. */
-        void providerStartup.catch(() => undefined);
         const [
             threads,
             sidebarThreads,
@@ -587,6 +590,9 @@ export default definePluginServer({
         async function syncUsageAuthMethods() {
             try {
                 const usageExports = await waitForPlugin(usageExportsKey);
+                if (!usageExports) {
+                    return;
+                }
                 const [
                     authMethods,
                     customProviders,
@@ -594,11 +600,16 @@ export default definePluginServer({
                     authMethodStore.list(),
                     customProviderStore.list(),
                 ]);
-                await usageExports?.syncSavedAuthMethods(
+                const customProvidersById = new Map<string, (typeof customProviders)[number]>();
+                customProviders.forEach((provider) => {
+                    getOrSetFromMap(customProvidersById, provider.id, () => provider);
+                });
+                await usageExports.syncSavedAuthMethods(
                     authMethods.map(({id, name, kind, color, customProviderId}) => {
-                        const customProvider = customProviders.find(
-                            (candidate) => candidate.id === customProviderId,
-                        );
+                        const customProvider =
+                            customProviderId == undefined
+                                ? undefined
+                                : customProvidersById.get(customProviderId);
                         return {
                             id,
                             name,
@@ -5367,7 +5378,7 @@ export default definePluginServer({
             try {
                 const moveStartCount = threadWorktreeMoves.startCount;
                 const worktrees = await findUnthreadedWorktrees({
-                    folders: await host.listFolders(),
+                    folders: host.listWorktreeFolders(),
                     findFoldersWithSidebarThreads: store.findFoldersWithSidebarThreads,
                 });
                 if (

@@ -35,6 +35,7 @@ const previousIcon = createSizedIcon(LucideChevronUpIcon, 16);
 const nextIcon = createSizedIcon(LucideChevronDownIcon, 16);
 const minimumRailTurns = 2;
 const inViewSetsByIds = new WeakMap<ReadonlyArray<string>, ReadonlySet<string>>();
+const turnEntriesByTimeline = new WeakMap<Element, HTMLCollectionOf<Element>>();
 type TickTemplate = Readonly<{
     isInView: boolean;
     isActive: boolean;
@@ -254,12 +255,9 @@ export const VirAiChatMinimap = defineAppElement<{
         }
     `,
     render({inputs, state, updateState, host}) {
-        function findTurnEntries(selector = '[data-turn-id]') {
-            return (
-                host.instanceState.scroller
-                    ?.querySelector(VirAiChatTimeline.tagName)
-                    ?.shadowRoot?.querySelectorAll<HTMLElement>(selector) || []
-            );
+        function findTimelineShadowRoot() {
+            return host.instanceState.scroller?.querySelector(VirAiChatTimeline.tagName)
+                ?.shadowRoot;
         }
 
         function isRailShown() {
@@ -276,8 +274,13 @@ export const VirAiChatMinimap = defineAppElement<{
                 return;
             }
             const previous = host.instanceState;
+            const timeline = findTimelineShadowRoot()?.querySelector('.timeline');
             const next = getMinimapViewport({
-                entries: findTurnEntries(),
+                entries: timeline
+                    ? getOrSetFromMap(turnEntriesByTimeline, timeline, () => {
+                          return timeline.getElementsByClassName('user-turn');
+                      })
+                    : [],
                 view: scroller.getBoundingClientRect(),
                 contentBottom: scroller.firstElementChild?.getBoundingClientRect().bottom ?? 0,
                 jumpOffset,
@@ -348,9 +351,12 @@ export const VirAiChatMinimap = defineAppElement<{
             if (!scroller || turnId == undefined) {
                 return;
             }
-            const entries = findTurnEntries(`[data-turn-id="${CSS.escape(turnId)}"]`);
+            const entries =
+                findTimelineShadowRoot()?.querySelectorAll(
+                    `[data-turn-id="${CSS.escape(turnId)}"]`,
+                ) || [];
             for (const entry of entries) {
-                if (entry.dataset.turnId === turnId) {
+                if (entry.getAttribute('data-turn-id') === turnId) {
                     scroller.scrollBy({
                         top:
                             entry.getBoundingClientRect().top -

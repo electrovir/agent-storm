@@ -314,14 +314,15 @@ function isShownTabHost(target: EventTarget | undefined): target is HTMLElement 
 
 /** Tab hosts nest, and hidden activities keep theirs mounted, so only one may take the shortcut. */
 function findTabHostToSwitch(path: ReadonlyArray<EventTarget>) {
-    return (
-        path.find(isShownTabHost) ||
+    const focusedHost = path.find(isShownTabHost);
+    if (focusedHost) {
+        return focusedHost;
+    } else if (isShownTabHost(lastSwitched.host)) {
         /** Switching away from the content that had focus leaves focus on no tab host. */
-        [
-            lastSwitched.host,
-            ...tabSwitchersByHost.keys(),
-        ].find(isShownTabHost)
-    );
+        return lastSwitched.host;
+    } else {
+        return Array.from(tabSwitchersByHost.keys()).find(isShownTabHost);
+    }
 }
 
 /** Capture phase, so an editor or terminal with focus can't use the keys first. */

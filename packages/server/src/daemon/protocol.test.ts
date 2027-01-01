@@ -71,6 +71,27 @@ describe(FrameDecoder.name, () => {
         ]);
     });
 
+    it('keeps a reassembled payload independent of reused chunks and later frames', () => {
+        const decoder = new FrameDecoder();
+        const payload = Buffer.from('fragmented scrollback');
+        const frame = encodeDataFrame(payload);
+
+        assert.isEmpty(decoder.push(frame.subarray(0, 4)));
+        frame.fill(0, 0, 4);
+        assert.isEmpty(decoder.push(frame.subarray(4, 13)));
+        frame.fill(0, 4, 13);
+        const completed = decoder.push(frame.subarray(13));
+        frame.fill(0);
+        decoder.push(encodeDataFrame('next frame'));
+
+        assert.deepEquals(completed, [
+            {
+                type: FrameType.Data,
+                payload,
+            },
+        ]);
+    });
+
     it('keeps complete payloads and partial headers independent of their input chunk', () => {
         const decoder = new FrameDecoder();
         const output = 'Shell ready';

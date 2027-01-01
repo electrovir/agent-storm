@@ -384,14 +384,15 @@ export const VirApp = defineAppElement()({
         }
 
         const openedNotificationPaths = state.openedNotificationPaths.value;
+        const pluginSnapshot = state.plugins.value;
         const context: AppContext = {
             screenSize: state.screenSize,
             hourCycle: state.hourCycle.value,
             folderData: state.folderData,
             themeClient: state.themeClient,
             navigate: navigateWindow,
-            ...state.plugins.value.contributions,
-            activityStates: state.plugins.value.activityStates,
+            ...pluginSnapshot.contributions,
+            activityStates: pluginSnapshot.activityStates,
             plugins: state.plugins,
             isInActivityTab: false,
             consumeNotificationOpen(activityId) {

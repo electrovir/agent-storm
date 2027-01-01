@@ -89,6 +89,8 @@ export type PluginServerHost = Readonly<{
     readConfigFileFresh(path: string): Promise<unknown>;
     /** The sidebar's folders. */
     listFolders(): Promise<ReadonlyArray<Readonly<FolderInfo>>>;
+    /** Children of worktree roots with a cached branch, in sidebar order. */
+    listWorktreeFolders(): ReadonlyArray<Readonly<{path: string; name: string; branch: string}>>;
     /** Clears each repo's hidden mark for the accounts that can see its open threads. */
     unhideThreadRepos(threads: ReadonlyArray<OwnerAudience>): Promise<void>;
     /** Cached branches and PR states for the sidebar's discovered folders. */

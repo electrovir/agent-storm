@@ -99,6 +99,8 @@ import {
     currentFileManagerName,
     findFolderRefusal,
     findFolderTrust,
+    findTrustingFolder,
+    isReviewFolder,
     manualReviewSkillDir,
     manualReviewStatePath,
     normalizePath,
@@ -197,7 +199,7 @@ import {
 import {adoptOwnerlessRecords} from './ownerless-records.js';
 import {sendPaneText} from './pane-launch.js';
 import {appendPerfLog, logServerStartup, startServerPerfLog} from './perf-log.js';
-import {archiveRepoThreads, readPluginWatchMode} from './plugin-folder-hooks.js';
+import {archiveRepoThreads, createPluginWatchModeReader} from './plugin-folder-hooks.js';
 import {
     callPluginServer,
     canUsePlugin,
@@ -1189,26 +1191,42 @@ const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
                 foldersRead,
                 trustListsRead,
             ]);
-            let reviewFileRead: ReturnType<typeof readManualReviewFileSnapshot> | undefined;
-            let reviewSourcesRead: ReturnType<typeof readTrustedReviewSources> | undefined;
-            function readReviewFile() {
-                reviewFileRead ||= readManualReviewFileSnapshot(manualReviewStatePath);
-                return reviewFileRead;
-            }
-            function readReviewSources() {
-                reviewSourcesRead ||= readTrustedReviewSources();
-                return reviewSourcesRead;
-            }
-            const trustedFoldersByIndex = await Promise.all(
-                folders.map(({path: folder}) => {
-                    return findFolderTrust({
+            const reviewFolders: {folder: string; index: number}[] = [];
+            const trustedFoldersByIndex = folders.map(({path: folder}, index) => {
+                if (!isReviewFolder(folder)) {
+                    return findTrustingFolder({
                         folder,
                         trustedFolders,
-                        readReviewFile,
-                        readReviewSources,
                     });
-                }),
-            );
+                }
+                reviewFolders.push({
+                    folder,
+                    index,
+                });
+                return undefined;
+            });
+            if (reviewFolders.length) {
+                let reviewFileRead: ReturnType<typeof readManualReviewFileSnapshot> | undefined;
+                let reviewSourcesRead: ReturnType<typeof readTrustedReviewSources> | undefined;
+                function readReviewFile() {
+                    reviewFileRead ||= readManualReviewFileSnapshot(manualReviewStatePath);
+                    return reviewFileRead;
+                }
+                function readReviewSources() {
+                    reviewSourcesRead ||= readTrustedReviewSources();
+                    return reviewSourcesRead;
+                }
+                await Promise.all(
+                    reviewFolders.map(async ({folder, index}) => {
+                        trustedFoldersByIndex[index] = await findFolderTrust({
+                            folder,
+                            trustedFolders,
+                            readReviewFile,
+                            readReviewSources,
+                        });
+                    }),
+                );
+            }
             return {
                 refusedFolders,
                 trustedFoldersByIndex,
@@ -1232,6 +1250,7 @@ const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
             readFrontendBuildId(),
             readFolderTrust(),
         ]);
+        const readWatchMode = createPluginWatchModeReader();
         return {
             [HttpStatus.Ok]: {
                 responseData: {
@@ -1240,7 +1259,7 @@ const foldersImplementation = implementor.implementEndpoint(foldersEndpoint, {
                         const trustedFolder = trustedFoldersByIndex[index];
                         return {
                             ...folder,
-                            watchMode: readPluginWatchMode(folder.path) || folder.watchMode,
+                            watchMode: readWatchMode?.(folder.path) || folder.watchMode,
                             hasUnapprovedSettings: unapprovedSettingsByIndex[index],
                             trustedFolder,
                             refusedFolder: refusedFolders.length

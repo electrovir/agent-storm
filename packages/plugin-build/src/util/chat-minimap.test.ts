@@ -310,8 +310,8 @@ describe(buildMinimapTurns.name, () => {
 
 function createTurnEntry(turnId: string, top: number) {
     return {
-        dataset: {
-            turnId,
+        getAttribute() {
+            return turnId;
         },
         getBoundingClientRect() {
             return {
@@ -396,8 +396,8 @@ describe(getMinimapViewport.name, () => {
         const viewport = {
             entries: positions.map((_top, index) => {
                 return {
-                    dataset: {
-                        turnId: `turn-${index}`,
+                    getAttribute() {
+                        return `turn-${index}`;
                     },
                     getBoundingClientRect() {
                         readsByTurn.set(index, (readsByTurn.get(index) ?? 0) + 1);

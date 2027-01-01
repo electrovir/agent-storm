@@ -1,4 +1,4 @@
-import {type FolderInfo} from '@agent-storm/common';
+import {type PluginServerHost} from '@agent-storm/core/server';
 import {check} from '@augment-vir/assert';
 import {awaitedFilter, filterMap, type MaybePromise} from '@augment-vir/common';
 import {normalizePath} from 'agent-storm-util';
@@ -7,31 +7,23 @@ import {join} from 'node:path';
 
 /**
  * The sidebar's git worktrees that no sidebar thread, archived ones included, has run in, such as
- * the ones a script made with `git worktree add`. Skips a worktree on a detached HEAD, since a
- * thread can only delete a worktree it knows the branch of.
+ * the ones a script made with `git worktree add`.
  */
 export async function findUnthreadedWorktrees({
     folders,
     findFoldersWithSidebarThreads,
 }: Readonly<{
-    folders: ReadonlyArray<Readonly<FolderInfo>>;
+    folders: ReturnType<PluginServerHost['listWorktreeFolders']>;
     findFoldersWithSidebarThreads: (
         folders: ReadonlyArray<string>,
     ) => MaybePromise<ReadonlySet<string>>;
 }>) {
-    const candidates = filterMap(
-        folders,
-        (folder) => {
-            if (folder.parentRepoPath && folder.branch) {
-                return {
-                    folder,
-                    normalizedPath: normalizePath(folder.path),
-                };
-            }
-            return undefined;
-        },
-        check.isDefined,
-    );
+    const candidates = folders.map((folder) => {
+        return {
+            folder,
+            normalizedPath: normalizePath(folder.path),
+        };
+    });
     const threadFolders = await findFoldersWithSidebarThreads(
         candidates.map(({normalizedPath}) => normalizedPath),
     );

@@ -1,5 +1,4 @@
 import {
-    canAccessFolder,
     canAccessPane,
     folderInfoShape,
     ForgeType,
@@ -912,13 +911,39 @@ export function filterVisibleTargets(
     targets: ReadonlyArray<RefreshTarget>,
     access: ReturnType<typeof getMemberAccess>,
 ) {
+    if (!access || !targets.length) {
+        return targets;
+    }
+    const allowedRepoPaths = new Set(access.folders);
+    let previousRepoPath: string | undefined;
+    let isRepoVisible = false;
     const visibleTargets = targets.filter((target) => {
-        return canAccessFolder({
-            access,
-            repoPath: repoActivityKey(target),
-        });
+        const repoPath = repoActivityKey(target);
+        if (repoPath !== previousRepoPath) {
+            previousRepoPath = repoPath;
+            isRepoVisible = allowedRepoPaths.has(repoPath);
+        }
+        return isRepoVisible;
     });
     return visibleTargets.length === targets.length ? targets : visibleTargets;
+}
+
+export function listWorktreeFolders() {
+    return filterMap(
+        filterVisibleTargets(refreshState.layout.targets, getMemberAccess(findRequestUser())),
+        ({folder}) => {
+            const info = cache.get(folder);
+            if (!info?.parentRepoPath || !info.branch) {
+                return undefined;
+            }
+            return {
+                path: info.path,
+                name: info.name,
+                branch: info.branch,
+            };
+        },
+        check.isDefined,
+    );
 }
 
 /**

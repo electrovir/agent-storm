@@ -157,7 +157,7 @@ export function getMinimapViewport({
 }: Readonly<{
     entries: ArrayLike<
         Readonly<{
-            dataset: HTMLElement['dataset'];
+            getAttribute: Element['getAttribute'];
             getBoundingClientRect(): SelectFrom<DOMRectReadOnly, {top: true}>;
         }>
     >;
@@ -194,7 +194,7 @@ export function getMinimapViewport({
         previousInViewIds.length === visibleCount ? undefined : [];
     for (let offset = 0; offset < visibleCount; offset++) {
         const index = firstVisible + offset;
-        const id = entries[index]?.dataset.turnId || '';
+        const id = entries[index]?.getAttribute('data-turn-id') || '';
         if (!changedIds && id !== previousInViewIds[offset]) {
             changedIds = previousInViewIds.slice(0, offset);
         }
